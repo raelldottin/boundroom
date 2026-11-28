@@ -92,6 +92,7 @@ def test_a_done_lane_runs_in_its_worktree_lands_on_the_branch_and_is_removed(tmp
         "worktree": str(cwd),
         "branch": f"boundroom/lane/{FIRST}/{record.attempt_id}",
         "worktree_kept": False,
+        "merge_commit": None,
     }
     # The handoff is where run_next leaves it, in the repository's handoff directory.
     (handoff,) = (repo.root / "automation/handoffs").iterdir()
@@ -171,7 +172,7 @@ def test_a_branch_that_moved_while_the_lane_ran_is_not_merged(tmp_path, state, m
 
     assert outcome.exit_code == 2
     (report,) = outcome.reports
-    assert "while the lane ran, and this version only fast-forwards" in report["reason"]
+    assert "while the lane ran, by a commit this run didn't integrate" in report["reason"]
     assert report["reason"].startswith(f"Supervisor error integrating slice {FIRST}: refs/heads/main moved from ")
     assert git(repo.root, "log", "-1", "--format=%s") == "moved"
     (record,) = records(state)
@@ -252,12 +253,13 @@ def test_a_ceiling_flag_that_widens_or_is_below_one_is_refused(tmp_path, state, 
     nothing_claimed(repo, outcome, state)
 
 
-def test_a_queue_that_allows_more_lanes_still_runs_one_at_a_time(tmp_path, state, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--max-lanes", "1"], ["--dry-run"]])
+def test_a_queue_that_allows_several_lanes_without_integration_validations_is_refused(tmp_path, state, monkeypatch, flags):
     repo = repo_with(tmp_path, None, slice_record(FIRST, 10), slice_record(SECOND, 20, allowed_paths=["src/"]), max_lanes=3)
-    outcome = run_lanes_over(repo, [], monkeypatch)
-    assert outcome.exit_code == 0, outcome.stderr
-    assert "a ceiling of 3 lanes was asked for; this version runs one lane at a time" in outcome.stderr
-    assert [report["slice_id"] for report in outcome.reports] == [FIRST, SECOND]
+    outcome = run_lanes_over(repo, flags, monkeypatch)
+    assert outcome.exit_code == 78
+    assert "the queue's policy.max_lanes is 3, and its policy.integration_validations is empty" in outcome.stderr
+    nothing_claimed(repo, outcome, state)
 
 
 def test_a_detached_head_is_refused(tmp_path, state, monkeypatch):
@@ -451,16 +453,15 @@ def test_reconcile_carries_an_untracked_handoff_out_so_the_worktree_can_go(tmp_p
 def test_an_interrupt_between_slices_says_nothing_was_in_flight(tmp_path, state, monkeypatch):
     repo = repo_with(tmp_path)
     original = run_next.JsonQueue.load
-    calls = []
 
-    def interrupted_on_the_third_load(self):
-        calls.append(1)
-        if len(calls) == 5:  # the run, the first slice, its claim and its verdict (set_status loads), the second slice
+    def interrupted_once_the_first_slice_is_recorded(self):
+        queue_data = original(self)
+        if {item["slice_id"]: item["status"] for item in queue_data["slices"]} == {FIRST: "done", SECOND: "queued"}:
             raise KeyboardInterrupt
-        return original(self)
+        return queue_data
 
     with monkeypatch.context() as patched:
-        patched.setattr(run_next.JsonQueue, "load", interrupted_on_the_third_load)
+        patched.setattr(run_next.JsonQueue, "load", interrupted_once_the_first_slice_is_recorded)
         outcome = run_lanes_over(repo, [], monkeypatch)
     assert outcome.exit_code == 130
     assert "interrupted between slices; nothing was in flight" in outcome.stderr

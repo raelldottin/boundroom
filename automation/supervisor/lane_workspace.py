@@ -16,9 +16,10 @@ worktree.
   handoff, and ``lane_head`` reads the commit the controller integrates. ``retain_or_remove``
   removes the worktree and its branch only when the slice is done and integrated; anything else
   keeps it.
-- **One at a time.** A repository has at most one lane worktree. A kept one blocks the next until it
-  is removed. Several at once is RA-LANE-006. The caller holds ``runner_profile.run_lock``, as the
-  controller does for a whole run, so no other run makes a lane between the check and the add.
+- **Kept ones block.** A repository has no lane worktree but those of the lanes running now. A kept
+  one, from a slice that didn't land, blocks the next lane until it is removed. The caller holds
+  ``runner_profile.run_lock``, as the controller does for a whole run, so no other run makes a lane
+  between the check and the add.
 
 What this does not cover is unchanged: the ``.git`` directory is shared by every worktree, so a
 commit in a lane can write any ref. That is why the controller records the lane's head commit and
@@ -37,7 +38,7 @@ import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Any, Callable, Mapping, Optional, Sequence
+from typing import IO, Any, Callable, Collection, Mapping, Optional, Sequence
 
 from automation.supervisor import policy
 
@@ -256,6 +257,11 @@ def live_lanes(repo_root: Path, environ: Mapping[str, str]) -> list[LaneWorktree
     return lanes_in(*_root_and_worktrees(repo_root, environ))
 
 
+def kept_lanes(repo_root: Path, environ: Mapping[str, str], beside: Collection[Path] = ()) -> list[LaneWorktree]:
+    """The lane worktrees of the repository apart from those *beside* names: the lanes the caller is running now."""
+    return [lane for lane in live_lanes(repo_root, environ) if lane.path not in beside]
+
+
 def make_private_dirs(path: Path) -> None:
     """Create *path* and any missing parents with mode 0700, as the XDG spec asks of state directories."""
     missing: list[Path] = []
@@ -266,21 +272,30 @@ def make_private_dirs(path: Path) -> None:
         directory.mkdir(mode=0o700, exist_ok=True)
 
 
-def create(repo_root: Path, slice_id: str, attempt_id: str, base_sha: str, environ: Mapping[str, str]) -> LaneWorkspace:
-    """Make the lane's worktree on a new lane branch at *base_sha*. Refuses while another lane exists.
+def create(
+    repo_root: Path,
+    slice_id: str,
+    attempt_id: str,
+    base_sha: str,
+    environ: Mapping[str, str],
+    beside: Collection[Path] = (),
+) -> LaneWorkspace:
+    """Make the lane's worktree on a new lane branch at *base_sha*.
 
-    The check and the ``git worktree add`` aren't atomic: the caller holds ``runner_profile.run_lock``,
-    as SPEC-014 requires of the controller, so no second run makes a lane in between.
+    Refuses while any other lane worktree exists, apart from those *beside* names: the lanes the
+    caller is running now. The check and the ``git worktree add`` aren't atomic: the caller holds
+    ``runner_profile.run_lock``, as SPEC-014 requires of the controller, so no second run makes a
+    lane in between.
     """
     branch = lane_branch(slice_id, attempt_id)
     check_full_sha(base_sha)
-    root, listed = _root_and_worktrees(repo_root, environ)
-    existing = lanes_in(root, listed)
+    root = lane_root(repo_root, environ)
+    existing = kept_lanes(repo_root, environ, beside)
     if existing:
         lane = existing[0]
         raise LaneRefused(
-            f"a lane workspace already exists at {lane.path} (branch {lane.branch or 'none'}); this version runs one "
-            "lane at a time. Once its work is recovered, remove it with 'git worktree remove' and delete its branch"
+            f"a lane workspace is kept at {lane.path} (branch {lane.branch or 'none'}) from an earlier slice. "
+            "Once its work is recovered, remove it with 'git worktree remove' and delete its branch"
         )
     path = root / attempt_id
     if path.exists() or path.is_symlink():
