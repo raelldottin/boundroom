@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -95,6 +96,14 @@ def is_ancestor(repo: Repo, commit: str, ref: str = "HEAD") -> bool:
 
 def run_lanes_merge_worktree(record: lane_recovery.AttemptRecord) -> Path:
     return record.worktree.with_name(record.worktree.name + ".merge")
+
+
+def wait_for_file(path: Path) -> None:
+    """A barrier on what another process wrote, bounded so a broken test fails instead of hanging."""
+    deadline = time.monotonic() + 120
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.02)
 
 
 def group_alive(session_file: Path) -> bool:
@@ -390,6 +399,7 @@ def test_an_error_in_one_lane_stops_the_others_before_the_run_stops(tmp_path, st
 
     def refuse_bs_claim(self, slice_record, status, reason="", handoff_path=None):
         if slice_record["slice_id"] == B and status == "in_progress":
+            wait_for_file(repo.snapshots / f"{A}.session")  # A's runner is running
             raise policy.ConfigError("the queue file is read-only")
         return original(self, slice_record, status, reason, handoff_path)
 
