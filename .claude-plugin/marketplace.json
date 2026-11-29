@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "boundroom",
-      "description": "Drive a repository's synced Boundroom supervisor: see what is next, run exactly one slice, evaluate a handoff, and sync a consumer through a pull request.",
+      "description": "Drive a repository's synced Boundroom supervisor: see what is next, run exactly one slice or one supervised run of lanes, evaluate a handoff, and sync a consumer through a pull request.",
       "version": "0.5.3",
       "source": "./plugins/boundroom",
       "author": {

@@ -161,7 +161,11 @@ class UserConfigTests(unittest.TestCase):
     def setUp(self) -> None:
         manifest = json.loads((REPO_ROOT / "plugins/boundroom/.claude-plugin/plugin.json").read_text(encoding="utf-8"))
         self.options = manifest.get("userConfig", {})
-        self.skill = (REPO_ROOT / "plugins/boundroom/skills/boundroom-run-next/SKILL.md").read_text(encoding="utf-8")
+        # Every skill that runs a slice passes the user's standing choices to the supervisor it runs.
+        self.skills = {
+            name: (REPO_ROOT / f"plugins/boundroom/skills/{name}/SKILL.md").read_text(encoding="utf-8")
+            for name in ("boundroom-run-next", "boundroom-run-lanes")
+        }
 
     def test_every_option_maps_to_a_qualifying_setting(self) -> None:
         self.assertEqual(set(USER_CONFIG), set(self.options))
@@ -184,8 +188,9 @@ class UserConfigTests(unittest.TestCase):
     def test_the_skill_passes_each_option_with_its_settings_flag(self) -> None:
         for key, setting_id in USER_CONFIG.items():
             flag = next(f.options[0] for f in settings.BY_ID[setting_id].flags if f.entry_point == "run_next")
-            with self.subTest(option=key):
-                self.assertIn(f"`{flag}` `${{user_config.{key}}}`", self.skill)
+            for name, text in self.skills.items():
+                with self.subTest(option=key, skill=name):
+                    self.assertIn(f"`{flag}` `${{user_config.{key}}}`", text)
 
 
 class DefaultsTests(unittest.TestCase):
