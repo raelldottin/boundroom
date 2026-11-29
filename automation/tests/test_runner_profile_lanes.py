@@ -172,6 +172,21 @@ def test_the_no_push_configuration_follows_inherited_git_c_settings_so_it_wins()
     assert env["GIT_CONFIG_PARAMETERS"] == "'push.default=current' " + LANE_PARAMETERS
 
 
+def test_each_remote_s_push_urls_are_cleared_then_replaced_and_names_are_quoted_as_git_reads_them():
+    env = rp.lane_environment({}, ("origin", "it's"))
+    assert env["GIT_CONFIG_PARAMETERS"] == (
+        LANE_PARAMETERS + " 'remote.origin.pushurl=' 'remote.origin.pushurl=/dev/null/boundroom-lane-no-push/origin'"
+        " 'remote.it'\\''s.pushurl=' 'remote.it'\\''s.pushurl=/dev/null/boundroom-lane-no-push/it'\\''s'"
+    )
+
+
+def test_the_remotes_a_repository_configures_are_listed(lane_repo, tmp_path):
+    work, _, env = lane_repo
+    git(work, "remote", "add", "it's", str(tmp_path / "elsewhere.git"), env=env)
+    assert rp.configured_remotes(work, env) == ("it's", "origin")
+    assert rp.configured_remotes(tmp_path / "not-a-repository", env) == ()
+
+
 # --- Git itself ------------------------------------------------------------------------------------
 
 
@@ -238,3 +253,23 @@ def test_a_lane_runner_can_still_commit_and_fetch(lane_repo):
     lane = rp.lane_environment(env)
     assert git(work, "commit", "-q", "--allow-empty", "-m", "more", env=lane, check=False).returncode == 0
     assert git(work, "fetch", "-q", "origin", env=lane, check=False).returncode == 0
+
+
+def test_a_remote_s_own_push_url_is_replaced_and_fetch_and_clone_still_work(lane_repo, tmp_path):
+    # pushInsteadOf doesn't apply to an explicit pushurl, so the lane clears and replaces each remote's.
+    work, remote, env = lane_repo
+    elsewhere = tmp_path / "pushed-elsewhere.git"
+    git(tmp_path, "init", "-q", "--bare", str(elsewhere), env=env)
+    git(work, "config", "remote.origin.pushurl", str(elsewhere), env=env)
+    git(work, "config", "--add", "remote.origin.pushurl", str(remote), env=env)
+    lane = rp.lane_environment(env, rp.configured_remotes(work, env))
+
+    pushed = git(work, "push", "origin", "HEAD:refs/heads/x", env=lane, check=False)
+    assert pushed.returncode != 0 and "/dev/null/boundroom-lane-no-push/origin" in pushed.stderr
+    assert remote_branches(remote, env) == ["refs/heads/main"] and remote_branches(elsewhere, env) == []
+    assert git(work, "fetch", "-q", "origin", env=lane, check=False).returncode == 0
+    assert git(tmp_path, "clone", "-q", str(remote), str(tmp_path / "clone"), env=lane, check=False).returncode == 0
+    assert git(work, "ls-remote", "origin", env=lane, check=False).returncode == 0
+    # The control: without the lane's settings, the explicit push URLs take the push, which the catch-all rule misses.
+    assert git(work, "push", "origin", "HEAD:refs/heads/x", env=rp.lane_environment(env), check=False).returncode == 0
+    assert remote_branches(elsewhere, env) == ["refs/heads/x"]

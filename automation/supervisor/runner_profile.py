@@ -26,7 +26,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Optional, Sequence
 
 PROFILES = ("parent", "bounded", "edits", "unbounded", "custom")
 # Ordered by what runs without anyone's approval.
@@ -411,18 +411,48 @@ def lane_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     return lane
 
 
-def lane_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """A lane runner's environment: *environ* with ``LANE_GIT_CONFIG`` added after any ``git -c`` settings it carries.
+def _git_parameter(key: str, value: str) -> str:
+    """One ``GIT_CONFIG_PARAMETERS`` entry, single-quoted as Git's own ``sq_quote`` writes it."""
+    entry = f"{key}={value}"
+    return "'" + entry.replace("'", "'\\''") + "'"
+
+
+def lane_git_config(remotes: Sequence[str] = ()) -> tuple[tuple[str, str], ...]:
+    """The Git settings a lane runner gets: ``LANE_GIT_CONFIG``, then each of *remotes*' push URLs replaced.
+
+    A remote with an explicit ``pushurl`` is pushed to as it says, and Git applies no
+    ``pushInsteadOf`` rule to it, so the catch-all rewrite can't reach it. For each remote, an empty
+    ``remote.<name>.pushurl`` clears the list the configuration files built (Git 2.46 and later), and
+    a second entry names a push URL that can't exist. Fetching keeps the remote's own URL.
+    """
+    replaced: list[tuple[str, str]] = []
+    for name in remotes:
+        replaced += [(f"remote.{name}.pushurl", ""), (f"remote.{name}.pushurl", f"{LANE_PUSH_URL}{name}")]
+    return (*LANE_GIT_CONFIG, *replaced)
+
+
+def lane_environment(environ: Mapping[str, str], remotes: Sequence[str] = ()) -> dict[str, str]:
+    """A lane runner's environment: *environ* with ``lane_git_config`` added after any ``git -c`` settings it carries.
 
     ``GIT_CONFIG_PARAMETERS`` is how ``git -c`` reaches the commands Git starts, and its entries win
     over every configuration file and over ``GIT_CONFIG_COUNT``, the last of a key winning. So these
-    hold for every runner, whatever its profile, unless the runner itself overrides them.
+    hold for every runner, whatever its profile, unless the runner itself overrides them. *remotes*
+    are the repository's remotes (``configured_remotes``). Fetch and clone are left working.
     """
     env = dict(environ)
-    added = " ".join(f"'{key}={value}'" for key, value in LANE_GIT_CONFIG)
+    added = " ".join(_git_parameter(key, value) for key, value in lane_git_config(remotes))
     inherited = env.get("GIT_CONFIG_PARAMETERS", "").strip()
     env["GIT_CONFIG_PARAMETERS"] = f"{inherited} {added}" if inherited else added
     return env
+
+
+def configured_remotes(worktree: Path, environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The names of the remotes *worktree*'s repository configures, or none when Git can't list them."""
+    try:
+        listed = subprocess.run(["git", "remote"], cwd=worktree, env=dict(environ), capture_output=True, text=True, check=False)
+    except OSError:
+        return ()
+    return tuple(name for name in listed.stdout.splitlines() if name) if listed.returncode == 0 else ()
 
 
 def runner_notes(settings: Mapping[str, Any]) -> str:

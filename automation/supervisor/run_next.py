@@ -1160,7 +1160,8 @@ def agent_steps(
         # None, the process's own environment, unless something was added or another one injected.
         env = {**base, **extra_env} if extra_env else (None if base is os.environ else dict(base))
         if lane:
-            env = runner_profile.lane_environment(env or base)
+            remotes = runner_profile.configured_remotes(repo_root, env or base)
+            env = runner_profile.lane_environment(env or base, remotes)
         if profile is None:
             return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
         # The profile builds on that environment, so its own variables win (SPEC-008).
