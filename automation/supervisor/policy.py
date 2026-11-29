@@ -285,13 +285,15 @@ def load_json(path: Path) -> Any:
         raise ConfigError(f"invalid JSON in {path}: {error}") from error
 
 
-def write_json(path: Path, payload: Any) -> None:
+def write_json(path: Path, payload: Any) -> bytes:
+    """Write *payload* to *path* atomically, and return the bytes written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
+    data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+        handle.write(data)
         temp_path = Path(handle.name)
     temp_path.replace(path)
+    return data
 
 
 def validate_document(document: Any, model: type[BaseModel]) -> ValidationResult:
@@ -469,11 +471,17 @@ def set_slice_status(queue_data: dict[str, Any], slice_id: str, status: str) -> 
     raise KeyError(f"Unknown slice_id: {slice_id}")
 
 
+def _git_paths(output: str) -> list[str]:
+    """The paths of a ``-z`` listing: NUL-separated and never quoted, whatever their characters."""
+    return [normalize_repo_path(path) for path in output.split("\0") if path.strip()]
+
+
 def git_dirty_paths(repo_root: Path) -> list[str]:
+    """Paths changed in the worktree or the index, or untracked and not ignored. Both sides of a rename are listed."""
     commands = [
-        ["git", "diff", "--name-only", "--relative"],
-        ["git", "diff", "--name-only", "--relative", "--cached"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "diff", "--name-only", "--relative", "--no-renames", "-z"],
+        ["git", "diff", "--name-only", "--relative", "--no-renames", "-z", "--cached"],
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
     ]
     dirty_paths: list[str] = []
 
@@ -493,7 +501,7 @@ def git_dirty_paths(repo_root: Path) -> list[str]:
                 ) from error
             stderr_text = (error.stderr or "").strip() or "(empty)"
             raise ConfigError(f"git command failed in {repo_root}: {' '.join(command)}\nstderr: {stderr_text}") from error
-        dirty_paths.extend(normalize_repo_path(line) for line in result.stdout.splitlines() if line)
+        dirty_paths.extend(_git_paths(result.stdout))
 
     return sorted(set(dirty_paths))
 
@@ -527,14 +535,14 @@ def git_handoff_commit_parent(repo_root: Path, base_sha: str, handoff: Optional[
         stderr=subprocess.DEVNULL,
     )
     changed = subprocess.run(
-        ["git", "diff", "--name-only", "--relative", "--no-renames", parent_sha, head],
+        ["git", "diff", "--name-only", "--relative", "--no-renames", "-z", parent_sha, head],
         cwd=repo_root,
         capture_output=True,
         text=True,
     )
     if descends.returncode != 0 or changed.returncode != 0:
         return None
-    paths = {normalize_repo_path(line) for line in changed.stdout.splitlines() if line.strip()}
+    paths = set(_git_paths(changed.stdout))
     return parent_sha if paths == {normalize_repo_path(handoff)} else None
 
 
@@ -553,7 +561,7 @@ def git_committed_paths(repo_root: Path, base_sha: str) -> list[str]:
         raise ConfigError(f"HEAD no longer descends from the commit the slice started at ({base_sha}): {detail}")
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", "--relative", "--no-renames", base_sha, "HEAD"],
+            ["git", "diff", "--name-only", "--relative", "--no-renames", "-z", base_sha, "HEAD"],
             cwd=repo_root,
             check=True,
             capture_output=True,
@@ -561,7 +569,7 @@ def git_committed_paths(repo_root: Path, base_sha: str) -> list[str]:
         )
     except subprocess.CalledProcessError as error:
         raise ConfigError(f"cannot list the slice's commits since {base_sha}: {(error.stderr or '').strip()}") from error
-    return sorted({normalize_repo_path(line) for line in result.stdout.splitlines() if line.strip()})
+    return sorted(set(_git_paths(result.stdout)))
 
 
 def normalize_repo_path(path: str) -> str:
@@ -595,10 +603,14 @@ def out_of_scope_paths(
 
 
 def owned_entry_prefix(entry: str) -> str:
-    """A supervisor-owned entry as the prefix ``path_matches_prefix`` matches (``a/``, ``a/**`` and ``a`` alike)."""
+    """A supervisor-owned entry as the prefix ``path_matches_prefix`` matches (``a/``, ``a/**``, ``a/*`` and ``a`` alike).
+
+    ``a/*`` owns all of ``a`` here, more than its glob says, so a scope check never owns less than
+    the runner profile's ``Edit(a/*)`` deny rule does.
+    """
     prefix = normalize_repo_path(entry)
-    while prefix.endswith("/**"):
-        prefix = prefix[:-3]
+    while prefix.endswith(("/**", "/*")):
+        prefix = prefix[: prefix.rindex("/")]
     return normalize_repo_path(prefix) if prefix else "."
 
 
@@ -635,7 +647,7 @@ def scope_violations(
     reports such paths; a handoff's own lists may.
     """
     own_handoff = normalize_repo_path(handoff) if handoff else None
-    written = {normalize_repo_path(path) for path in supervisor_writes}
+    written = {normalize_repo_path(path).casefold() for path in supervisor_writes}
     owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
     violations: set[str] = set()
     for path in changed_paths:
@@ -644,13 +656,40 @@ def scope_violations(
             continue
         resolved = _resolved_repo_path(normalized)
         if _under_owned(resolved, owned) or resolved != normalized and _under_owned(normalized, owned):
-            if normalized not in written:
+            if normalized.casefold() not in written:
                 violations.add(normalized)
             continue
         outside = resolved == ".." or resolved.startswith(("../", "/"))
         if outside or not any(path_matches_prefix(resolved, prefix) for prefix in allowed_paths):
             violations.add(normalized)
     return sorted(violations)
+
+
+def owned_digests(root: Path, paths: Collection[str], supervisor_owned_paths: Collection[str]) -> dict[str, Optional[str]]:
+    """The SHA-256 of each of *paths* under a supervisor-owned path, in the worktree at *root*; None for one that isn't a file.
+
+    ``introduced_paths`` compares names, so an owned path already dirty before a run, such as a
+    queue file an earlier slice's verdict left uncommitted, would hide a runner's edit to it. The
+    supervisor takes these digests before the runner starts and again after, and judges a path
+    whose digest changed as changed by the run.
+    """
+    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
+    digests: dict[str, Optional[str]] = {}
+    for path in paths:
+        normalized = normalize_repo_path(path)
+        if not _under_owned(_resolved_repo_path(normalized), owned):
+            continue
+        target = root / normalized
+        try:
+            digests[normalized] = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else None
+        except OSError:
+            digests[normalized] = None
+    return digests
+
+
+def changed_owned_paths(before: Mapping[str, Optional[str]], after: Mapping[str, Optional[str]]) -> list[str]:
+    """The paths whose ``owned_digests`` differ between *before* and *after*."""
+    return sorted(path for path, digest in before.items() if after.get(path) != digest)
 
 
 def introduced_paths(before_paths: list[str], after_paths: list[str]) -> list[str]:
@@ -1072,10 +1111,11 @@ def evaluate_completion(
     # Claiming the slice rewrote the queue, so a runner that reports everything `git status` shows
     # outside its scope also reports the supervisor's own writes. Judge the report by the same scope
     # rule as files_touched.
+    # A runner may also honestly report an owned path that was dirty before it started and that it
+    # didn't change: the caller removes from *dirty_paths_before_run* the owned paths that changed.
     reported_paths = normalize_paths(handoff["dirty_paths_outside_scope"])
-    reported_out_of_scope = scope_violations(
-        reported_paths, allowed_paths, supervisor_owned_paths, handoff_path, supervisor_writes
-    )
+    already_dirty = [*supervisor_writes, *normalize_paths(dirty_paths_before_run)]
+    reported_out_of_scope = scope_violations(reported_paths, allowed_paths, supervisor_owned_paths, handoff_path, already_dirty)
     changed_file_count = max(
         count_paths_within_scope(introduced_dirty_paths, allowed_paths, supervisor_owned_paths),
         len(set(files_touched)),

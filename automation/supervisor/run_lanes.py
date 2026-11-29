@@ -1122,9 +1122,21 @@ class Lane(_Runner, run_next.Workspace):
         return left
 
     def judging_queue(self, queue_data: dict) -> dict:
-        """The queue as the lanes that ended left it, with those still running seen as not yet started."""
+        """The queue as the lanes that ended left it, with those still running seen as not yet started.
+
+        The queue file is the repository's, outside every lane's worktree, so no lane's scope check
+        sees it. A queue file that no longer holds what the supervisor last wrote was changed by
+        someone else while lanes ran, such as a runner writing it by its absolute path, and its
+        policy isn't one to judge by: that fails the slice being judged, with ``supervisor_error``.
+        """
+        store = self.controller.store
+        if not store.intact_writes():
+            raise policy.ConfigError(
+                f"the queue file {store.path} changed while lanes ran, other than by the supervisor's own writes, "
+                "so the slice isn't judged against it"
+            )
         others = {lane.slice_id for lane in self.controller.lanes if lane is not self}
-        return judging_view(self.controller.store.load(), others)
+        return judging_view(store.load(), others)
 
     def settle(self, queue_status: str, head_sha: str, handoff_relative: str) -> Optional[run_next.Failure]:
         record, workspace = self._open_record(), self._workspace()

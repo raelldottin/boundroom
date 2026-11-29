@@ -114,8 +114,7 @@ class JsonQueue:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
 
     def set_status(self, slice_record: dict, status: str, reason: str = "", handoff_path: Optional[Path] = None) -> None:
-        policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
-        self.written = self.path.read_bytes()
+        self.written = policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
 
     def intact_writes(self) -> list[Path]:
         """The files this store wrote that still hold what it wrote: the queue file, unless something changed it since."""
@@ -946,6 +945,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         queue_data = policy.set_slice_status(queue_data, next_slice["slice_id"], "in_progress")
         run.tracer.mark("boundroom.claim", slice_id=next_slice["slice_id"], base_sha=base_commit_sha, result="claimed")
         dirty_paths_before_judging = workspace.prepare(queue_data["policy"], handoff_path, dirty_paths_before_run)
+        # Owned paths already dirty, such as the queue an earlier verdict left uncommitted: their
+        # names alone wouldn't show a runner's edit, so their contents are taken now and compared later.
+        owned_paths = queue_data["policy"]["supervisor_owned_paths"]
+        owned_before = policy.owned_digests(work_root, dirty_paths_before_judging, owned_paths)
         session_started = time.monotonic()
         session_outcome = "error"
         try:
@@ -1019,6 +1022,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             post_run_commit_sha = policy.git_head(work_root)
         except (policy.ConfigError, OSError, subprocess.SubprocessError) as error:
             return record_failure(fail(f"Git error after slice {next_slice['slice_id']} ran: {error}", "git_error"))
+        # An owned path dirty before the run whose contents changed is the run's change, as a newly dirty one is.
+        changed_owned = policy.changed_owned_paths(owned_before, policy.owned_digests(work_root, owned_before, owned_paths))
+        dirty_paths_before_judging = [path for path in dirty_paths_before_judging if path not in changed_owned]
+        dirty_paths_after_run = sorted({*dirty_paths_after_run, *changed_owned})
 
         validation_replays: list[policy.ValidationReplayResult] = []
         if handoff["status"] == "done":

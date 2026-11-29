@@ -83,13 +83,13 @@ def sha_exists(repo_root: Path, sha: str) -> bool:
 def changed_files_between(repo_root: Path, base_sha: str, head_sha: str) -> list[str]:
     """Return the list of files changed between *base_sha* and *head_sha*."""
     result = subprocess.run(
-        ["git", "diff", "--name-only", base_sha, head_sha],
+        ["git", "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha],
         cwd=repo_root,
         check=True,
         capture_output=True,
         text=True,
     )
-    return sorted(policy.normalize_repo_path(line) for line in result.stdout.splitlines() if line.strip())
+    return sorted(policy.normalize_repo_path(path) for path in result.stdout.split("\0") if path.strip())
 
 
 # Every slice field that decides whether a candidate passes. The contract is

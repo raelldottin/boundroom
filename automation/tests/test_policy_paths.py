@@ -105,7 +105,8 @@ class OwnedEntryPrefixTest(unittest.TestCase):
             ("", "."),
             ("a/", "a"),
             ("./a/**", "a"),
-            ("a/*", "a/*"),
+            ("a/*", "a"),
+            ("a/b/*/**", "a/b"),
             (" a/** ", "a"),
         )
         for entry, expected in cases:

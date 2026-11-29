@@ -208,6 +208,11 @@ elif behaviour == "edit-queue":  # commits its own file, then edits its worktree
     edited = json.loads(Path("automation/queue/slices.json").read_text())
     edited["slices"][0]["allowed_paths"].append("README.md")
     Path("automation/queue/slices.json").write_text(json.dumps(edited, indent=2) + "\n")
+elif behaviour == "edit-main-queue":  # commits its own file, then edits the repository's queue by its absolute path
+    commit([own])
+    edited = json.loads(Path(queue).read_text())
+    edited["policy"]["supervisor_owned_paths"] = []
+    Path(queue).write_text(json.dumps(edited, indent=2) + "\n")
 elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
     link, _, target = behaviour.split(":", 1)[1].partition("=")
     Path(link).parent.mkdir(parents=True, exist_ok=True)

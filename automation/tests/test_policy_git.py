@@ -6,6 +6,7 @@ repositories, with the user's global and system Git configuration switched off.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -64,6 +65,19 @@ class GitDirtyPathsTest(GitTestCase):
         self.init()
         self.assertEqual([], policy.git_dirty_paths(self.repo))
 
+    def test_a_staged_rename_lists_both_sides(self) -> None:
+        # Without them a rename would hide the path it took away, such as a supervisor-owned file.
+        self.init()
+        self.git("mv", "README.md", "docs.md")
+        self.assertEqual(["README.md", "docs.md"], policy.git_dirty_paths(self.repo))
+
+    def test_a_name_git_would_quote_is_listed_as_it_is(self) -> None:
+        self.init()
+        self.write('automation/queue/\u00e9 "q".json')
+        self.git("add", "-A")
+        self.write("new\ttab.md")
+        self.assertEqual(['automation/queue/\u00e9 "q".json', "new\ttab.md"], policy.git_dirty_paths(self.repo))
+
     def test_a_directory_that_is_not_a_repository(self) -> None:
         with self.assertRaises(policy.ConfigError) as raised:
             policy.git_dirty_paths(self.repo)
@@ -79,7 +93,7 @@ class GitDirtyPathsTest(GitTestCase):
             policy.git_dirty_paths(self.repo)
         self.assertRegex(
             str(raised.exception),
-            rf"\Agit command failed in {re.escape(str(self.repo))}: git diff --name-only --relative\nstderr: fatal: .+\Z",
+            rf"\Agit command failed in {re.escape(str(self.repo))}: git diff --name-only --relative --no-renames -z\nstderr: fatal: .+\Z",
         )
 
     def test_git_missing_from_path(self) -> None:
@@ -90,6 +104,36 @@ class GitDirtyPathsTest(GitTestCase):
             "hint: install Git, or ensure git is on PATH for this process.",
             str(raised.exception),
         )
+
+
+class OwnedDigestsTest(GitTestCase):
+    OWNED = ["automation/queue/", "automation/handoffs/**"]
+
+    def test_only_owned_files_are_taken_and_a_missing_one_is_none(self) -> None:
+        self.write("automation/queue/slices.json", "{}\n")
+        self.write("automation/handoffs/h.json", "h\n")
+        self.write("docs/a.md", "a\n")
+        digests = policy.owned_digests(
+            self.repo,
+            ["automation/queue/slices.json", "./automation/handoffs/h.json", "docs/a.md", "automation/queue/gone.json"],
+            self.OWNED,
+        )
+        sha = lambda data: hashlib.sha256(data).hexdigest()  # noqa: E731
+        expected = {"automation/queue/slices.json": sha(b"{}\n"), "automation/handoffs/h.json": sha(b"h\n")}
+        self.assertEqual(expected | {"automation/queue/gone.json": None}, digests)
+
+    def test_a_changed_removed_or_replaced_file_is_changed(self) -> None:
+        for name in ("a.json", "b.json", "c.json", "d.json"):
+            self.write(f"automation/queue/{name}", "before\n")
+        paths = [f"automation/queue/{name}" for name in ("a.json", "b.json", "c.json", "d.json")]
+        before = policy.owned_digests(self.repo, paths, self.OWNED)
+        self.write("automation/queue/a.json", "after\n")
+        (self.repo / "automation/queue/b.json").unlink()
+        (self.repo / "automation/queue/c.json").unlink()
+        (self.repo / "automation/queue/c.json").mkdir()
+        self.write("automation/queue/d.json", "before\n")  # rewritten with the same bytes: unchanged
+        after = policy.owned_digests(self.repo, before, self.OWNED)
+        self.assertEqual(paths[:3], policy.changed_owned_paths(before, after))
 
 
 class GitHeadTest(GitTestCase):

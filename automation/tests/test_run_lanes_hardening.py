@@ -233,6 +233,35 @@ def test_a_runner_that_edits_the_queue_file_fails(tmp_path, state, monkeypatch, 
     assert repo.statuses()[A] == "failed"
 
 
+def test_a_runner_that_edits_a_queue_file_already_dirty_fails(tmp_path, state, monkeypatch):
+    # The first slice's verdict leaves the queue uncommitted, so it is dirty before the second runs: its
+    # name alone wouldn't show the second runner's edit, but its contents do.
+    repo = repo_with(
+        tmp_path,
+        slice_record(A, 10, allowed_paths=["docs/a/"]),
+        slice_record(B, 20, allowed_paths=["docs/b/"]),
+        behaviours={B: "edit-queue"},
+    )
+    outcome = run_next_over(repo, ["--autonomous-limit", "2"], monkeypatch)
+
+    assert [report["slice_id"] for report in outcome.reports] == [A, B], outcome.stderr
+    assert outcome.reports[0]["queue_status"] == "done"
+    assert (outcome.reports[1]["decision"], outcome.reports[1]["dirty_paths_outside_scope"]) == ("stop_failed", [QUEUE])
+
+
+def test_a_lane_runner_that_edits_the_repository_s_queue_fails_its_slice(tmp_path, state, monkeypatch):
+    # The queue is outside the lane's worktree, so no scope check sees it; the supervisor finds it isn't what it wrote.
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={A: "edit-main-queue"})
+    base = repo.head()
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    assert outcome.exit_code == 2
+    (report,) = outcome.reports
+    assert report["reason"].startswith(f"Supervisor error while handling slice {A}: the queue file ")
+    assert "changed while lanes ran, other than by the supervisor's own writes" in report["reason"]
+    assert repo.head() == base
+
+
 def test_run_next_s_own_queue_write_is_not_held_against_the_slice(tmp_path, state, monkeypatch):
     repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={})
     outcome = run_next_over(repo, [], monkeypatch)

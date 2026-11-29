@@ -186,6 +186,14 @@ class ScopeTest(unittest.TestCase):
                 success(),
             ),
             (
+                "an owned file dirty before the run, which it didn't change, reported",
+                {
+                    "before": ["automation/handoffs/old.json"],
+                    "handoff_document": handoff(dirty_paths_outside_scope=["automation/handoffs/old.json"]),
+                },
+                success(),
+            ),
+            (
                 "an owned file reported without the supervisor's write",
                 {"handoff_document": handoff(dirty_paths_outside_scope=[QUEUE])},
                 failed(SCOPE_REASON, dirty_paths_outside_scope=[QUEUE]),
