@@ -578,7 +578,7 @@ class LaneRun(run_next.Workspace):
     def occupancy(self, lane: Lane) -> int:
         """The lane slots *lane* takes: one, or as many as its children running, when it delegates."""
         state = lane.delegation.state if lane.delegation is not None and not lane.delegation.resumed else None
-        return 1 if state is None else lane_plan.occupancy(len(state.running))
+        return lane_plan.occupancy(0 if state is None else len(state.running))
 
     def slice_ceiling(self) -> int:
         """The ceiling slice admission sees: the run's, less the slots children take beyond their parents' own."""
