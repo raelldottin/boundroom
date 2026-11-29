@@ -34,6 +34,18 @@ def _class_scope_scheduling() -> type:
         def _split_scope(self, nodeid: str) -> str:
             return class_scope(nodeid)
 
+        def remove_node(self, node: Any) -> str | None:
+            # loadscope puts a crashed worker's unfinished unit back on the queue with the test it
+            # crashed in, and hands it to an idle worker before the run stops, which crashes too
+            # (seen on CI's Linux runners). Like xdist's load distribution, report it once.
+            workload = self.assigned_work.get(node, {})
+            crashed = next((nodeid for unit in workload.values() for nodeid, done in unit.items() if not done), None)
+            for unit in workload.values():
+                if crashed in unit:
+                    unit[crashed] = True
+            super().remove_node(node)
+            return crashed
+
     return ClassScopeScheduling
 
 
