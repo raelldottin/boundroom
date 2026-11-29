@@ -42,7 +42,7 @@ no_hermes = local.no_hermes
 
 needs_permissions = pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file modes")
 
-DIRTY_PATHS = "'diff --name-only --relative'"  # the first of git_dirty_paths' three reads
+DIRTY_PATHS = "'diff --name-only --relative --no-renames -z'"  # the first of git_dirty_paths' three reads
 HEAD = "'rev-parse --verify HEAD'"  # git_head, not the handoff check's rev-parse --verify -q HEAD^
 
 
