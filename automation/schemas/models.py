@@ -133,7 +133,7 @@ class QueuePolicy(Contract):
     max_lanes: Annotated[int, Field(ge=1, le=MAX_LANES), Omittable]
     # Commands run in a fresh lane worktree before its runner starts, outside the runner's sandbox.
     lane_setup: Annotated[StrList, Omittable]
-    # Commands run at a lane's merge commit before its slice is marked done (RA-LANE-006).
+    # Commands run at a lane's merge commit before its slice is marked done; required when max_lanes is above 1.
     integration_validations: Annotated[StrList, Omittable]
 
 

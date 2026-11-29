@@ -60,6 +60,36 @@ Path(snapshots, slice_id + ".setup").write_text("yes" if setup_marker.exists() e
 Path(snapshots, slice_id + ".session").write_text(str(os.getsid(0)))
 repository = Path(queue).parents[2]
 
+# Barriers, so a test orders lanes by what happened, never by time: "after:<slice>=<status>;" waits
+# until the repository's queue records that status, "await:<file>;" until another agent's snapshot
+# file exists. Each gives up after five minutes, so a broken test fails instead of hanging.
+def wait_for(ready, what):
+    deadline = time.monotonic() + 300
+    while not ready():
+        if time.monotonic() > deadline:
+            sys.exit("the scripted agent gave up waiting for " + what)
+        time.sleep(0.02)
+
+def status_of(other):
+    try:
+        return next(item["status"] for item in json.loads(Path(queue).read_text())["slices"] if item["slice_id"] == other)
+    except (OSError, ValueError, StopIteration):
+        return None  # read while the supervisor was writing it
+
+# "next:<slice>;" makes the handoff recommend that slice next.
+recommended = ""
+while behaviour.startswith(("after:", "await:", "next:")):
+    head, _, behaviour = behaviour.partition(";")
+    kind, _, what = head.partition(":")
+    if kind == "next":
+        recommended = what
+    elif kind == "after":
+        other, _, wanted = what.partition("=")
+        wait_for(lambda: status_of(other) == wanted, what)
+    else:
+        wait_for(lambda: Path(snapshots, what).exists(), what)
+behaviour = behaviour or "done"
+
 def git(*args):
     subprocess.run(["git", *args], check=True, capture_output=True)
 
@@ -72,14 +102,23 @@ def commit(paths, text="change\n"):
 
 if behaviour.startswith("exit:"):
     sys.exit(int(behaviour.split(":")[1]))
+# These wait to be stopped. One that isn't fails, rather than going on to a done handoff.
 if behaviour.startswith("signal:"):
     os.kill(int(behaviour.split(":")[1]), signal.SIGTERM)
-    time.sleep(60)
+    time.sleep(300)
+    sys.exit("the scripted agent was not stopped")
+if behaviour.startswith("kill9:"):  # kill9:<file holding the supervisor's pid>
+    os.kill(int(Path(behaviour.split(":", 1)[1]).read_text()), signal.SIGKILL)
+    time.sleep(300)
+    sys.exit("the scripted agent was not stopped")
 if behaviour == "sleep":
-    time.sleep(60)
+    time.sleep(300)
+    sys.exit("the scripted agent was not stopped")
 
 record = next(item for item in json.loads(Path(queue).read_text())["slices"] if item["slice_id"] == slice_id)
-own = "docs/" + slice_id + ".md"
+# The agent's own file, inside the slice's first allowed directory, so slices with disjoint paths stay disjoint.
+first = (record["allowed_paths"] or ["docs/"])[0]
+own = (first if first.endswith("/") else "docs/") + slice_id + ".md"
 touched = [own]
 status = "done"
 if behaviour in ("done", "commit-handoff", "edit-handoff", "failed", "blocked", "nohandoff"):
@@ -104,12 +143,27 @@ elif behaviour == "move-main":
 elif behaviour == "switch-branch":
     commit([own])
     subprocess.run(["git", "-C", str(repository), "checkout", "-q", "-b", "elsewhere"], check=True)
+elif behaviour.startswith("shared:"):  # shared:<path>, a supervisor-owned file every such lane writes its own way
+    shared = behaviour.split(":", 1)[1]  # the supervisor's own path, which the handoff doesn't list as touched
+    Path(shared).parent.mkdir(parents=True, exist_ok=True)
+    Path(shared).write_text(slice_id + " was here\n")
+    Path(own).parent.mkdir(parents=True, exist_ok=True)
+    Path(own).write_text("change\n")
+    git("add", "-f", "--", own, shared)
+    git("commit", "-q", "-m", slice_id)
+elif behaviour == "conflict-main":
+    commit([own])
+    # Someone commits the same file to the repository's branch, differently, while the lane runs.
+    Path(repository, own).parent.mkdir(parents=True, exist_ok=True)
+    Path(repository, own).write_text("committed on the branch meanwhile\n")
+    subprocess.run(["git", "-C", str(repository), "add", "--", own], check=True)
+    subprocess.run(["git", "-C", str(repository), "commit", "-q", "-m", "meanwhile"], check=True)
 elif behaviour == "block-ff":
     commit([own])
     Path(repository, own).write_text("an untracked file the fast-forward would overwrite\n")
 if behaviour == "nohandoff":
     sys.exit(0)
-recommended = "someone-else" if behaviour == "next-other" else ""
+recommended = "someone-else" if behaviour == "next-other" else recommended
 Path(handoff).parent.mkdir(parents=True, exist_ok=True)
 Path(handoff).write_text(json.dumps({
     "slice_id": slice_id, "status": status, "summary": "Scripted.", "files_touched": touched,

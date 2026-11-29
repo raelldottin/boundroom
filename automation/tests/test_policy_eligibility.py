@@ -315,6 +315,22 @@ class ValidateQueueIntegrityTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(expected, policy.validate_queue_integrity(queue(*slices)))
 
+    def test_several_in_progress_slices_are_allowed_only_when_each_is_a_lane_attempts(self) -> None:
+        two = queue(slice_record("a", status="in_progress"), slice_record("b", status="in_progress"), slice_record("c"))
+        cases = (
+            ("each is a lane's", {"a", "b"}, []),
+            ("more lanes than in_progress slices", {"a", "b", "c", "d"}, []),
+            ("one isn't a lane's", {"a"}, ["at most one slice may be in_progress, unless each is a lane attempt's"]),
+            ("no lanes at all", set(), ["at most one slice may be in_progress"]),
+        )
+        for name, lanes, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(expected, policy.validate_queue_integrity(two, lane_slice_ids=lanes))
+
+    def test_one_in_progress_slice_needs_no_lane(self) -> None:
+        one = queue(slice_record("a", status="in_progress"), slice_record("b"))
+        self.assertEqual([], policy.validate_queue_integrity(one, lane_slice_ids={"b"}))
+
 
 class QueueLookupTest(unittest.TestCase):
     def test_set_slice_status_returns_a_changed_copy(self) -> None:

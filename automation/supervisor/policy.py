@@ -7,7 +7,7 @@ import tempfile
 from dataclasses import dataclass, field
 from operator import itemgetter
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ValidationError
 
@@ -332,7 +332,12 @@ def _format_error(error: Mapping[str, Any]) -> str:
     return f"{path}: {error['msg']}, found {error['input']!r}"
 
 
-def load_queue(queue_path: Path) -> dict[str, Any]:
+def load_queue(queue_path: Path, *, lane_slice_ids: Collection[str] = ()) -> dict[str, Any]:
+    """The queue at *queue_path*, valid against its schema and the integrity rules.
+
+    *lane_slice_ids* are the slices of lane attempts that may be ``in_progress`` beside each other
+    (``validate_queue_integrity``). Only ``run_lanes`` passes any.
+    """
     if not queue_path.exists():
         raise ConfigError(
             f"queue file not found: {queue_path}\n"
@@ -344,7 +349,7 @@ def load_queue(queue_path: Path) -> dict[str, Any]:
     if not validation.is_valid:
         raise ValueError("Invalid queue file:\n- " + "\n- ".join(validation.errors))
 
-    integrity_errors = validate_queue_integrity(queue_data)
+    integrity_errors = validate_queue_integrity(queue_data, lane_slice_ids=lane_slice_ids)
     if integrity_errors:
         raise ValueError("Queue integrity failure:\n- " + "\n- ".join(integrity_errors))
 
@@ -359,7 +364,12 @@ def load_handoff(handoff_path: Path) -> dict[str, Any]:
     return handoff
 
 
-def validate_queue_integrity(queue_data: dict[str, Any]) -> list[str]:
+def validate_queue_integrity(queue_data: dict[str, Any], *, lane_slice_ids: Collection[str] = ()) -> list[str]:
+    """What breaks the queue's integrity rules.
+
+    At most one slice may be ``in_progress``, unless every ``in_progress`` slice is one of
+    *lane_slice_ids*: the slices of the lane attempts ``run_lanes`` has open (SPEC-014 "Recovery").
+    """
     errors: list[str] = []
     slices = queue_data.get("slices", [])
     slice_ids: list[str] = [slice_record["slice_id"] for slice_record in slices]
@@ -367,9 +377,13 @@ def validate_queue_integrity(queue_data: dict[str, Any]) -> list[str]:
     if len(slice_ids) != len(set(slice_ids)):
         errors.append("slice_id values must be unique")
 
-    active_count = sum(1 for slice_record in slices if slice_record["status"] == "in_progress")
-    if active_count > 1:
-        errors.append("at most one slice may be in_progress")
+    active = [slice_record["slice_id"] for slice_record in slices if slice_record["status"] == "in_progress"]
+    if len(active) > 1 and not set(active) <= set(lane_slice_ids):
+        errors.append(
+            "at most one slice may be in_progress, unless each is a lane attempt's"
+            if lane_slice_ids
+            else "at most one slice may be in_progress"
+        )
 
     known_ids = set(slice_ids)
     for slice_record in slices:

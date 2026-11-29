@@ -220,17 +220,25 @@ class CreateTest(LaneRepoTestCase):
         lane = self.create()
         self.assertEqual(lw.live_lanes(self.repo, self.environ), [lw.LaneWorktree(lane.path, lane.branch, self.base)])
 
-    def test_refuses_a_second_lane_while_one_exists(self) -> None:
+    def test_refuses_a_second_lane_while_one_is_kept(self) -> None:
         first = self.create()
-        with self.assertRaisesRegex(lw.LaneRefused, "already exists at " + str(first.path)):
+        with self.assertRaisesRegex(lw.LaneRefused, "a lane workspace is kept at " + str(first.path)):
             self.create("RA-LANE-003", "a2")
         self.assertNotIn("boundroom/lane/RA-LANE-003/a2", self.branches())
         self.assertFalse((self.expected_root() / "a2").exists())
 
+    def test_makes_a_lane_beside_the_lanes_the_caller_is_running(self) -> None:
+        first = self.create()
+        second = lw.create(self.repo, "RA-LANE-003", "a2", self.base, self.environ, beside={first.path})
+        self.assertEqual(second.path, self.expected_root() / "a2")
+        self.assertEqual(sorted(lane.path for lane in lw.live_lanes(self.repo, self.environ)), sorted([first.path, second.path]))
+        with self.assertRaisesRegex(lw.LaneRefused, "is kept at " + str(second.path)):
+            lw.create(self.repo, "RA-LANE-004", "a3", self.base, self.environ, beside={first.path})
+
     def test_refuses_a_second_lane_kept_outside_the_root_on_a_lane_branch(self) -> None:
         elsewhere = self.temp_dir() / "lane"
         self.git("worktree", "add", "-q", "-b", "boundroom/lane/old/a0", str(elsewhere), self.base)
-        with self.assertRaisesRegex(lw.LaneRefused, "already exists"):
+        with self.assertRaisesRegex(lw.LaneRefused, "is kept at"):
             self.create()
 
     def test_a_new_lane_can_start_once_the_last_is_removed(self) -> None:

@@ -657,6 +657,35 @@ def read_records(lane_root: Path) -> list[LoadedAttempt]:
     return loaded
 
 
+def open_slice_ids(attempts: Sequence[LoadedAttempt]) -> frozenset[str]:
+    """The slices of the open records: those that may be ``in_progress`` beside each other."""
+    return frozenset(item.slice_id for item in attempts if isinstance(item, AttemptRecord) and item.is_open)
+
+
+def load_queue(queue_path: Path, lane_root: Path, attempts: Optional[Sequence[LoadedAttempt]] = None) -> dict:
+    """The JSON queue, where several slices may be ``in_progress`` if each has an open record under *lane_root*.
+
+    One interrupted run of several lanes can leave several slices ``in_progress`` (SPEC-014
+    "Recovery"). Any other ``in_progress`` slice beside them still breaks the queue's integrity.
+    """
+    loaded = read_records(lane_root) if attempts is None else attempts
+    return policy.load_queue(queue_path, lane_slice_ids=open_slice_ids(loaded))
+
+
+def load_queue_to_reconcile(queue_path: Path) -> dict:
+    """The JSON queue, with any number of slices ``in_progress``: resolving them is what reconcile is for.
+
+    An interrupted run can leave a slice ``in_progress`` whose record is unreadable or already
+    closed. ``start_refusal`` refuses every ``in_progress`` slice anyway, with the hint to reconcile.
+    """
+    raw = policy.load_json(queue_path) if queue_path.exists() else {}
+    slices = raw.get("slices") if isinstance(raw, dict) else None
+    in_progress = [
+        item.get("slice_id") for item in slices or [] if isinstance(item, dict) and item.get("status") == "in_progress"
+    ]
+    return policy.load_queue(queue_path, lane_slice_ids=[slice_id for slice_id in in_progress if isinstance(slice_id, str)])
+
+
 def set_aside(path: Path, now: datetime) -> Path:
     """Rename an unreadable record so it stops blocking, and keep it for a person to read."""
     stem = f"{path.name}.unreadable-{now.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
@@ -718,8 +747,8 @@ def reconcile(repo_root: Path, queue_path: Path, lane_root: Path, environ: Mappi
 
     The caller holds ``runner_profile.run_lock``, so no runner or other run writes the queue meanwhile.
     """
-    queue_data = policy.load_queue(queue_path)
     loaded = read_records(lane_root)
+    queue_data = load_queue_to_reconcile(queue_path)
     records = [item for item in loaded if isinstance(item, AttemptRecord)]
     unreadable = [item for item in loaded if isinstance(item, UnreadableAttempt)]
     plan = decide_reconcile(queue_data, gather_facts(repo_root, records, environ), unreadable)
@@ -822,10 +851,11 @@ def record_interrupted(queue_path: Path, lane_root: Path, lanes: Sequence[Runnin
 
 def record_interrupted_attempts(queue_path: Path, lane_root: Path, records: Sequence[AttemptRecord], now: datetime) -> None:
     """``record_interrupted`` for attempts by their records, including one whose runner hadn't started."""
-    on_disk = {item.attempt_id: item for item in read_records(lane_root) if isinstance(item, AttemptRecord)}
+    loaded = read_records(lane_root)
+    on_disk = {item.attempt_id: item for item in loaded if isinstance(item, AttemptRecord)}
     current = [on_disk.get(record.attempt_id, record) for record in records]
     open_records = [record for record in current if record.is_open]
-    queue_data = policy.load_queue(queue_path)
+    queue_data = load_queue(queue_path, lane_root, loaded)
     failed: set[str] = set()
     for record in open_records:
         found = policy.find_slice(queue_data, record.slice_id)

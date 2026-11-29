@@ -2,8 +2,8 @@
 
 ``admit`` is the rule SPEC-014 "How many lanes run" states, as a pure function: it reads only
 its arguments, with no clock, environment, Git, subprocess or file access, so every case is an
-output-based test. The lane controller, ``run_lanes`` (RA-LANE-005), calls it to pick each
-slice; with several lanes (RA-LANE-006) it will call it each time a lane starts or ends.
+output-based test. The lane controller, ``run_lanes``, calls it each time a lane starts or ends
+(RA-LANE-006).
 
     lanes started now = min(free lane slots under the ceiling,
                             slices admissible now,

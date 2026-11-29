@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Callable, Collection, Generator, Mapping, Optional, Sequence, TypeVar
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -99,13 +99,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 class JsonQueue:
-    """The JSON queue file, today's operational authority."""
+    """The JSON queue file, today's operational authority.
 
-    def __init__(self, path: Path) -> None:
+    ``lane_slice_ids`` names the slices that may be ``in_progress`` beside each other: none for
+    ``run_next``, and the slices of the lanes in flight for ``run_lanes`` (SPEC-014).
+    """
+
+    def __init__(self, path: Path, lane_slice_ids: Callable[[], Collection[str]] = tuple) -> None:
         self.path = path
+        self.lane_slice_ids = lane_slice_ids
 
     def load(self) -> dict:
-        return policy.load_queue(self.path)
+        return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
 
     def set_status(self, slice_record: dict, status: str, reason: str = "", handoff_path: Optional[Path] = None) -> None:
         policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
@@ -556,6 +561,45 @@ def judge_step(
 Launcher = Callable[[str, Path, Optional[Mapping[str, str]], float], int]
 
 
+@dataclass(frozen=True)
+class Launch:
+    """The agent command a slice waits on, as a ``Launcher`` takes it."""
+
+    command: str
+    cwd: Path
+    env: Optional[Mapping[str, str]]
+    timeout_seconds: float
+
+
+Result = TypeVar("Result")
+# One slice's steps (slice_steps): they yield the agent command, are sent its exit code, and return
+# the run's exit code when the slice stops the run, or None when the run may go on.
+SliceSteps = Generator[Launch, int, Optional[int]]
+
+
+@dataclass
+class Run:
+    """What a run sets up once, and every slice it runs shares. ``completed_runs`` counts the judged slices."""
+
+    args: argparse.Namespace
+    repo_root: Path
+    environ: Mapping[str, str]
+    handoff_dir: Path
+    memory_config: Optional[memory.MemoryConfig]
+    store: JsonQueue | KanbanQueue
+    tracer: telemetry.Telemetry
+    telemetry_settings_resolved: telemetry_settings.TelemetrySettings
+    telemetry_report: dict
+    content: bool
+    profile: Optional[runner_profile.RunnerProfile]
+    profile_record: Optional[dict]
+    report_file: Optional[Path]
+    agent_command_template: str
+    requested_runner: str
+    limit: int
+    completed_runs: int = 0
+
+
 def launch_in_place(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
     """How run_next has always run the agent: one shell, waited on, killed when the timeout passes."""
     return subprocess.run(command, cwd=cwd, shell=True, timeout=timeout_seconds, env=env).returncode
@@ -565,11 +609,12 @@ class Workspace:
     """Where the supervisor runs and measures a claimed slice. This one is run_next's: the repository's own worktree.
 
     Every hook here keeps run_next's behavior exactly as it was. ``run_lanes`` (SPEC-014) passes a
-    subclass that runs each slice in a lane worktree, and run_next never imports it. The loop in
-    ``_supervise`` calls the hooks in this order: ``select``, ``refusal``, ``root``, then for a
-    claim ``before_claim`` (and ``unclaimed`` if the claim's write fails), ``prepare``, the agent
-    through ``launch``, ``settle`` and ``recorded``, or ``failed`` when the slice fails under the
-    supervisor. ``report`` shapes each claimed slice's report.
+    subclass that runs each slice in a lane worktree, and run_next never imports it. ``_supervise``
+    hands the run to ``supervise``, whose loop calls ``select``, then each slice's steps
+    (``slice_steps``) call the hooks in this order: ``refusal``, ``root``, then for a claim
+    ``before_claim`` (and ``unclaimed`` if the claim's write fails), ``prepare``, the agent through
+    ``launch``, ``judging_queue``, ``settle`` and ``recorded``, or ``failed`` when the slice fails
+    under the supervisor. ``report`` shapes each claimed slice's report.
     """
 
     entry_point: settings.EntryPoint = "run_next"
@@ -579,6 +624,10 @@ class Workspace:
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
+
+    def supervise(self, run: Run) -> int:
+        """Run the run's slices and return its exit code: run_next's runs them one after another."""
+        return supervise_in_order(run, self)
 
     def select(self, queue_data: dict, include_blocked: bool) -> NothingEligible | Selected:
         return select_step(queue_data, include_blocked)
@@ -600,6 +649,10 @@ class Workspace:
     def prepare(self, queue_policy: dict, handoff_path: Path, dirty_paths_before_run: list[str]) -> list[str]:
         """Make the worktree ready after the claim. Returns the dirty paths the slice's own changes are measured against."""
         return dirty_paths_before_run
+
+    def judging_queue(self, queue_data: dict) -> dict:
+        """The queue the verdict is judged against, once the agent has run: run_next's own copy."""
+        return queue_data
 
     def settle(self, queue_status: str, head_sha: str, handoff_relative: str) -> Optional[Failure]:
         """Act on the verdict before the store records it. A failure fails the slice instead."""
@@ -675,276 +728,322 @@ def _supervise(
             settings.resolve("autonomous_limit", setting_sources).value, queue_data["policy"]["consecutive_autonomous_limit"]
         )
     )
-    completed_runs = 0
+    return workspace.supervise(
+        Run(
+            args=args,
+            repo_root=repo_root,
+            environ=environ,
+            handoff_dir=handoff_dir,
+            memory_config=memory_config,
+            store=store,
+            tracer=tracer,
+            telemetry_settings_resolved=telemetry_settings_resolved,
+            telemetry_report=telemetry_report,
+            content=content,
+            profile=profile,
+            profile_record=profile_record,
+            report_file=report_file,
+            agent_command_template=agent_command_template,
+            requested_runner=requested_runner,
+            limit=limit,
+        )
+    )
 
+
+def supervise_in_order(run: Run, workspace: Workspace) -> int:
+    """Select and run slices one after another until one stops the run, or none is eligible."""
     while True:
-        queue_data = store.load()
-        selection = workspace.select(queue_data, args.include_blocked)
+        queue_data = run.store.load()
+        selection = workspace.select(queue_data, run.args.include_blocked)
         if isinstance(selection, NothingEligible):
-            tracer.mark("boundroom.select", result="none eligible")
+            run.tracer.mark("boundroom.select", result="none eligible")
             for line in selection.lines:
                 print(line)
             return 0
-        next_slice = selection.slice_record
+        stop = drive(slice_steps(run, workspace, selection.slice_record, queue_data), workspace.launch)
+        if stop is not None:
+            return stop
 
-        tracer.mark("boundroom.select", slice_id=next_slice["slice_id"])
-        dirty_paths_before_run = policy.git_dirty_paths(repo_root)
-        plan = plan_step(
-            next_slice, dirty_paths_before_run=dirty_paths_before_run, queue_policy=queue_data["policy"], dry_run=args.dry_run
-        )
-        if isinstance(plan, Refuse):
-            print(plan.message, file=sys.stderr)
-            return 2
-        refusal = workspace.refusal(next_slice, dirty_paths_before_run, queue_data["policy"])
-        if refusal:
-            print(refusal, file=sys.stderr)
-            return 2
 
-        timestamp_token = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        handoff_filename = policy.make_handoff_filename(next_slice["slice_id"], timestamp_token)
-        # The worktree the agent runs in. run_next's is the repository's own, where handoff_dir is.
-        work_root = workspace.root(next_slice, timestamp_token)
-        handoff_path = work_root / args.handoff_dir / handoff_filename
-        context_bundle = build_context_bundle(
-            repo_root=repo_root,
-            queue_path=repo_root / args.queue,
-            handoff_dir=handoff_dir,
-            slice_id=next_slice["slice_id"],
-            memory_config=memory_config,
-            memory_project=args.memory_project,
-            queue_data=queue_data,
-        )
-        bundle_text = json.dumps(context_bundle, sort_keys=True, ensure_ascii=False)
-        tracer.mark(
-            "boundroom.context",
-            document_count=len(context_bundle["documents"]),
-            bundle_sha256=hashlib.sha256(bundle_text.encode("utf-8")).hexdigest(),
-            **({"bundle_text": bundle_text} if content else {}),
-        )
-        # Rendered before the claim, and by a dry run too. A template the supervisor can't fill, such
-        # as a consumer's customized slice.md with a placeholder a release renamed, or runner rules it
-        # can't read, then stops the run with the slice still queued instead of failing it.
-        prompt_text = render_prompt(
-            repo_root=repo_root, slice_record=next_slice, context_bundle=context_bundle, handoff_path=handoff_path
-        )
+def drive(steps: Generator[Launch, int, Result], launch: Launcher) -> Result:
+    """Run *steps* to their end, running each agent command they wait on with *launch*.
 
-        if isinstance(plan, DryRun):
-            report = dry_run_report(
-                next_slice,
-                handoff_path=handoff_path,
-                context_bundle=context_bundle,
-                telemetry_report=telemetry_report,
-                profile_record=profile_record,
-                queue_data=queue_data,
-                include_blocked=args.include_blocked,
-            )
-            emit(report, report_file)
-            return 0
-
-        # The commit the slice starts from, read before anything is claimed: its own commits are
-        # measured from here, for the scope check and the git diff --check replay.
-        base_commit_sha = policy.git_head(repo_root)
-        workspace.before_claim(next_slice, base_commit_sha, tracer.run_id)
-        try:
-            store.set_status(next_slice, "in_progress")
-        except Exception:
-            workspace.unclaimed(next_slice)
-            raise
-
-        fail_started = False
-
-        def record_failure(failure: Failure) -> int:
-            """Fail the slice in the store, and report it. Returns the run's exit code."""
-            nonlocal fail_started
-            fail_started = True
-            tracer.mark(
-                "boundroom.decision",
-                error_code=failure.code,
-                verdict="failed",
-                reason=telemetry.without_root(failure.reason, repo_root),
-            )
-            tracer.metric("boundroom.slice.decisions", decision="failed", queue_status="failed")
-            write_error: Optional[str] = None
+    An error from *launch* is raised in the steps where they wait, as if they had called it.
+    """
+    try:
+        request = next(steps)
+        while True:
             try:
-                store.set_status(next_slice, "failed", failure.reason, handoff_path)
-            except Exception as error:
-                write_error = str(error)
+                exit_code = launch(request.command, request.cwd, request.env, request.timeout_seconds)
+            except BaseException as error:  # noqa: BLE001 - raised in the steps, which handle it or let it out
+                request = steps.throw(error)
             else:
-                tracer.mark("boundroom.board.record", verdict="failed")
-            try:
-                head_sha: Optional[str] = policy.git_head(work_root)
-            except Exception:  # the report must still go out if git itself is what failed
-                head_sha = None
-            workspace.failed(failure, write_error, handoff_path)
-            report = failure_report(
-                failure,
-                write_error,
-                slice_record=next_slice,
-                completed_runs=completed_runs,
-                autonomous_limit=limit,
-                telemetry=telemetry_report,
-                runner_profile=profile_record,
-                base_sha=base_commit_sha,
-                head_sha=head_sha,
-            )
-            emit(workspace.report(report), report_file)
-            return failure.exit_code
+                request = steps.send(exit_code)
+    except StopIteration as stop:
+        return stop.value
 
-        # From the claim until the verdict is recorded, any error fails the slice through record_failure().
-        # Escaping would leave it in_progress with no report, and the next run would refuse to start.
+
+def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: dict) -> SliceSteps:
+    """Claim, run and judge one selected slice. Yields the agent command to run, and is sent its exit code.
+
+    Returns the run's exit code when this slice stops the run, or None when the run may go on.
+    """
+    run.tracer.mark("boundroom.select", slice_id=next_slice["slice_id"])
+    dirty_paths_before_run = policy.git_dirty_paths(run.repo_root)
+    plan = plan_step(
+        next_slice, dirty_paths_before_run=dirty_paths_before_run, queue_policy=queue_data["policy"], dry_run=run.args.dry_run
+    )
+    if isinstance(plan, Refuse):
+        print(plan.message, file=sys.stderr)
+        return 2
+    refusal = workspace.refusal(next_slice, dirty_paths_before_run, queue_data["policy"])
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
+
+    timestamp_token = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    handoff_filename = policy.make_handoff_filename(next_slice["slice_id"], timestamp_token)
+    # The worktree the agent runs in. run_next's is the repository's own, where run.handoff_dir is.
+    work_root = workspace.root(next_slice, timestamp_token)
+    handoff_path = work_root / run.args.handoff_dir / handoff_filename
+    context_bundle = build_context_bundle(
+        repo_root=run.repo_root,
+        queue_path=run.repo_root / run.args.queue,
+        handoff_dir=run.handoff_dir,
+        slice_id=next_slice["slice_id"],
+        memory_config=run.memory_config,
+        memory_project=run.args.memory_project,
+        queue_data=queue_data,
+    )
+    bundle_text = json.dumps(context_bundle, sort_keys=True, ensure_ascii=False)
+    run.tracer.mark(
+        "boundroom.context",
+        document_count=len(context_bundle["documents"]),
+        bundle_sha256=hashlib.sha256(bundle_text.encode("utf-8")).hexdigest(),
+        **({"bundle_text": bundle_text} if run.content else {}),
+    )
+    # Rendered before the claim, and by a dry run too. A template the supervisor can't fill, such
+    # as a consumer's customized slice.md with a placeholder a release renamed, or runner rules it
+    # can't read, then stops the run with the slice still queued instead of failing it.
+    prompt_text = render_prompt(
+        repo_root=run.repo_root, slice_record=next_slice, context_bundle=context_bundle, handoff_path=handoff_path
+    )
+
+    if isinstance(plan, DryRun):
+        report = dry_run_report(
+            next_slice,
+            handoff_path=handoff_path,
+            context_bundle=context_bundle,
+            telemetry_report=run.telemetry_report,
+            profile_record=run.profile_record,
+            queue_data=queue_data,
+            include_blocked=run.args.include_blocked,
+        )
+        emit(report, run.report_file)
+        return 0
+
+    # The commit the slice starts from, read before anything is claimed: its own commits are
+    # measured from here, for the scope check and the git diff --check replay.
+    base_commit_sha = policy.git_head(run.repo_root)
+    workspace.before_claim(next_slice, base_commit_sha, run.tracer.run_id)
+    try:
+        run.store.set_status(next_slice, "in_progress")
+    except Exception:
+        workspace.unclaimed(next_slice)
+        raise
+
+    fail_started = False
+
+    def record_failure(failure: Failure) -> int:
+        """Fail the slice in the run.store, and report it. Returns the run's exit code."""
+        nonlocal fail_started
+        fail_started = True
+        run.tracer.mark(
+            "boundroom.decision",
+            error_code=failure.code,
+            verdict="failed",
+            reason=telemetry.without_root(failure.reason, run.repo_root),
+        )
+        run.tracer.metric("boundroom.slice.decisions", decision="failed", queue_status="failed")
+        write_error: Optional[str] = None
         try:
-            queue_data = policy.set_slice_status(queue_data, next_slice["slice_id"], "in_progress")
-            tracer.mark("boundroom.claim", slice_id=next_slice["slice_id"], base_sha=base_commit_sha, result="claimed")
-            dirty_paths_before_judging = workspace.prepare(queue_data["policy"], handoff_path, dirty_paths_before_run)
-            session_started = time.monotonic()
-            session_outcome = "error"
-            try:
-                # What Boundroom knows for certain about the runner, under boundroom.* names. The model,
-                # tokens and provider are the runner's, unseen here, so no gen_ai.* attribute is set.
-                runner_attributes = {"boundroom.runner.requested": requested_runner}
-                if profile is not None:
-                    runner_attributes["boundroom.runner.profile"] = profile.effective
-                with tracer.span("boundroom.agent_session", slice_id=next_slice["slice_id"], **runner_attributes) as session:
-                    runner_telemetry = telemetry.runner_environment(
-                        telemetry_settings_resolved, environ, session, tracer.run_id, next_slice["slice_id"]
-                    )
-                    if tracer.enabled:
-                        telemetry_report.update(runner_telemetry.report())
-                    exit_code = run_agent(
-                        repo_root=work_root,
-                        queue_data=queue_data,
-                        slice_record=next_slice,
-                        prompt_text=prompt_text,
-                        context_bundle=context_bundle,
-                        handoff_path=handoff_path,
-                        command_template=agent_command_template,
-                        profile=profile,
-                        extra_env=runner_telemetry.variables,
-                        environ=environ,
-                        launch=workspace.launch,
-                    )
-                    session_outcome = telemetry_metrics.session_outcome(exit_code)
-                    tracer.annotate(session, exit_code=exit_code)
-                    if exit_code != 0:
-                        tracer.fail(session, session_error(exit_code))
-            except Exception as error:  # pragma: no cover - last-resort queue recovery
-                if isinstance(error, subprocess.TimeoutExpired):
-                    session_outcome = "timeout"
-                return record_failure(fail(f"Supervisor error while running slice: {error}", "supervisor_error"))
-            finally:
-                tracer.metric(
-                    "boundroom.agent_session.duration",
-                    time.monotonic() - session_started,
-                    entry="run_next",
-                    outcome=session_outcome,
-                    runner=requested_runner,
-                )
-
-            failure = session_failure(exit_code, next_slice["slice_id"])
-            if failure:
-                return record_failure(failure)
-
-            read = read_handoff(handoff_path)
-            if isinstance(read, HandoffLoaded):
-                tracer.mark(
-                    "boundroom.handoff.evaluate",
-                    handoff_sha256=hashlib.sha256(read.raw).hexdigest(),
-                    status=read.data["status"],
-                    schema_result="valid",
-                    **({"handoff_text": read.raw.decode("utf-8", errors="replace")} if content else {}),
-                )
-            failure = handoff_failure(read, next_slice["slice_id"], handoff_path)
-            if failure:
-                return record_failure(failure)
-            assert isinstance(read, HandoffLoaded)  # handoff_failure refused every other read
-            handoff = read.data
-
-            # Git failures get their own reason code; anything else falls to the guard below.
-            try:
-                dirty_paths_after_run = policy.git_dirty_paths(work_root)
-                committed_paths = policy.git_committed_paths(work_root, base_commit_sha)
-                post_run_commit_sha = policy.git_head(work_root)
-            except (policy.ConfigError, OSError, subprocess.SubprocessError) as error:
-                return record_failure(fail(f"Git error after slice {next_slice['slice_id']} ran: {error}", "git_error"))
-
-            validation_replays: list[policy.ValidationReplayResult] = []
-            if handoff["status"] == "done":
-                validation_replays = policy.replay_validation_commands(
-                    repo_root=work_root,
-                    required_validations=next_slice["required_validations"],
-                    validations_passed=handoff["validations_passed"],
-                    base_sha=base_commit_sha,
-                )
-            for replay in validation_replays:
-                tracer.mark(
-                    "boundroom.validation.replay", command=replay.command, base_sha=base_commit_sha, success=replay.success
-                )
-                tracer.metric("boundroom.validation.replays", entry="run_next", success=replay.success)
-            handoff_relative = repo_relative(handoff_path, work_root)
-            handoff_commit_parent = policy.git_handoff_commit_parent(work_root, base_commit_sha, handoff_relative)
-            proof_facts = (
-                None
-                if workspace.proof_root is None
-                else policy.observe_proof_files(
-                    workspace.proof_root, next_slice, handoff, post_run_commit_sha, handoff_commit_parent
-                )
-            )
-            decision = policy.evaluate_completion(
-                queue_data=queue_data,
-                slice_record=next_slice,
-                handoff=handoff,
-                dirty_paths_before_run=dirty_paths_before_judging,
-                dirty_paths_after_run=dirty_paths_after_run,
-                completed_autonomous_runs=completed_runs + 1,
-                run_limit=limit,
-                validation_replays=validation_replays,
-                post_run_commit_sha=post_run_commit_sha,
-                committed_paths=committed_paths,
-                handoff_path=handoff_relative,
-                handoff_commit_parent=handoff_commit_parent,
-                proof_facts=proof_facts,
-            )
-            failure = workspace.settle(decision.queue_status, post_run_commit_sha, handoff_relative)
-            if failure:
-                return record_failure(failure)
-            completed_runs += 1
-
-            verdict = judge_step(
-                next_slice,
-                decision,
-                completed_runs=completed_runs,
-                autonomous_limit=limit,
-                telemetry=telemetry_report,
-                runner_profile=profile_record,
-                base_sha=base_commit_sha,
-                head_sha=post_run_commit_sha,
-            )
-            tracer.mark(
-                "boundroom.decision",
-                error_code=telemetry.verdict_error(decision.decision),
-                verdict=decision.decision,
-                reason=telemetry.without_root(decision.stop_reason, repo_root),
-                changed_file_count=decision.changed_file_count,
-                report_sha256=verdict.report_sha256,
-            )
-            store.set_status(next_slice, decision.queue_status, verdict.store_reason, handoff_path)
+            run.store.set_status(next_slice, "failed", failure.reason, handoff_path)
         except Exception as error:
-            if fail_started:
-                raise  # record_failure() itself broke: calling it again could record the slice twice
-            return record_failure(
-                fail(f"Supervisor error while handling slice {next_slice['slice_id']}: {error}", "supervisor_error")
+            write_error = str(error)
+        else:
+            run.tracer.mark("boundroom.board.record", verdict="failed")
+        try:
+            head_sha: Optional[str] = policy.git_head(work_root)
+        except Exception:  # the report must still go out if git itself is what failed
+            head_sha = None
+        workspace.failed(failure, write_error, handoff_path)
+        report = failure_report(
+            failure,
+            write_error,
+            slice_record=next_slice,
+            completed_runs=run.completed_runs,
+            autonomous_limit=run.limit,
+            telemetry=run.telemetry_report,
+            runner_profile=run.profile_record,
+            base_sha=base_commit_sha,
+            head_sha=head_sha,
+        )
+        emit(workspace.report(report), run.report_file)
+        return failure.exit_code
+
+    # From the claim until the verdict is recorded, any error fails the slice through record_failure().
+    # Escaping would leave it in_progress with no report, and the next run would refuse to start.
+    try:
+        queue_data = policy.set_slice_status(queue_data, next_slice["slice_id"], "in_progress")
+        run.tracer.mark("boundroom.claim", slice_id=next_slice["slice_id"], base_sha=base_commit_sha, result="claimed")
+        dirty_paths_before_judging = workspace.prepare(queue_data["policy"], handoff_path, dirty_paths_before_run)
+        session_started = time.monotonic()
+        session_outcome = "error"
+        try:
+            # What Boundroom knows for certain about the runner, under boundroom.* names. The model,
+            # tokens and provider are the runner's, unseen here, so no gen_ai.* attribute is set.
+            runner_attributes = {"boundroom.runner.requested": run.requested_runner}
+            if run.profile is not None:
+                runner_attributes["boundroom.runner.profile"] = run.profile.effective
+            with run.tracer.span("boundroom.agent_session", slice_id=next_slice["slice_id"], **runner_attributes) as session:
+                runner_telemetry = telemetry.runner_environment(
+                    run.telemetry_settings_resolved, run.environ, session, run.tracer.run_id, next_slice["slice_id"]
+                )
+                if run.tracer.enabled:
+                    run.telemetry_report.update(runner_telemetry.report())
+                exit_code = yield from agent_steps(
+                    repo_root=work_root,
+                    queue_data=queue_data,
+                    slice_record=next_slice,
+                    prompt_text=prompt_text,
+                    context_bundle=context_bundle,
+                    handoff_path=handoff_path,
+                    command_template=run.agent_command_template,
+                    profile=run.profile,
+                    extra_env=runner_telemetry.variables,
+                    environ=run.environ,
+                )
+                session_outcome = telemetry_metrics.session_outcome(exit_code)
+                run.tracer.annotate(session, exit_code=exit_code)
+                if exit_code != 0:
+                    run.tracer.fail(session, session_error(exit_code))
+        except Exception as error:  # pragma: no cover - last-resort queue recovery
+            if isinstance(error, subprocess.TimeoutExpired):
+                session_outcome = "timeout"
+            return record_failure(fail(f"Supervisor error while running slice: {error}", "supervisor_error"))
+        finally:
+            run.tracer.metric(
+                "boundroom.agent_session.duration",
+                time.monotonic() - session_started,
+                entry="run_next",
+                outcome=session_outcome,
+                runner=run.requested_runner,
             )
-        workspace.recorded(decision.queue_status, verdict.store_reason, handoff_path)
-        tracer.mark("boundroom.board.record", verdict=decision.queue_status)
-        tracer.metric("boundroom.slice.decisions", decision=decision.decision, queue_status=decision.queue_status)
 
-        emit(workspace.report(verdict.report), report_file)
+        failure = session_failure(exit_code, next_slice["slice_id"])
+        if failure:
+            return record_failure(failure)
 
-        if not verdict.should_continue:
-            return 0
+        read = read_handoff(handoff_path)
+        if isinstance(read, HandoffLoaded):
+            run.tracer.mark(
+                "boundroom.handoff.evaluate",
+                handoff_sha256=hashlib.sha256(read.raw).hexdigest(),
+                status=read.data["status"],
+                schema_result="valid",
+                **({"handoff_text": read.raw.decode("utf-8", errors="replace")} if run.content else {}),
+            )
+        failure = handoff_failure(read, next_slice["slice_id"], handoff_path)
+        if failure:
+            return record_failure(failure)
+        assert isinstance(read, HandoffLoaded)  # handoff_failure refused every other read
+        handoff = read.data
+
+        # Git failures get their own reason code; anything else falls to the guard below.
+        try:
+            dirty_paths_after_run = policy.git_dirty_paths(work_root)
+            committed_paths = policy.git_committed_paths(work_root, base_commit_sha)
+            post_run_commit_sha = policy.git_head(work_root)
+        except (policy.ConfigError, OSError, subprocess.SubprocessError) as error:
+            return record_failure(fail(f"Git error after slice {next_slice['slice_id']} ran: {error}", "git_error"))
+
+        validation_replays: list[policy.ValidationReplayResult] = []
+        if handoff["status"] == "done":
+            validation_replays = policy.replay_validation_commands(
+                repo_root=work_root,
+                required_validations=next_slice["required_validations"],
+                validations_passed=handoff["validations_passed"],
+                base_sha=base_commit_sha,
+            )
+        for replay in validation_replays:
+            run.tracer.mark(
+                "boundroom.validation.replay", command=replay.command, base_sha=base_commit_sha, success=replay.success
+            )
+            run.tracer.metric("boundroom.validation.replays", entry="run_next", success=replay.success)
+        handoff_relative = repo_relative(handoff_path, work_root)
+        handoff_commit_parent = policy.git_handoff_commit_parent(work_root, base_commit_sha, handoff_relative)
+        proof_facts = (
+            None
+            if workspace.proof_root is None
+            else policy.observe_proof_files(workspace.proof_root, next_slice, handoff, post_run_commit_sha, handoff_commit_parent)
+        )
+        # The queue as it stands now: run_next's own copy, or the file, which other lanes write too.
+        queue_data = workspace.judging_queue(queue_data)
+        decision = policy.evaluate_completion(
+            queue_data=queue_data,
+            slice_record=next_slice,
+            handoff=handoff,
+            dirty_paths_before_run=dirty_paths_before_judging,
+            dirty_paths_after_run=dirty_paths_after_run,
+            completed_autonomous_runs=run.completed_runs + 1,
+            run_limit=run.limit,
+            validation_replays=validation_replays,
+            post_run_commit_sha=post_run_commit_sha,
+            committed_paths=committed_paths,
+            handoff_path=handoff_relative,
+            handoff_commit_parent=handoff_commit_parent,
+            proof_facts=proof_facts,
+        )
+        failure = workspace.settle(decision.queue_status, post_run_commit_sha, handoff_relative)
+        if failure:
+            return record_failure(failure)
+        run.completed_runs += 1
+
+        verdict = judge_step(
+            next_slice,
+            decision,
+            completed_runs=run.completed_runs,
+            autonomous_limit=run.limit,
+            telemetry=run.telemetry_report,
+            runner_profile=run.profile_record,
+            base_sha=base_commit_sha,
+            head_sha=post_run_commit_sha,
+        )
+        run.tracer.mark(
+            "boundroom.decision",
+            error_code=telemetry.verdict_error(decision.decision),
+            verdict=decision.decision,
+            reason=telemetry.without_root(decision.stop_reason, run.repo_root),
+            changed_file_count=decision.changed_file_count,
+            report_sha256=verdict.report_sha256,
+        )
+        run.store.set_status(next_slice, decision.queue_status, verdict.store_reason, handoff_path)
+    except Exception as error:
+        if fail_started:
+            raise  # record_failure() itself broke: calling it again could record the slice twice
+        return record_failure(
+            fail(f"Supervisor error while handling slice {next_slice['slice_id']}: {error}", "supervisor_error")
+        )
+    workspace.recorded(decision.queue_status, verdict.store_reason, handoff_path)
+    run.tracer.mark("boundroom.board.record", verdict=decision.queue_status)
+    run.tracer.metric("boundroom.slice.decisions", decision=decision.decision, queue_status=decision.queue_status)
+
+    emit(workspace.report(verdict.report), run.report_file)
+
+    return None if verdict.should_continue else 0
 
 
-def run_agent(
+def agent_steps(
     repo_root: Path,
     queue_data: dict,
     slice_record: dict,
@@ -955,9 +1054,9 @@ def run_agent(
     profile: Optional[runner_profile.RunnerProfile] = None,
     extra_env: Optional[dict[str, str]] = None,
     environ: Optional[Mapping[str, str]] = None,
-    launch: Launcher = launch_in_place,
-) -> int:
-    """Run the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``), through ``launch``."""
+) -> Generator[Launch, int, int]:
+    """Prepare the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``),
+    yield it to be run, and return the exit code it is sent. Its prompt and context files last until then."""
     timeout_seconds = queue_data["policy"]["handoff_timeout_seconds"]
     handoff = repo_relative(handoff_path, repo_root)
     if profile is not None and profile.effective != "custom":
@@ -990,12 +1089,12 @@ def run_agent(
         # None, the process's own environment, unless something was added or another one injected.
         env = {**base, **extra_env} if extra_env else (None if base is os.environ else dict(base))
         if profile is None:
-            return launch(formatted_command, repo_root, env, timeout_seconds)
+            return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
             slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root
         ) as env:
-            return launch(formatted_command, repo_root, env, timeout_seconds)
+            return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
     finally:
         prompt_path.unlink(missing_ok=True)
         context_path.unlink(missing_ok=True)
