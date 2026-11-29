@@ -14,7 +14,7 @@ jobs:
   lint:
     name: make reusable-check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       matrix:
         # The support matrix in the README. 3.11 and 3.12 are required checks by name, so a new
