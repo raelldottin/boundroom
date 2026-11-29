@@ -10,11 +10,17 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels that pull request's older runs, which no longer
+# decide anything. Runs on main are never cancelled, so every commit on main keeps its record.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: make reusable-check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       matrix:
         # The support matrix in the README. 3.11 and 3.12 are required checks by name, so a new

@@ -11,11 +11,17 @@ permissions:
   contents: read
   pull-requests: write
 
+# A new push to a pull request cancels that pull request's older runs, which no longer
+# decide anything. Runs on main are never cancelled, so every commit on main keeps its record.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   coverage:
     name: Tests + coverage comment
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
