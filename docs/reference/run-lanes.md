@@ -1,6 +1,6 @@
 # Running slices in lanes
 
-`automation/supervisor/run_lanes.py` runs queued slices the way `run_next.py` does, with each slice in its own Git worktree, a **lane** ([SPEC-014](../architecture/supervised-lanes.md)). When the queue's `policy.max_lanes` is above 1, it runs **several lanes at once**. It works with the **JSON queue only**.
+`automation/supervisor/run_lanes.py` runs queued slices the way `run_next.py` does, with each slice in its own Git worktree, a **lane** ([SPEC-014](../architecture/supervised-lanes.md)). When the queue's `policy.max_lanes` is above 1, it runs **several lanes at once**. A slice that opts in with `delegation` may split its own work into [child lanes](#lane-plans-delegation-inside-a-slice) the supervisor checks and judges. It works with the **JSON queue only**.
 
 With one lane, `run_lanes` makes the same queue writes, prints the same decision reports and exits with the same codes as `run_next` over the same queue. Only the fields that name the worktree differ (SPEC-014 invariant 6). `automation/tests/test_run_lanes_parity.py` checks that on a corpus of queues, from a clean `done` to a refusal. The [differences](#how-it-differs-from-run_next) below are the ones the spec asks for.
 
@@ -29,7 +29,7 @@ Each time a lane starts or ends, `run_lanes` starts as many slices as the smalle
 - the slices **admissible** now: eligible as `run_next` would see them, with `allowed_paths` that overlap no running lane's and no slice held before them. A slice blocked by an overlap is held and reserves its paths, so a slice later in the queue can't start on them. An `exclusive` slice waits for every running lane and then runs alone;
 - what is left of the run's **autonomous budget**: `--autonomous-limit`, or the queue's `consecutive_autonomous_limit`, counts every lane started. `--single-slice` is a budget of one.
 
-`--dry-run` prints which slices it would start, which are held and why, and the worst-case session time, then packages the first slice as `run_next --dry-run` does.
+`--dry-run` prints which slices it would start, which are held and why, and the worst-case session time, then packages the first slice as `run_next --dry-run` does. The worst case is each slice's `handoff_timeout_seconds`, plus, for a slice with `delegation`, `max_children` times `child_timeout_seconds` and one revision session.
 
 A lane that stops the run, by failing, being blocked, stopping for review or being refused before its claim, closes admission. Lanes already running finish and are judged, and a `done` one is still integrated, because its verdict depends on nothing the stopped lane did (SPEC-014 decision 4). A finished lane is judged against the queue as the lanes that ended left it, with the lanes still running seen as not yet started. So a handoff may recommend a slice another lane is running, the slice `run_next` would have run next, and the run goes on. The run exits with the code of the first lane that stopped it with a code other than 0, in the order they ended, or 0.
 
@@ -56,6 +56,56 @@ Each report about a claimed slice carries a `lane` block naming the attempt, the
 
 The lane root, where worktrees and attempt records live, is `$XDG_STATE_HOME/boundroom/lanes/<repository id>/`, or `~/.local/state/boundroom/lanes/<repository id>/`. It must be outside the repository and not reached through a symbolic link.
 
+## Lane plans: delegation inside a slice
+
+A slice whose queue entry has `delegation` may have its runner hand `run_lanes` a **lane plan** instead of doing the work itself (SPEC-014 "A dynamic workflow inside a slice"). The supervisor checks the plan, runs each part as a **child lane**, judges each child by the same gates as a slice, and then judges the parent as one slice. This is supervisor-controlled delegation. It works only through `run_lanes`, with the JSON queue, for a slice that opts in; `run_next` ignores a lane plan, and no board runs one. Adding `delegation` to a slice is a spend change, reviewed like `max_lanes`. A queue that gives `delegation` to any slice not yet `done` must name its `integration_validations`, whatever its `max_lanes`, or `run_lanes` refuses it with exit 78: the children are each judged at their own heads, and those validations are what runs at the commit that lands.
+
+```json
+"delegation": {"max_children": 6, "max_lanes": 3, "child_timeout_seconds": 1800}
+```
+
+Under `run_lanes`, such a slice's prompt ends with a "Delegation" section that gives its limits, the plan's format and its rules, all from the reviewed queue entry. The runner may do the work itself, or write the plan into the handoff it already writes, under `lane_plan`, with the handoff's `status` `done`, and end its session. The plan's own contract is `automation/schemas/lane-plan.schema.json`:
+
+```json
+"lane_plan": {
+  "children": [
+    {"child_id": "lexer", "objective": "...", "allowed_paths": ["src/lexer/", "tests/lexer/"],
+     "depends_on": [], "max_files_changed": 6, "required_validations": ["uv run pytest tests/lexer"]},
+    {"child_id": "grammar", "objective": "...", "allowed_paths": ["src/grammar/"],
+     "depends_on": ["lexer"], "max_files_changed": 4, "required_validations": []}
+  ],
+  "revise_after": ["lexer"]
+}
+```
+
+**The plan checks.** Before any child runs, `run_lanes` checks the plan. One that breaks a rule fails the parent with `lane_plan_invalid`, and the decision report's `delegation.plan_refusal` lists every rule it broke:
+
+- the slice has `delegation`, and the handoff carrying the plan says `done`;
+- the plan is valid against `lane-plan.schema.json`. A child id is 1 to 40 letters, digits and hyphens;
+- each child path is a plain relative path: letters, digits and `. _ @ + -`, single slashes, an optional trailing slash, and no `.`, `..`, `.git` or `.claude` component, in any case, wildcard, space, leading slash or prompt placeholder. It must be inside one of the parent's `allowed_paths`, by the rule the scope check uses (so `src/lexer2` isn't inside `src/lexer`), clear of every supervisor-owned path in either direction, compared without case, and must not reach a symbolic link in the parent's worktree;
+- each child's `required_validations` are among the parent's, word for word. Each becomes an allow rule in the child's runner profile, so a plan can't grant a command the queue's reviewer didn't;
+- together, the children name every one of the parent's `required_validations`, because the parent's final check takes its validations from its children;
+- at most `max_children` children, counting any already run, and no more than the run's autonomous budget has left. A plan's children are charged to the budget when it is accepted, so `--single-slice`, a budget of one, refuses every plan;
+- the children's `max_files_changed`, with the files the parent's own sessions changed, add up to no more than the parent's;
+- child ids are unique, never the id of a child that already ran, and `<parent>.<child>` isn't a slice in the queue, all compared without case, since a child id names a worktree. A revised child may take the id of a child the revision dropped. Dependencies name known children and form no cycle;
+- `revise_after` names children of the plan, and only a first plan may have it.
+
+**A child lane.** Each child is a fresh runner process in its own worktree, made from the parent's lane branch at the moment the child starts, on `boundroom/lane/<parent>/<parent attempt>-<child id>`, with `lane_setup` run first. It runs as slice `<parent>.<child id>`, with a slice record built from the checked plan alone: the plan's paths, file budget and validations, the parent's title, domain, priority and `required_proof_level`, no manual proof and no `delegation`. Its runner profile comes from that record, its timeout is `child_timeout_seconds`, and its prompt is the repository's own slice prompt for that record. It writes its handoff beside its worktree, under the lane root (`<attempt>.handoff/`), not inside it, so it can't commit it: a child's handoff that landed on the parent's branch would be a stray supervisor-owned path at the parent's final check. The child's `objective` is text a model wrote: the prompt quotes it as one JSON string, ASCII only, under the parent's reviewed title and objective (its `notes`), with the line that the parent's scope and rules win over anything it says. It grants nothing: the child's runner profile is built from its record alone. As for any slice, that profile limits what the runner may do while it runs only as far as the runner profile in use does (the `bounded` profile limits edits to the allowed paths); the gates judge what it changed either way. When a child starts, `run_lanes` checks its paths again for a symbolic link, which a child that landed earlier could have committed, and fails it with `lane_plan_invalid` if one is there.
+
+Children start by the rule slices start by, over the plan: a child's dependencies must be `done`, children with overlapping paths don't run together, a child blocked that way holds its paths, and an `exclusive` parent's children run one at a time. At most the slice's `delegation.max_lanes` children run at once, and never above the run's ceiling: a delegating parent lends its own lane slot to its children, and each child beyond the first takes another slot, which other slices then wait for.
+
+A child is judged by `run_next`'s gates, in its worktree, against a queue holding only itself: scope, file budget, the handoff, validation replay, and the parent's proof level. A child whose handoff holds a `lane_plan` fails with `lane_plan_invalid`, because a child can't delegate. A `done` child that left changes uncommitted fails with `lane_uncommitted_changes`. A `done` child then lands on the **parent's lane branch**, never the repository's, in the parent's worktree: a fast-forward when that branch hasn't moved since the child started, otherwise a merge commit of its own (`Merge child <id> of slice <parent> from lane <attempt>`), with the child's commits keeping their SHAs. A conflict fails the child with `lane_integration_conflict`. Children are attempt evidence, not queue entries: each has an attempt record under the lane root, which names its parent's attempt, and its handoff is kept in the repository's handoff directory beside the parent's, unless it was invalid or named another slice.
+
+**A child that fails** stops new children. The children already running finish and are judged, then the parent fails with the first failed child's reason. The reason code is the child's failure reason, or its decision, `stop_failed` or `stop_blocked`, when the gates judged it. The exit code is the child's: the runner's own code for `agent_exit_nonzero`, otherwise 2. Every worktree is kept.
+
+**The one revision.** A plan with `revise_after` is revised once. When every child it names is `done` and no child is running, no other child starts; instead a new runner session for the parent runs in the parent's worktree, with the parent's prompt and profile and a section listing the children's verdicts so far, as JSON data. It writes the parent's handoff again, at the same path, after `run_lanes` has kept the plan it revises beside it as `<handoff>.plan-1.json`. With a `lane_plan`, its children replace the children not yet started; it is checked by the same rules, and the children already run count against `max_children` and the file budget. It may not have `revise_after`: a second revision is refused with `lane_plan_invalid`. Without a `lane_plan`, no more children run. A revision whose handoff isn't `done` ends the delegation, and the parent is judged by that handoff.
+
+**The parent's final check.** When every child is `done`, the parent's steps resume and it is judged as one slice by `run_next`'s gates, in its worktree, which now holds the union of its children's commits: its allowed paths, file budget, proof level and validations. The handoff it is judged by is one the supervisor composes from what it judged, not one a runner wrote: the children's validations, the lowest proof level any child reached, the files the children and the parent's own sessions touched, and the latest session's recommendation. It provides no manual proof, so a parent that requires one fails its final check. When the parent then lands by a fast-forward, `run_lanes` first runs `policy.lane_setup` and `policy.integration_validations` at its final head, in a fresh scratch worktree, and a failure fails the slice with `lane_integration_validation`; a merge runs them at its merge commit, as for any lane. Only then is the parent integrated and marked `done`, and its children's worktrees and branches are removed with its own.
+
+The parent's decision report gains a `delegation` block: `plans` (the first plan and the revised one), `revised`, `children` (each child's id, attempt, `queue_status`, `reason_code`, `reason`, base and head, worktree and `merge_commit`), and `plan_refusal` when the plan was refused. A slice whose runner hands over no plan gets no such block.
+
+**No worker starts the next slice.** Only `run_lanes` admits a slice, starts a child or a revision session, judges and integrates. Every runner, child or not, runs under the run lock `run_lanes` holds and with `BOUNDROOM_SUPERVISOR_SLICE_ID` set by the runner wrapper, so `run_next` and `run_lanes` refuse to start inside it; a child can't hand over a plan of its own; and a plan's children are never queue entries.
+
 ## How it differs from `run_next`
 
 | Situation | `run_next` | `run_lanes` |
@@ -71,6 +121,7 @@ The lane root, where worktrees and attempt records live, is `$XDG_STATE_HOME/bou
 | The handoff is committed, then edited again | records the verdict | fails the slice with `lane_uncommitted_changes`: the edit wouldn't land |
 | A slice runs past `handoff_timeout_seconds` | its shell is killed | its whole process group is killed |
 | The queue holds several slices `in_progress` | refuses: the queue breaks its integrity rules | allowed while each is an open lane attempt's, as during a run of several lanes; otherwise refused the same way |
+| The handoff holds a `lane_plan` | ignores it, and judges the handoff | checks the plan and runs its children for a slice with `delegation`; fails the slice with `lane_plan_invalid` for one without, or for a plan that breaks a rule |
 
 Telemetry is `run_next`'s: the same spans and metrics, recorded under the entry `run_next`, with each lane's spans kept apart from the others'. Lane spans and metrics come with RA-LANE-009, and `operator_status.py` doesn't list lanes yet either: while several lanes run, it and `evaluate_handoff.py` report the queue as failing its integrity check.
 
@@ -83,11 +134,16 @@ These are optional. A queue without them runs as before, under `run_next` and `r
 | `max_lanes` | `policy` | The most lanes `run_lanes` may run at once, 1 to 8, 1 when absent. Raising it above 1 is a reviewed change to the queue, and needs `integration_validations`. |
 | `lane_setup` | `policy` | Commands run in a fresh lane worktree before its runner starts, such as installing dependencies. A failing command fails the slice with `supervisor_error` before the runner starts, and so does a command that leaves files Git doesn't ignore: the judged tree must be the tree that lands, so ignore what setup makes. |
 | `integration_validations` | `policy` | Commands run at a lane's merge commit, in a fresh worktree that `lane_setup` provisioned, before its slice is marked `done`. Required when `max_lanes` is above 1. A fast-forward runs none, because its tree is the one the lane was judged on. They run outside the runner's sandbox, one lane at a time, but possibly while other lanes' runners run: a validation that needs a fixed port or another shared resource needs its slices marked `exclusive`, or `max_lanes` kept at 1. |
-| `exclusive` | each slice | `true` runs the slice in a lane alone, for resources the path overlap rule can't see, such as a fixed port. |
+| `exclusive` | each slice | `true` runs the slice in a lane alone, for resources the path overlap rule can't see, such as a fixed port. A delegating slice's children then run one at a time. |
+| `delegation` | each slice | `{"max_children", "max_lanes", "child_timeout_seconds"}`: the slice's runner may hand `run_lanes` a [lane plan](#lane-plans-delegation-inside-a-slice) of at most `max_children` children (1 to 16, a revision's included), at most `max_lanes` running at once (1 to 8, never above the run's ceiling), each with that timeout. Absent, a lane plan fails the slice with `lane_plan_invalid`. `run_next` ignores it. |
+
+The handoff gains one optional field, `lane_plan`, which only `run_lanes` reads, for a slice with `delegation`. The handoff schema accepts any object there, so a plan that breaks `lane-plan.schema.json` fails as `lane_plan_invalid`, and `run_next`, which runs no plan, judges the handoff as if it weren't there.
 
 ## Recovering from an interrupted run
 
 A run that dies, for example by `kill -9`, can leave several slices `in_progress` and their attempt records open. `run_lanes` then refuses to start and says to reconcile, and `run_next` refuses the queue. `run_lanes --reconcile` marks a slice `done` only when its record shows the supervisor's own `done` verdict and that judged head is already on the branch, and removes its worktree. A merge that started and was never recorded as finished is not `done`, and the scratch worktree it left is removed. Every other `in_progress` slice becomes `failed` with `supervisor_error`, and its worktree is kept. The JSON report lists each slice it resolved, the worktrees it removed and any it had to keep.
+
+A child lane's record never decides its slice. Only the parent's own record holds the supervisor's final-check verdict, so a delegating parent becomes `done` only when that record shows the final check's `done` on a judged head that is already on the branch; a child's head, which lands only on the parent's lane branch, never counts. Reconcile closes each child's record with its parent's outcome, and removes a reconciled `done` parent's children's worktrees with its own. An interrupt stops the children's runners and a revision session with the lanes', records the parent `failed`, closes its children's records, and keeps every worktree.
 
 ## Exit codes
 
@@ -96,3 +152,5 @@ See [exit codes](exit-codes.md#automationsupervisorrun_lanespy).
 ## Cost
 
 Each lane adds, to what `run_next` does for a slice: a `git worktree add` and, for a landed slice, a `git worktree remove` and a branch deletion; the `lane_setup` commands; a fast-forward; a few `git` calls to check the worktree and the branch; one more read of the queue file, to judge against; and a few small attempt-record writes, each flushed to disk. A lane that lands by a merge adds a scratch `git worktree add` and removal, the merge, and the `lane_setup` commands and `integration_validations` there, which can cost as much as a test run. The start check lists the attempt records, which a lane root keeps as evidence, so it grows with the number of attempts. `run_next` gains no work.
+
+A slice that delegates adds, for each child: a `git worktree add` from the parent's lane branch and, once the parent lands, its removal; the `lane_setup` commands; the child's runner; its judging, with the slice's validation replay; a fast-forward or merge in the parent's worktree; a context bundle built again from the queue; and a few attempt-record writes. The parent adds a read of its handoff after its session, a check for symbolic links along each planned path, at most one revision session, and, when it lands by a fast-forward, a scratch worktree with `lane_setup` and `integration_validations` at its final head. Every finished lane's handoff is also read once more, to look for a lane plan. All of it grows with the number of children, which `max_children` caps at 16, not with the queue's size.

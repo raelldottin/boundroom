@@ -74,6 +74,13 @@ Omittable = Field(default=None)
 
 # The schema's cap on a queue's lane ceiling (SPEC-014 "How many lanes run").
 MAX_LANES = 8
+# The schema's caps on a slice's delegation and on a lane plan (SPEC-014 "A dynamic workflow inside a slice").
+MAX_CHILDREN = 16
+MAX_OBJECTIVE_CHARS = 4000
+MAX_CHILD_PATH_CHARS = 200
+# A child id names the child's lane, its attempt and its branch, so it is a short, plain component:
+# letters, digits and hyphens, no dot or underscore.
+CHILD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,39}$"
 
 
 class Contract(BaseModel):
@@ -137,6 +144,17 @@ class QueuePolicy(Contract):
     integration_validations: Annotated[StrList, Omittable]
 
 
+class Delegation(Contract):
+    """A slice's opt-in to supervisor-controlled delegation (SPEC-014): the most a lane plan may ask for."""
+
+    # The most child lanes the slice's plans may run in all, a revision's included.
+    max_children: Annotated[int, Field(ge=1, le=MAX_CHILDREN)]
+    # The most of its child lanes that run at once, never above the run's ceiling.
+    max_lanes: Annotated[int, Field(ge=1, le=MAX_LANES)]
+    # Each child runner's timeout, as handoff_timeout_seconds is the slice runner's.
+    child_timeout_seconds: Annotated[int, Field(ge=1)]
+
+
 class SliceRecord(Contract):
     slice_id: NonEmptyStr
     title: NonEmptyStr
@@ -154,6 +172,8 @@ class SliceRecord(Contract):
     required_proof_level: Annotated[ProofLevel, Omittable]
     # SPEC-014: an exclusive slice runs in a lane alone, for resources the path overlap rule can't see.
     exclusive: Annotated[bool, Omittable]
+    # SPEC-014: the slice's runner may hand run_lanes a lane plan, within these limits. Absent, it may not.
+    delegation: Annotated[Delegation, Omittable]
 
 
 class SliceQueue(Contract):
@@ -207,10 +227,43 @@ class Handoff(Contract):
     open_questions: StrList = Field(default_factory=list)
     provided_proofs: list[ProvidedProof] = Field(default_factory=list)
     verified_commit_sha: Annotated[NonEmptyStr, Omittable]
+    # SPEC-014: a lane plan, for run_lanes to check against lane-plan.schema.json and the plan rules, and to
+    # run as child lanes. Any object is accepted here, so a plan that breaks its own schema fails as
+    # lane_plan_invalid under run_lanes, and run_next, which runs no plan, ignores it.
+    lane_plan: Annotated[
+        dict[str, Any],
+        Field(description="A lane plan (lane-plan.schema.json). Only run_lanes reads it; run_next ignores it."),
+        Omittable,
+    ]
+
+
+class ChildPlan(Contract):
+    """One child lane of a lane plan. Every field is a model's, and run_lanes checks each against the parent slice."""
+
+    child_id: Annotated[str, Field(pattern=CHILD_ID_PATTERN)]
+    # Text a model wrote. The child's prompt quotes it as data; it grants nothing.
+    objective: Annotated[str, Field(min_length=1, max_length=MAX_OBJECTIVE_CHARS)]
+    allowed_paths: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=MAX_CHILD_PATH_CHARS)]], Field(min_length=1, max_length=16)
+    ]
+    depends_on: Annotated[list[Annotated[str, Field(pattern=CHILD_ID_PATTERN)]], Field(max_length=MAX_CHILDREN)]
+    max_files_changed: Annotated[int, Field(ge=1)]
+    required_validations: StrList
+
+
+class LanePlan(Contract):
+    """What a delegating slice's runner hands run_lanes in its handoff's ``lane_plan`` (SPEC-014)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, title="Lane Plan")
+
+    children: Annotated[list[ChildPlan], Field(min_length=1, max_length=MAX_CHILDREN)]
+    # Children after which the parent's runner revises the plan, once, before any other child starts.
+    revise_after: Annotated[list[Annotated[str, Field(pattern=CHILD_ID_PATTERN)]], Field(min_length=1), Omittable]
 
 
 # (model, generated file) pairs: the only place the mapping is declared.
 CONTRACTS: tuple[tuple[type[BaseModel], str], ...] = (
     (SliceQueue, "slice.schema.json"),
     (Handoff, "handoff.schema.json"),
+    (LanePlan, "lane-plan.schema.json"),
 )

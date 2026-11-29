@@ -15,8 +15,6 @@ import contextlib
 import json
 import os
 import signal
-import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -25,13 +23,17 @@ import pytest
 from automation.supervisor import lane_recovery, policy, run_next
 from automation.tests.run_lanes_fixtures import (
     QUEUE,
-    REPO_ROOT,
+    Crash,
     Repo,
+    controller_pid,
     git,
+    group_alive,
+    is_ancestor,
     isolate_environment,
     lane_root,
     make_repo,
     queue_document,
+    run_lanes_in_a_process,
     run_lanes_over,
     run_next_over,
     slice_record,
@@ -90,10 +92,6 @@ def lane_branches(repo: Repo) -> list[str]:
     return git(repo.root, "branch", "--list", "boundroom/lane/*", "--format=%(refname:short)").split()
 
 
-def is_ancestor(repo: Repo, commit: str, ref: str = "HEAD") -> bool:
-    return subprocess.run(["git", "-C", str(repo.root), "merge-base", "--is-ancestor", commit, ref], check=False).returncode == 0
-
-
 def run_lanes_merge_worktree(record: lane_recovery.AttemptRecord) -> Path:
     return record.worktree.with_name(record.worktree.name + ".merge")
 
@@ -104,14 +102,6 @@ def wait_for_file(path: Path) -> None:
     while not path.exists():
         assert time.monotonic() < deadline, f"{path} never appeared"
         time.sleep(0.02)
-
-
-def group_alive(session_file: Path) -> bool:
-    try:
-        os.killpg(int(session_file.read_text(encoding="utf-8")), 0)
-    except ProcessLookupError:
-        return False
-    return True
 
 
 # --- merging lanes -----------------------------------------------------------------------------------
@@ -442,30 +432,6 @@ def test_an_interrupt_during_a_merge_aborts_it_and_leaves_the_slice_for_reconcil
     assert repo.statuses() == {A: "done", B: "failed"} and repo.head() == landed
 
 
-def controller_pid(repo: Repo) -> Path:
-    """Where a process run of ``run_lanes`` writes its pid, for an agent or a validation to kill it."""
-    return repo.work / "controller.pid"
-
-
-def run_lanes_in_a_process(repo: Repo, flags: list[str]) -> subprocess.CompletedProcess[str]:
-    """``run_lanes`` in a process of its own, which a test may kill as ``kill -9`` would."""
-    argv = ["--queue", QUEUE, "--agent-cmd", repo.agent_command(), *flags]
-    code = (
-        "import os, sys\nfrom pathlib import Path\nfrom automation.supervisor import run_lanes\n"
-        f"Path({str(controller_pid(repo))!r}).write_text(str(os.getpid()))\n"
-        f"sys.exit(run_lanes.main({argv!r}, repo_root=Path({str(repo.root)!r})))\n"
-    )
-    return subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=REPO_ROOT,
-        env=dict(os.environ),
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
-    )
-
-
 def test_reconcile_after_a_kill_mid_merge_fails_the_slice_and_leaves_the_branch_alone(tmp_path, state, monkeypatch):
     repo = lanes_repo(
         tmp_path,
@@ -498,10 +464,6 @@ def test_reconcile_after_a_kill_mid_merge_fails_the_slice_and_leaves_the_branch_
     assert not run_lanes_merge_worktree(record).exists()
     assert repo.statuses() == {A: "done", B: "failed"}
     assert repo.head() == landed and not is_ancestor(repo, judged_head(record))
-
-
-class Crash(BaseException):
-    """A crash nothing in the supervisor catches, as a power cut or kill -9 would leave it."""
 
 
 def test_a_kill_with_two_lanes_in_flight_leaves_both_for_reconcile(tmp_path, state, monkeypatch):

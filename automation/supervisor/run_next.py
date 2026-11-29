@@ -611,9 +611,9 @@ class Workspace:
     Every hook here keeps run_next's behavior exactly as it was. ``run_lanes`` (SPEC-014) passes a
     subclass that runs each slice in a lane worktree, and run_next never imports it. ``_supervise``
     hands the run to ``supervise``, whose loop calls ``select``, then each slice's steps
-    (``slice_steps``) call the hooks in this order: ``refusal``, ``root``, then for a claim
+    (``slice_steps``) call the hooks in this order: ``refusal``, ``root``, ``prompt``, then for a claim
     ``before_claim`` (and ``unclaimed`` if the claim's write fails), ``prepare``, the agent through
-    ``launch``, ``judging_queue``, ``settle`` and ``recorded``, or ``failed`` when the slice fails
+    ``launch``, ``delegated``, ``judging_queue``, ``settle`` and ``recorded``, or ``failed`` when the slice fails
     under the supervisor. ``report`` shapes each claimed slice's report.
     """
 
@@ -649,6 +649,18 @@ class Workspace:
     def prepare(self, queue_policy: dict, handoff_path: Path, dirty_paths_before_run: list[str]) -> list[str]:
         """Make the worktree ready after the claim. Returns the dirty paths the slice's own changes are measured against."""
         return dirty_paths_before_run
+
+    def prompt(self, prompt_text: str, slice_record: dict) -> str:
+        """The slice's prompt, as the agent gets it: run_next's is the one rendered. ``run_lanes`` adds a delegation brief."""
+        return prompt_text
+
+    def delegated(self, handoff: dict) -> dict | Failure:
+        """The handoff the slice is judged by: run_next's is the one its agent wrote, a lane plan in it ignored.
+
+        ``run_lanes`` (SPEC-014) returns, for a slice whose runner handed it a lane plan, the handoff
+        its children's verdicts compose, or the failure of the plan or of a child.
+        """
+        return handoff
 
     def judging_queue(self, queue_data: dict) -> dict:
         """The queue the verdict is judged against, once the agent has run: run_next's own copy."""
@@ -825,8 +837,9 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     # Rendered before the claim, and by a dry run too. A template the supervisor can't fill, such
     # as a consumer's customized slice.md with a placeholder a release renamed, or runner rules it
     # can't read, then stops the run with the slice still queued instead of failing it.
-    prompt_text = render_prompt(
-        repo_root=run.repo_root, slice_record=next_slice, context_bundle=context_bundle, handoff_path=handoff_path
+    prompt_text = workspace.prompt(
+        render_prompt(repo_root=run.repo_root, slice_record=next_slice, context_bundle=context_bundle, handoff_path=handoff_path),
+        next_slice,
     )
 
     if isinstance(plan, DryRun):
@@ -957,7 +970,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         if failure:
             return record_failure(failure)
         assert isinstance(read, HandoffLoaded)  # handoff_failure refused every other read
-        handoff = read.data
+        judged = workspace.delegated(read.data)
+        if isinstance(judged, Failure):
+            return record_failure(judged)
+        handoff = judged
 
         # Git failures get their own reason code; anything else falls to the guard below.
         try:

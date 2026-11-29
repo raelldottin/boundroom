@@ -89,6 +89,6 @@ The sync writes only Boundroom's own files, under `automation/` and `docs/workfl
 ## Proposed, not built
 
 - **The control plane in [SPEC-001](../architecture/control-plane.md):** Hermes Kanban, self-hosted Hindsight memory and a generated Swarm Wiki above the supervisor. Parts exist as optional adapters, listed above, but the file queue is still the authority. Moving that authority needs a person's approval.
-- **Supervisor-controlled delegation.** Today a runner may launch its own sub-agents within one session, but no worker or sub-agent may start the next slice.
+- **Supervisor-controlled delegation beyond `run_lanes`.** `run_lanes` runs a delegating slice's [lane plan](run-lanes.md#lane-plans-delegation-inside-a-slice) as child lanes it checks and judges, with the JSON queue only. Delegation through Kanban, Hermes or `run_next` isn't built. A runner may still launch its own sub-agents within one session, and no worker or sub-agent may start the next slice.
 
 See [the security model](security-model.md) for what each part is trusted with, and [troubleshooting](troubleshooting.md) when a run stops.
