@@ -396,12 +396,20 @@ def test_a_slice_a_child_lane_adds_is_never_admitted_in_the_same_run(tmp_path, s
         "max_files_changed": 1,
         "required_validations": [],
     }
-    parent = slice_record("parent", 10, allowed_paths=["src/"], max_files_changed=4)
+    parent = slice_record("parent", 10, allowed_paths=["src/"], max_files_changed=4)  # its children write two files
     parent["delegation"] = {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 600}
     repo = repo_with(
         tmp_path,
         parent,
-        behaviours={"parent": {"lane_plan": {"children": [lexer]}}, "parent.lexer": "queue:add"},
+        # The parser runs after the lexer, so the controller goes back to admission while the parent still waits.
+        behaviours={
+            "parent": {
+                "lane_plan": {
+                    "children": [lexer, dict(lexer, child_id="parser", allowed_paths=["src/parser/"], depends_on=["lexer"])]
+                }
+            },
+            "parent.lexer": "queue:add",
+        },
         max_lanes=2,
         integration_validations=["true"],
     )
@@ -409,6 +417,8 @@ def test_a_slice_a_child_lane_adds_is_never_admitted_in_the_same_run(tmp_path, s
     outcome = run_lanes_over(repo, [], monkeypatch)
 
     assert queue_now(repo)["added-by-person"]["status"] == "queued", outcome.stderr
+    # Admission stopped: the slice was never claimed, so the claim's own check never had to send it back.
+    assert run_next.QUEUE_CHANGED in outcome.stderr and "as slice added-by-person was claimed" not in outcome.stderr
     assert not (repo.snapshots / "added-by-person.session").exists()
     (report,) = outcome.reports
     assert report["slice_id"] == "parent"

@@ -222,7 +222,8 @@ elif behaviour.startswith("queue:"):
     entries = {item["slice_id"]: item for item in edited["slices"]}
     if op == "add":  # a copy of the running slice's entry, or the queue's first for a child lane, which has none
         template = entries.get(slice_id) or edited["slices"][0]
-        edited["slices"].append(dict(template, slice_id="added-by-person", status="queued", depends_on=[], priority=0))
+        added = dict(template, slice_id="added-by-person", status="queued", depends_on=[], priority=0)
+        edited["slices"].append(added | {"allowed_paths": ["docs/added/"]})  # disjoint, so nothing holds it back
     elif op == "notes":
         entries[arg]["notes"] = "edited by a person"
     elif op == "status":
