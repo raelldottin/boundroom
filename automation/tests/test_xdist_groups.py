@@ -117,10 +117,13 @@ def test_an_explicit_dist_mode_keeps_its_xdist_meaning(tmp_path):
 
 def test_a_test_that_crashes_its_worker_fails_once_and_ends_the_run(tmp_path):
     # run_project's timeout fails this test if the run waits for a replacement worker.
-    result, events = run_project(tmp_path, "-n", "2", "test_crash.py")
+    result, events = run_project(tmp_path, "-n", "2", "-rf", "test_crash.py")
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert output.count("crashed while running 'test_crash.py::test_crashes_its_worker'") == 1, output
+    assert "crashed while running 'test_crash.py::test_crashes_its_worker'" in output, output
+    # One failure report: a summary line per crash. The terminal width decides how much of it shows.
+    reports = [line for line in result.stdout.splitlines() if line.startswith("FAILED test_crash.py::test_crashes_its_worker")]
+    assert len(reports) == 1, output
     assert "1 failed" in result.stdout, output
     assert events == ["crash"]  # not run again on another worker
 

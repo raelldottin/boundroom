@@ -226,7 +226,9 @@ EXACT_ENTRY = {
 WRONG_TEXT = {**EXACT_ENTRY, "line": 6, "original": "age >= 18", "mutant": "age > 17", "reason": "near miss"}
 WRONG_LINE = {**EXACT_ENTRY, "line": 7, "original": "age >= 18", "mutant": "age > 18", "reason": "wrong line"}
 
-MIN_TIMEOUT = 5.0  # long enough for the unmutated recheck on a busy machine
+# Long enough for a mutant's pytest run, and the unmutated recheck (twice this), while the suite's
+# xdist workers share the CPUs: at 5s, CI runs timed out mutants the toy's tests do kill.
+MIN_TIMEOUT = 15.0
 
 
 PERSON = ("Toy Reviewer", "reviewer@example.com")
