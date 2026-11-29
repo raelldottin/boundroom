@@ -1253,14 +1253,18 @@ exit 7
         self.assertEqual("stop_failed", decision.decision)
         self.assertEqual(forged, [path for path in decision.dirty_paths_outside_scope if path in forged])
 
-    def test_stray_owned_paths_leaves_the_supervisor_s_and_the_slice_s_paths_alone(self) -> None:
-        owned = [".", "automation/queue/**", "./automation/handoffs/"]
+    def test_scope_violations_leave_only_the_handoff_and_the_supervisor_s_own_writes_alone(self) -> None:
+        owned = ["automation/queue/**", "./automation/handoffs/"]
         handoff = "automation/handoffs/h.json"
         changed = ["automation/queue/slices.json", handoff, "automation/handoffs/other.json", "src/app.py", "docs/x.md"]
         self.assertEqual(
-            ["automation/handoffs/other.json", "docs/x.md"], policy.stray_owned_paths(changed, ["src/"], owned, handoff)
+            ["automation/handoffs/other.json", "docs/x.md"],
+            policy.scope_violations(changed, ["src/"], owned, handoff, ["automation/queue/slices.json"]),
         )
-        self.assertEqual([], policy.stray_owned_paths(changed, ["src/"], owned, None))
+        self.assertEqual(
+            ["automation/handoffs/h.json", "automation/handoffs/other.json", "automation/queue/slices.json", "docs/x.md"],
+            policy.scope_violations(changed, ["src/"], owned, None),
+        )
 
     def test_completion_decision_accepts_the_run_s_own_handoff_outside_its_paths_and_owned_paths(self) -> None:
         # v0.5.2: the run's handoff is never out of scope, even when its directory is neither in

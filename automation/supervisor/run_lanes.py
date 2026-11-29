@@ -188,6 +188,27 @@ def delegation_refusal(slices: Sequence[dict], integration_validations: Sequence
     )
 
 
+def manual_proof_refusal(slices: Sequence[dict]) -> Optional[str]:
+    """Refuse a queue with a slice not yet done that both delegates and requires manual proofs (SPEC-014).
+
+    Manual proofs belong to a delegating parent's final check, and a proof must name the commit it
+    verified, but no session runs at the parent's final head to make one. Such a slice would always
+    fail after its children ran, so it is refused before anything runs.
+    """
+    both = [
+        record["slice_id"]
+        for record in slices
+        if record.get("delegation") is not None and record.get("manual_proof") and record.get("status") != "done"
+    ]
+    if not both:
+        return None
+    return (
+        f"stop: the queue gives delegation to {', '.join(both)}, which also requires manual_proof. A manual proof names "
+        "the commit it verified, and no session runs at a delegating slice's final head to make one, so its final "
+        "check would always fail after its children ran. Remove delegation or manual_proof from the slice."
+    )
+
+
 def admit_step(queue_data: dict, include_blocked: bool, ceiling: int) -> run_next.NothingEligible | run_next.Selected:
     """The one slice a dry run packages: the first the admission rule would start, or what to print when none can."""
     admission = lane_admission.admit(queue_data, (), lane_admission.Limits(ceiling=ceiling, budget=1))
@@ -469,6 +490,7 @@ class LaneRun(run_next.Workspace):
     """The lane controller (SPEC-014): admits slices and runs each in a ``Lane``, up to the ceiling."""
 
     entry_point: settings.EntryPoint = "run_lanes"
+    in_lane = True
 
     def __init__(
         self,
@@ -896,6 +918,7 @@ class Lane(_Runner, run_next.Workspace):
     """One lane: one attempt at one slice, in its own worktree. ``run_next.slice_steps`` calls the hooks."""
 
     entry_point: settings.EntryPoint = "run_lanes"
+    in_lane = True  # it runs lane plans, and its runners can't push (SPEC-014)
 
     def __init__(self, controller: LaneRun, slice_record: Optional[dict] = None) -> None:
         super().__init__(controller.repo_root)
@@ -990,6 +1013,7 @@ class Lane(_Runner, run_next.Workspace):
                 command_template=run.agent_command_template,
                 profile=run.profile,
                 environ=run.environ,
+                lane=True,
             )
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return run_next.Failure(
@@ -1200,13 +1224,9 @@ class Lane(_Runner, run_next.Workspace):
     def _merge_in(
         self, scratch: Path, record: lane_recovery.AttemptRecord, onto: str, head_sha: str
     ) -> Optional[run_next.Failure]:
-        message = merge_message(record.slice_id, record.attempt_id)
-        merged = _git(scratch, self.environ, "merge", "--no-ff", "--no-edit", "-m", message, head_sha)
-        if merged.returncode != 0:
-            conflicted = _git(scratch, self.environ, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
-            return merge_failure(
-                record.slice_id, record.integration_ref, conflicted, merged.stderr or merged.stdout, record.worktree
-            )
+        conflict = merge_no_ff(scratch, head_sha, merge_message(record.slice_id, record.attempt_id), self.environ)
+        if conflict is not None:
+            return merge_failure(record.slice_id, record.integration_ref, conflict.paths, conflict.output, record.worktree)
         merge_sha = _git(scratch, self.environ, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
         workspace = lane_workspace.LaneWorkspace(record.slice_id, record.attempt_id, onto, scratch, "")
         try:
@@ -1456,6 +1476,7 @@ class ChildLane(_Runner):
                 command_template=run.agent_command_template,
                 profile=run.profile,
                 environ=run.environ,
+                lane=True,
             )
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return self._failed(
@@ -1562,12 +1583,10 @@ class ChildLane(_Runner):
                 )
         elif not lane_workspace.is_ancestor(parent.path, head, onto, self.environ):
             message = child_merge_message(self.parent.slice_id, self.child.child_id, self.attempt_id)
-            merged = _git(parent.path, self.environ, "merge", "--no-ff", "--no-edit", "-m", message, head)
-            if merged.returncode != 0:
-                conflicted = _git(parent.path, self.environ, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
-                _git(parent.path, self.environ, "merge", "--abort")
+            conflict = merge_no_ff(parent.path, head, message, self.environ)
+            if conflict is not None:
                 failure = merge_failure(
-                    self.slice_id, f"refs/heads/{parent.branch}", conflicted, merged.stderr or merged.stdout, parent.path
+                    self.slice_id, f"refs/heads/{parent.branch}", conflict.paths, conflict.output, parent.path
                 )
             else:
                 self.merge_commit = lane_workspace.lane_head(parent, self.environ)
@@ -1631,6 +1650,29 @@ def keep_evidence(repo_root: Path, lane: Path, handoff_path: Path, suffix: str) 
 
 def _git(cwd: Path, environ: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=cwd, env=dict(environ), capture_output=True, text=True, check=False)
+
+
+@dataclass(frozen=True)
+class MergeConflict:
+    """A merge Git couldn't make: the paths left conflicted, if any, and what Git said."""
+
+    paths: list[str]
+    output: str
+
+
+def merge_no_ff(worktree: Path, head_sha: str, message: str, environ: Mapping[str, str]) -> Optional[MergeConflict]:
+    """Merge *head_sha* into *worktree*'s branch with a merge commit (``--no-ff``), or return why it couldn't.
+
+    A merge that fails is abandoned (``git merge --abort``), so the branch and the worktree are left
+    as they were. Lanes and children with disjoint paths, which is all admission starts together,
+    can't conflict: the scope gate keeps each one's changes inside its own paths and its handoff.
+    """
+    merged = _git(worktree, environ, "merge", "--no-ff", "--no-edit", "-m", message, head_sha)
+    if merged.returncode == 0:
+        return None
+    conflicted = _git(worktree, environ, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+    _git(worktree, environ, "merge", "--abort")
+    return MergeConflict(conflicted, merged.stderr or merged.stdout)
 
 
 def remove_merge_worktree(repo_root: Path, scratch: Path, environ: Mapping[str, str]) -> bool:
@@ -1747,7 +1789,11 @@ def _start(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, s
         print(ceiling.message, file=sys.stderr)
         return ceiling.exit_code
     validations = settings.resolve("integration_validations", sources).value or []
-    refused = integration_refusal(policy_max_lanes, validations) or delegation_refusal(queue_data["slices"], validations)
+    refused = (
+        integration_refusal(policy_max_lanes, validations)
+        or delegation_refusal(queue_data["slices"], validations)
+        or manual_proof_refusal(queue_data["slices"])
+    )
     if refused:
         print(refused, file=sys.stderr)
         return EX_CONFIG

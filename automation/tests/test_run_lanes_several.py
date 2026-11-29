@@ -22,7 +22,6 @@ import pytest
 
 from automation.supervisor import lane_recovery, policy, run_next
 from automation.tests.run_lanes_fixtures import (
-    QUEUE,
     Crash,
     Repo,
     controller_pid,
@@ -177,42 +176,8 @@ def test_an_exclusive_slice_waits_for_running_lanes_and_runs_alone(tmp_path, sta
     assert seen(repo, C)[B] == "done"  # and nothing started beside it, though C's paths are its own
 
 
-def test_a_merge_that_conflicts_fails_the_slice_and_merges_nothing(tmp_path, state, monkeypatch):
-    # A supervisor-owned entry that doesn't hold the handoff is in every slice's scope, so two lanes
-    # with disjoint paths can still collide there.
-    shared = "automation/state/notes.md"
-    repo = lanes_repo(
-        tmp_path,
-        {A: f"await:{B}.session;shared:{shared}", B: f"after:{A}=done;shared:{shared}"},
-        at(A, 10, "docs/a/", max_files_changed=2),
-        at(B, 20, "docs/b/", max_files_changed=2),
-        supervisor_owned_paths=[QUEUE, "automation/handoffs/", "automation/state/"],
-    )
-    outcome = run_lanes_over(repo, [], monkeypatch)
-
-    assert outcome.exit_code == 2
-    assert repo.statuses() == {A: "done", B: "failed"}
-    report = outcome.reports[-1]
-    assert report["reason"].startswith(f"Merging slice {B} onto {MAIN} conflicts in: {shared}. Nothing was merged")
-    by_slice = records(state)
-    assert repo.head() == judged_head(by_slice[A])  # the branch is where A's integration left it
-    record = by_slice[B]
-    assert record.integration is not None
-    assert (record.integration.method, record.integration.outcome) == (
-        lane_recovery.IntegrationMethod.MERGE,
-        lane_recovery.IntegrationOutcome.REFUSED,
-    )
-    assert record.closure is not None and record.closure.reason.startswith("lane_integration_conflict: ")
-    assert not run_lanes_merge_worktree(record).exists()
-    # The kept worktree is back on its own branch at the judged head, with no merge left in it.
-    assert git(record.worktree, "rev-parse", "HEAD") == judged_head(record)
-    assert git(record.worktree, "branch", "--show-current") == record.branch
-    assert git(record.worktree, "status", "--porcelain") == ""
-    assert (
-        git(repo.root, "status", "--porcelain", "--untracked-files=no") == "M automation/queue/slices.json"
-    )  # the queue it wrote, nothing merged
-    assert not is_ancestor(repo, judged_head(record))
-    assert report["lane"]["worktree_kept"] is True and report["lane"]["merge_commit"] is None
+# Two lanes with disjoint paths can't conflict: the scope gate refuses the supervisor-owned paths that once let
+# them (test_run_lanes_hardening.py), which also tests the conflict path on merge_no_ff with a real conflict.
 
 
 def test_a_branch_moved_by_a_commit_the_run_didnt_make_is_refused_not_merged(tmp_path, state, monkeypatch):

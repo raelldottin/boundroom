@@ -93,9 +93,10 @@ def changed_files_between(repo_root: Path, base_sha: str, head_sha: str) -> list
 
 
 # Every slice field that decides whether a candidate passes. The contract is
-# read at base_sha and frozen: automation/queue/slices.json is supervisor-owned,
-# so out_of_scope_paths() exempts it unconditionally, which would otherwise let
-# a candidate widen its own allowed_paths in the very diff under evaluation.
+# read at base_sha and frozen, so a candidate can't widen its own allowed_paths
+# in the very diff under evaluation. The scope gate also refuses any change to
+# automation/queue/slices.json, a supervisor-owned path, but the contract check
+# runs first and names the field.
 FROZEN_CONTRACT_FIELDS = (
     "allowed_paths",
     "required_validations",
@@ -186,6 +187,29 @@ def replay_validations_in_worktree(
 # ---------------------------------------------------------------------------
 # The decision: a pure function of the facts the shell gathered
 # ---------------------------------------------------------------------------
+
+
+DELEGATING_CONTRACT = (
+    "Slice '{slice_id}' has delegation in its contract at base SHA '{base_sha}', so its handoff may be a lane plan "
+    "rather than finished work. Only run_lanes runs and judges a delegating slice (SPEC-014)."
+)
+
+
+def delegation_refusal(queue_data: dict[str, Any], slice_id: str) -> Optional[str]:
+    """Refuse to evaluate a slice that has ``delegation`` (SPEC-014), or None.
+
+    Its runner may hand the supervisor a lane plan instead of finished work, and only ``run_lanes``
+    runs a plan's children and judges the parent by them. Judged here, the planning handoff would
+    pass as the work. A queue that only holds a delegating slice is evaluated as before for its others.
+    """
+    record = policy.find_slice(queue_data, slice_id)
+    if record is None or record.get("delegation") is None:
+        return None
+    return (
+        f"stop: slice {slice_id} has delegation, so its handoff may be a lane plan rather than finished work, and "
+        "only run_lanes runs and judges a delegating slice (SPEC-014). Run it with "
+        "python automation/supervisor/run_lanes.py, or remove delegation from the slice in a reviewed change."
+    )
 
 
 class Stage(StrEnum):
@@ -326,6 +350,9 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
     if f.head_slice is None:
         return _fail(f, f"Slice '{f.slice_id}' is absent from the queue at head SHA '{f.head_sha}'.")
 
+    if f.base_slice.get("delegation") is not None:
+        return _fail(f, DELEGATING_CONTRACT.format(slice_id=f.slice_id, base_sha=f.base_sha))
+
     drift = contract_drift(f.base_slice, f.head_slice)
     if drift:
         return _fail(f, f"Candidate changed its own enforcement contract between base and head: {', '.join(drift)}.")
@@ -337,10 +364,8 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
     contract = f.base_slice
     allowed = contract["allowed_paths"]
     supervisor_owned = f.queue["policy"]["supervisor_owned_paths"]
-    out_of_scope = sorted(
-        set(policy.out_of_scope_paths(changed, allowed, supervisor_owned, f.handoff_relative))
-        | set(policy.stray_owned_paths(changed, allowed, supervisor_owned, f.handoff_relative))
-    )
+    # The supervisor commits nothing, so every supervisor-owned path in the diff but the handoff is out of scope.
+    out_of_scope = policy.scope_violations(changed, allowed, supervisor_owned, f.handoff_relative)
     if out_of_scope:
         return _fail(f, "Historical diff contains files outside allowed_paths.", changed, out_of_scope_files=out_of_scope)
 
@@ -353,7 +378,7 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
         return _fail(f, f"Changed file count ({file_count}) exceeds max_files_changed ({budget}).", changed)
 
     # --- Files-touched scope check -------------------------------------------
-    files_touched_outside = policy.out_of_scope_paths(
+    files_touched_outside = policy.scope_violations(
         policy.normalize_paths(handoff["files_touched"]), allowed, supervisor_owned, f.handoff_relative
     )
     if files_touched_outside:
@@ -593,7 +618,12 @@ def main() -> int:
         return 78
     repo_root = REPO_ROOT
     queue_path = repo_root / args.queue
-    repository_telemetry = policy.load_queue(queue_path)["policy"].get("telemetry") if queue_path.exists() else None
+    queue_data = policy.load_queue(queue_path) if queue_path.exists() else None
+    refused = delegation_refusal(queue_data, args.slice_id) if queue_data is not None else None
+    if refused:
+        print(refused, file=sys.stderr)
+        return 78  # a dry run too: the slice isn't one this command can judge
+    repository_telemetry = queue_data["policy"].get("telemetry") if queue_data is not None else None
     resolved = telemetry_settings.resolve(flags=vars(args), environ=os.environ, repository=repository_telemetry)
     for message in resolved.messages:
         print(message, file=sys.stderr)

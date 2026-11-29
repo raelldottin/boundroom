@@ -456,6 +456,32 @@ class TestExitCodes:
         assert (repo.path / QUEUE).read_bytes() == before
 
 
+DELEGATION = {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}
+
+
+class TestDelegatingSlice:
+    """A slice with ``delegation`` (SPEC-014) is refused with 78, a dry run too: its handoff may be a lane plan."""
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_a_delegating_slice_is_refused_and_the_queue_left_as_it_was(self, tmp_path, dry_run):
+        repo = Repo(tmp_path / "repo", delegation=DELEGATION)
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        before = (repo.path / QUEUE).read_bytes()
+        result = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=dry_run)
+        assert (result.code, result.report, result.stdout) == (78, None, "")
+        assert result.stderr.startswith(f"stop: slice {SLICE_ID} has delegation, so its handoff may be a lane plan")
+        assert "run_lanes" in result.stderr
+        assert (repo.path / QUEUE).read_bytes() == before
+
+    def test_another_slice_in_the_queue_with_delegation_is_no_refusal(self, tmp_path):
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        document = json.loads((repo.path / QUEUE).read_text(encoding="utf-8"))
+        document["slices"].append({**SLICE, "slice_id": "S-2", "delegation": DELEGATION})
+        (repo.path / QUEUE).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head))
+
+
 def test_a_slice_with_nothing_for_the_supervisor_to_replay_is_accepted(tmp_path):
     repo = Repo(tmp_path / "repo", required_validations=["make test-domain DOMAIN=docs"])
     [head] = repo.commits(({"docs/a.md": "a\n"}, None))
@@ -680,10 +706,6 @@ class TestDecideAccepts:
         f = facts(handoff_fields={"files_touched": ["docs/a.md", "docs/a.md", "docs/a.md"]})
         assert accepted(f)["changed_file_count"] == 1
 
-    def test_supervisor_owned_files_are_in_scope_and_outside_the_budget(self):
-        report = accepted(facts(changed_files=[QUEUE, "docs/a.md", "docs/b.md"]))
-        assert (report["changed_files"], report["changed_file_count"]) == ([QUEUE, "docs/a.md", "docs/b.md"], 2)
-
     def test_the_handoff_is_in_scope_wherever_it_is(self):
         accepted(facts(handoff_relative="notes/S-1.json", changed_files=["docs/a.md", "notes/S-1.json"]))
 
@@ -695,9 +717,6 @@ class TestDecideAccepts:
 
     def test_no_replay_is_no_replay_failure(self):
         assert accepted(facts(replays=[]))["supervisor_validation_replays"] == []
-
-    def test_a_handoff_may_name_supervisor_owned_files(self):
-        accepted(facts(handoff_fields={"files_touched": ["docs/a.md", QUEUE]}))
 
     def test_fields_outside_the_contract_may_change_between_base_and_head(self):
         accepted(facts(head_slice=contract(title="retitled", notes="new notes", status="done", priority=1)))
@@ -815,9 +834,55 @@ class TestDecideRejects:
         )
 
     def test_the_queue_as_loaded_names_the_supervisor_owned_paths(self):
-        owned = {**POLICY, "supervisor_owned_paths": ["notes/"]}
-        f = facts(queue={"version": 1, "policy": owned, "slices": [dict(SLICE)]}, changed_files=["docs/a.md", "notes/x.md"])
-        accepted(f)
+        # docs/ is allowed, but the queue as loaded owns docs/owned/: an owned path is out of scope inside allowed paths too.
+        owned = {**POLICY, "supervisor_owned_paths": ["docs/owned/"]}
+        f = facts(queue={"version": 1, "policy": owned, "slices": [dict(SLICE)]}, changed_files=["docs/a.md", "docs/owned/x.md"])
+        rejected(
+            f,
+            "Historical diff contains files outside allowed_paths.",
+            changed_files=["docs/a.md", "docs/owned/x.md"],
+            changed_file_count=2,
+            out_of_scope_files=["docs/owned/x.md"],
+        )
+
+    def test_a_diff_that_changes_the_queue_file(self):
+        # The supervisor commits nothing, so a supervisor-owned file in the diff is the candidate's change (RA-LANE hardening).
+        rejected(
+            facts(changed_files=[QUEUE, "docs/a.md"]),
+            "Historical diff contains files outside allowed_paths.",
+            changed_files=[QUEUE, "docs/a.md"],
+            changed_file_count=2,
+            out_of_scope_files=[QUEUE],
+        )
+
+    def test_a_diff_that_changes_a_supervisor_owned_directory_without_the_handoff(self):
+        owned = {**POLICY, "supervisor_owned_paths": [QUEUE, "automation/handoffs/", "automation/state/"]}
+        changed = [HANDOFF_IN_REPO, "automation/state/notes.md", "docs/a.md"]
+        f = facts(queue={"version": 1, "policy": owned, "slices": [dict(SLICE)]}, handoff_relative=HANDOFF_IN_REPO)
+        rejected(
+            replace(f, changed_files=changed),
+            "Historical diff contains files outside allowed_paths.",
+            changed_files=changed,
+            changed_file_count=3,
+            out_of_scope_files=["automation/state/notes.md"],
+        )
+
+    def test_a_handoff_naming_a_supervisor_owned_file(self):
+        rejected(
+            facts(handoff_fields={"files_touched": ["docs/a.md", QUEUE]}),
+            "Handoff files_touched contains paths outside allowed_paths.",
+            changed_files=["docs/a.md"],
+            changed_file_count=1,
+            files_touched_outside_scope=[QUEUE],
+        )
+
+    def test_a_contract_with_delegation_at_base(self):
+        f = facts(base_slice=contract(delegation={"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}))
+        rejected(
+            replace(f, head_slice=f.base_slice),
+            f"Slice '{SLICE_ID}' has delegation in its contract at base SHA '{BASE_SHA}', so its handoff may be a lane plan "
+            "rather than finished work. Only run_lanes runs and judges a delegating slice (SPEC-014).",
+        )
 
     def test_a_diff_outside_allowed_paths(self):
         rejected(

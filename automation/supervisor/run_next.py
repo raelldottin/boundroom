@@ -108,12 +108,21 @@ class JsonQueue:
     def __init__(self, path: Path, lane_slice_ids: Callable[[], Collection[str]] = tuple) -> None:
         self.path = path
         self.lane_slice_ids = lane_slice_ids
+        self.written: Optional[bytes] = None  # the file as this store last wrote it
 
     def load(self) -> dict:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
 
     def set_status(self, slice_record: dict, status: str, reason: str = "", handoff_path: Optional[Path] = None) -> None:
         policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
+        self.written = self.path.read_bytes()
+
+    def intact_writes(self) -> list[Path]:
+        """The files this store wrote that still hold what it wrote: the queue file, unless something changed it since."""
+        try:
+            return [self.path] if self.written is not None and self.path.read_bytes() == self.written else []
+        except OSError:
+            return []
 
 
 class KanbanQueue:
@@ -147,6 +156,10 @@ class KanbanQueue:
             self.claims[slice_id] = self.backend.claim(parsed[1], self.revision, ttl)
             return
         self.backend.record(self.claims[slice_id], status, reason or status, handoff_path)
+
+    def intact_writes(self) -> list[Path]:
+        """The board isn't in the repository, so nothing this store writes is."""
+        return []
 
 
 def board_inside_repository(board_dir: Path, repo_root: Path) -> bool:
@@ -384,6 +397,22 @@ def command_refusal(agent_command_template: str, dry_run: bool) -> Optional[str]
     return "stop: no agent command template configured. Pass --agent-cmd or set policy.agent_command_template."
 
 
+def delegation_refusal(slice_record: dict) -> Optional[str]:
+    """Refuse a selected slice that has ``delegation`` (SPEC-014), or None.
+
+    Its runner may hand the supervisor a lane plan instead of finished work, and only ``run_lanes``
+    runs a plan's children and judges the parent by them. Judged here, the planning handoff would
+    pass as the work. A queue that only holds a delegating slice runs as before until it is selected.
+    """
+    if slice_record.get("delegation") is None:
+        return None
+    return (
+        f"stop: slice {slice_record['slice_id']} has delegation, so its runner may hand over a lane plan rather than "
+        "finished work, and only run_lanes runs and judges a delegating slice (SPEC-014). Run it with "
+        "python automation/supervisor/run_lanes.py, or remove delegation from the slice in a reviewed change."
+    )
+
+
 def autonomous_limit(resolved: Optional[int], policy_limit: int) -> int:
     """The run's slice limit. A limit of 0 has always fallen back to the policy's, so it still does."""
     return resolved or policy_limit
@@ -619,6 +648,9 @@ class Workspace:
 
     entry_point: settings.EntryPoint = "run_next"
     launch: Launcher = staticmethod(launch_in_place)
+    # run_lanes's workspaces (SPEC-014): they run lane plans, so a slice with delegation isn't refused,
+    # and their runners may not push (runner_profile.lane_settings and lane_environment).
+    in_lane: bool = False
     # Where manual proof files are read. None is the current directory, where they always were.
     proof_root: Optional[Path] = None
 
@@ -801,6 +833,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     Returns the run's exit code when this slice stops the run, or None when the run may go on.
     """
     run.tracer.mark("boundroom.select", slice_id=next_slice["slice_id"])
+    refused = None if workspace.in_lane else delegation_refusal(next_slice)
+    if refused:
+        print(refused, file=sys.stderr)
+        return EX_CONFIG
     dirty_paths_before_run = policy.git_dirty_paths(run.repo_root)
     plan = plan_step(
         next_slice, dirty_paths_before_run=dirty_paths_before_run, queue_policy=queue_data["policy"], dry_run=run.args.dry_run
@@ -935,6 +971,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                     profile=run.profile,
                     extra_env=runner_telemetry.variables,
                     environ=run.environ,
+                    lane=workspace.in_lane,
                 )
                 session_outcome = telemetry_metrics.session_outcome(exit_code)
                 run.tracer.annotate(session, exit_code=exit_code)
@@ -1005,6 +1042,9 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         )
         # The queue as it stands now: run_next's own copy, or the file, which other lanes write too.
         queue_data = workspace.judging_queue(queue_data)
+        # What the supervisor wrote in this worktree and found as it wrote it: run_next's queue
+        # file. A lane's worktree holds none of it, since the queue is in the repository's.
+        supervisor_writes = [repo_relative(path, work_root) for path in run.store.intact_writes()]
         decision = policy.evaluate_completion(
             queue_data=queue_data,
             slice_record=next_slice,
@@ -1019,6 +1059,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             handoff_path=handoff_relative,
             handoff_commit_parent=handoff_commit_parent,
             proof_facts=proof_facts,
+            supervisor_writes=supervisor_writes,
         )
         failure = workspace.settle(decision.queue_status, post_run_commit_sha, handoff_relative)
         if failure:
@@ -1070,14 +1111,21 @@ def agent_steps(
     profile: Optional[runner_profile.RunnerProfile] = None,
     extra_env: Optional[dict[str, str]] = None,
     environ: Optional[Mapping[str, str]] = None,
+    lane: bool = False,
 ) -> Generator[Launch, int, int]:
     """Prepare the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``),
-    yield it to be run, and return the exit code it is sent. Its prompt and context files last until then."""
+    yield it to be run, and return the exit code it is sent. Its prompt and context files last until then.
+
+    A *lane*'s runner (SPEC-014) may not push: its prompt says so, its settings are
+    ``runner_profile.lane_settings`` and its environment ``runner_profile.lane_environment``, whatever its profile.
+    """
     timeout_seconds = queue_data["policy"]["handoff_timeout_seconds"]
     handoff = repo_relative(handoff_path, repo_root)
+    if lane:
+        prompt_text = f"{prompt_text.rstrip()}\n\n{runner_profile.LANE_NOTE}"
     if profile is not None and profile.effective != "custom":
         # The same rules the settings file gives the runner, so it doesn't spend turns on denied calls (SPEC-008).
-        settings = runner_profile.slice_settings(slice_record, queue_data["policy"], profile, handoff, repo_root)
+        settings = runner_profile.slice_settings(slice_record, queue_data["policy"], profile, handoff, repo_root, lane=lane)
         prompt_text = f"{prompt_text.rstrip()}\n\n{runner_profile.runner_notes(settings)}"
 
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as prompt_handle:
@@ -1104,11 +1152,13 @@ def agent_steps(
         base = os.environ if environ is None else environ
         # None, the process's own environment, unless something was added or another one injected.
         env = {**base, **extra_env} if extra_env else (None if base is os.environ else dict(base))
+        if lane:
+            env = runner_profile.lane_environment(env or base)
         if profile is None:
             return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
-            slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root
+            slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root, lane=lane
         ) as env:
             return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
     finally:

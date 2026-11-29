@@ -17,7 +17,7 @@ HANDOFF = "automation/handoffs/20261126T000000Z-fix.json"
 OWNED = [QUEUE, "automation/handoffs/"]
 
 
-def decide(reported: list[str], status: str = "done") -> policy.CompletionDecision:
+def decide(reported: list[str], status: str = "done", supervisor_writes: tuple[str, ...] = (QUEUE,)) -> policy.CompletionDecision:
     slice_record: dict[str, Any] = {
         "slice_id": "fix",
         "manual_proof": [],
@@ -48,6 +48,8 @@ def decide(reported: list[str], status: str = "done") -> policy.CompletionDecisi
         run_limit=2,
         post_run_commit_sha="a" * 40,
         handoff_path=HANDOFF,
+        # run_next found the queue file as its claim wrote it.
+        supervisor_writes=supervisor_writes,
     )
 
 
@@ -61,6 +63,12 @@ class ReportedDirtyPathsTest(unittest.TestCase):
         decision = decide([QUEUE])
         self.assertEqual("done", decision.queue_status, decision.stop_reason)
         self.assertEqual([], decision.dirty_paths_outside_scope)
+
+    def test_a_queue_file_the_supervisor_did_not_find_as_it_wrote_it_fails(self) -> None:
+        # The runner changed the queue after the claim wrote it, so the queue isn't only the supervisor's write.
+        decision = decide([], supervisor_writes=())
+        self.assertEqual(("failed", "stop_failed"), (decision.queue_status, decision.decision))
+        self.assertEqual([QUEUE], decision.dirty_paths_outside_scope)
 
     def test_reporting_its_own_handoff_or_an_allowed_path_is_done(self) -> None:
         decision = decide([HANDOFF, "./tests/test_fix.py"])

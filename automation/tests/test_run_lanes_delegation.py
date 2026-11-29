@@ -424,37 +424,7 @@ def test_a_done_child_that_left_changes_uncommitted_fails(tmp_path, state, monke
     assert f"src/lexer/{P}.lexer.md" in item["reason"]
 
 
-def test_children_whose_merge_onto_the_parent_branch_conflicts_fail_and_nothing_is_merged(tmp_path, state, monkeypatch):
-    # Disjoint children can only collide on a supervisor-owned entry that doesn't hold the handoff, as lanes can.
-    shared = "automation/state/notes.md"
-    repo = delegating_repo(
-        tmp_path,
-        {
-            P: plan(child("lexer", "src/lexer/"), child("parser", "src/parser/")),
-            f"{P}.lexer": f"await:{P}.parser.session;shared:{shared}",
-            f"{P}.parser": f"glob:{tmp_path.resolve()}/case/repo/automation/handoffs/*-{P}-lexer.json;shared:{shared}",
-        },
-        files=4,
-    )
-    document = json.loads(repo.queue.read_text(encoding="utf-8"))
-    document["policy"]["supervisor_owned_paths"].append("automation/state/")
-    repo.queue.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
-    git(repo.root, "commit", "-q", "-am", "own automation/state/")
-    outcome = run_lanes_over(repo, [], monkeypatch)
-
-    assert outcome.exit_code == 2 and repo.statuses() == {P: "failed"}
-    (report,) = outcome.reports
-    children = {item["child_id"]: item for item in report["delegation"]["children"]}
-    assert children["lexer"]["queue_status"] == "done"
-    assert (children["parser"]["queue_status"], children["parser"]["reason_code"]) == ("failed", "lane_integration_conflict")
-    assert f"conflicts in: {shared}" in children["parser"]["reason"]
-    found = records(state)
-    parent_worktree = found[P].worktree
-    # The merge was abandoned: the parent's branch is at lexer's landing, with nothing half-merged in its worktree.
-    assert git(parent_worktree, "rev-parse", "HEAD") == judged_head(found["lexer"])
-    assert git(parent_worktree, "status", "--porcelain", "--untracked-files=no") == ""
-    assert found["parser"].integration is not None
-    assert found["parser"].integration.outcome is lane_recovery.IntegrationOutcome.REFUSED
+# Children with disjoint paths can't conflict either, for the same reason (test_run_lanes_hardening.py).
 
 
 def test_a_child_whose_paths_reach_a_symbolic_link_an_earlier_child_landed_never_runs(tmp_path, state, monkeypatch):

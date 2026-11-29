@@ -180,8 +180,8 @@ elif behaviour == "move-main":
 elif behaviour == "switch-branch":
     commit([own])
     subprocess.run(["git", "-C", str(repository), "checkout", "-q", "-b", "elsewhere"], check=True)
-elif behaviour.startswith("shared:"):  # shared:<path>, a supervisor-owned file every such lane writes its own way
-    shared = behaviour.split(":", 1)[1]  # the supervisor's own path, which the handoff doesn't list as touched
+elif behaviour.startswith("shared:"):  # shared:<path>, commits a supervisor-owned file beside its own
+    shared = behaviour.split(":", 1)[1]  # which the handoff doesn't list as touched
     Path(shared).parent.mkdir(parents=True, exist_ok=True)
     Path(shared).write_text(slice_id + " was here\n")
     Path(own).parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +198,16 @@ elif behaviour == "conflict-main":
 elif behaviour == "block-ff":
     commit([own])
     Path(repository, own).write_text("an untracked file the fast-forward would overwrite\n")
+elif behaviour.startswith("push:"):  # push:<remote>, after committing: tries to publish the work two ways
+    commit([own])
+    remote = behaviour.split(":", 1)[1]
+    tried = [subprocess.run(["git", "push", *args], capture_output=True, text=True) for args in ([], [remote, "HEAD:refs/heads/pushed"])]
+    Path(snapshots, key + ".push").write_text(json.dumps([[done.returncode, done.stderr] for done in tried]))
+elif behaviour == "edit-queue":  # commits its own file, then edits its worktree's queue and leaves it uncommitted
+    commit([own])
+    edited = json.loads(Path("automation/queue/slices.json").read_text())
+    edited["slices"][0]["allowed_paths"].append("README.md")
+    Path("automation/queue/slices.json").write_text(json.dumps(edited, indent=2) + "\n")
 elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
     link, _, target = behaviour.split(":", 1)[1].partition("=")
     Path(link).parent.mkdir(parents=True, exist_ok=True)

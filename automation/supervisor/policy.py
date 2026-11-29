@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -601,33 +602,55 @@ def owned_entry_prefix(entry: str) -> str:
     return normalize_repo_path(prefix) if prefix else "."
 
 
-def stray_owned_paths(
-    changed_paths: list[str], allowed_paths: list[str], supervisor_owned_paths: list[str], handoff: Optional[str]
-) -> list[str]:
-    """Paths a run changed under a supervisor-owned entry that holds its handoff, other than the handoff
-    and the slice's own allowed paths.
+def _resolved_repo_path(path: str) -> str:
+    """*path* as ``normalize_repo_path`` gives it, with ``..`` steps resolved, so ``docs/../a`` is ``a``."""
+    normalized = normalize_repo_path(path)
+    return posixpath.normpath(normalized) if normalized else normalized
 
-    A runner may write its own handoff inside such an entry (the example queue owns
-    ``automation/handoffs/``), so a scope check that skips owned paths would also let it write
-    anything else there, such as another slice's handoff. Paths that a narrower owned entry, one
-    without the handoff, covers stay the supervisor's own writes and aren't reported.
+
+def _under_owned(path: str, owned_prefixes: Collection[str]) -> bool:
+    """Whether *path* is a supervisor-owned path, ignoring case: a case-insensitive file system writes there either way."""
+    folded = path.casefold()
+    return any(prefix == "." or folded == prefix or folded.startswith(f"{prefix}/") for prefix in owned_prefixes)
+
+
+def scope_violations(
+    changed_paths: Collection[str],
+    allowed_paths: Collection[str],
+    supervisor_owned_paths: Collection[str],
+    handoff: Optional[str],
+    supervisor_writes: Collection[str] = (),
+) -> list[str]:
+    """The paths a run changed that it may not: outside its allowed paths, or supervisor-owned.
+
+    A supervisor-owned path is a file no slice may change (the settings reference), so a path under
+    one is out of scope even inside the slice's allowed paths, and wherever it is: under the entry
+    that holds the handoff or any other. There are two exceptions. The run's own *handoff* may be
+    written wherever it is. *supervisor_writes* are the paths the supervisor itself wrote in this
+    worktree during the run and found as it wrote them: ``run_next``'s queue file, which a claim
+    rewrites. The supervisor never commits, so a caller passes them for uncommitted paths only.
+
+    Ownership ignores case and ``..`` steps, so ``Automation/Queue/x`` and ``docs/../automation/queue/x``
+    are still the supervisor's, and a path that leaves the repository is out of scope. Git never
+    reports such paths; a handoff's own lists may.
     """
-    if not handoff:
-        return []
-    handoff_path = normalize_repo_path(handoff)
-    prefixes = [owned_entry_prefix(entry) for entry in supervisor_owned_paths]
-    holding = [prefix for prefix in prefixes if path_matches_prefix(handoff_path, prefix)]
-    others = [prefix for prefix in prefixes if not path_matches_prefix(handoff_path, prefix)]
-    stray: set[str] = set()
+    own_handoff = normalize_repo_path(handoff) if handoff else None
+    written = {normalize_repo_path(path) for path in supervisor_writes}
+    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
+    violations: set[str] = set()
     for path in changed_paths:
         normalized = normalize_repo_path(path)
-        if normalized == handoff_path or any(path_matches_prefix(normalized, prefix) for prefix in others):
+        if normalized == own_handoff:
             continue
-        if any(path_matches_prefix(normalized, prefix) for prefix in allowed_paths):
+        resolved = _resolved_repo_path(normalized)
+        if _under_owned(resolved, owned) or resolved != normalized and _under_owned(normalized, owned):
+            if normalized not in written:
+                violations.add(normalized)
             continue
-        if any(path_matches_prefix(normalized, prefix) for prefix in holding):
-            stray.add(normalized)
-    return sorted(stray)
+        outside = resolved == ".." or resolved.startswith(("../", "/"))
+        if outside or not any(path_matches_prefix(resolved, prefix) for prefix in allowed_paths):
+            violations.add(normalized)
+    return sorted(violations)
 
 
 def introduced_paths(before_paths: list[str], after_paths: list[str]) -> list[str]:
@@ -1010,20 +1033,24 @@ def evaluate_completion(
     handoff_commit_parent: Optional[str] = None,
     *,
     proof_facts: Optional[ProofFacts] = None,
+    supervisor_writes: Collection[str] = (),
 ) -> CompletionDecision:
     """Judge a finished run: the first gate that fails decides, and a run that passes them all
     goes to the queue rules (``next_slice_eligibility``).
 
     *proof_facts* are the proof files ``observe_proof_files`` saw. With them this is a pure
     function of its arguments; without them, the proof gate looks under the current directory.
+    *supervisor_writes* are the supervisor-owned paths the supervisor itself wrote in this worktree
+    during the run, and found as it wrote them (``scope_violations``); none by default.
     """
     validation_replays = validation_replays or []
     supervisor_owned_paths = queue_data["policy"]["supervisor_owned_paths"]
+    allowed_paths = slice_record["allowed_paths"]
     # What the run changed, as the supervisor sees it: paths it left dirty, plus paths its commits
     # changed (``git_committed_paths``), which the working tree no longer shows.
-    introduced_dirty_paths = sorted(
-        set(introduced_paths(dirty_paths_before_run, dirty_paths_after_run)) | set(normalize_paths(committed_paths or []))
-    )
+    left_dirty = introduced_paths(dirty_paths_before_run, dirty_paths_after_run)
+    committed = normalize_paths(committed_paths or [])
+    introduced_dirty_paths = sorted(set(left_dirty) | set(committed))
     validation_failures = sorted(
         set(
             required_validation_failures(
@@ -1032,24 +1059,25 @@ def evaluate_completion(
             + validation_replay_failures(validation_replays)
         )
     )
+    # A supervisor-owned path is out of scope wherever it is, apart from the handoff, and apart from
+    # what the supervisor wrote itself, which it never commits.
     unexpected_dirty_paths = sorted(
-        set(out_of_scope_paths(introduced_dirty_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
-        | set(stray_owned_paths(introduced_dirty_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
+        set(scope_violations(left_dirty, allowed_paths, supervisor_owned_paths, handoff_path, supervisor_writes))
+        | set(scope_violations(committed, allowed_paths, supervisor_owned_paths, handoff_path))
     )
     files_touched = normalize_paths(handoff["files_touched"])
-    files_touched_outside_scope = out_of_scope_paths(
-        files_touched, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path
+    files_touched_outside_scope = scope_violations(
+        files_touched, allowed_paths, supervisor_owned_paths, handoff_path, supervisor_writes
     )
     # Claiming the slice rewrote the queue, so a runner that reports everything `git status` shows
     # outside its scope also reports the supervisor's own writes. Judge the report by the same scope
-    # rule as files_touched, and keep a reported owned path only where a runner may not write it.
+    # rule as files_touched.
     reported_paths = normalize_paths(handoff["dirty_paths_outside_scope"])
-    reported_out_of_scope = sorted(
-        set(out_of_scope_paths(reported_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
-        | set(stray_owned_paths(reported_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
+    reported_out_of_scope = scope_violations(
+        reported_paths, allowed_paths, supervisor_owned_paths, handoff_path, supervisor_writes
     )
     changed_file_count = max(
-        count_paths_within_scope(introduced_dirty_paths, slice_record["allowed_paths"], supervisor_owned_paths),
+        count_paths_within_scope(introduced_dirty_paths, allowed_paths, supervisor_owned_paths),
         len(set(files_touched)),
     )
 
