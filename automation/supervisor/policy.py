@@ -339,8 +339,10 @@ def _format_error(error: Mapping[str, Any]) -> str:
 def load_queue(queue_path: Path, *, lane_slice_ids: Collection[str] = ()) -> dict[str, Any]:
     """The queue at *queue_path*, valid against its schema and the integrity rules.
 
-    *lane_slice_ids* are the slices of lane attempts that may be ``in_progress`` beside each other
-    (``validate_queue_integrity``). Only ``run_lanes`` passes any.
+    *lane_slice_ids* are the slices of open lane attempts, which may be ``in_progress`` beside each
+    other (``validate_queue_integrity``, SPEC-014). A caller that reads the queue while lanes may run
+    passes them, from the attempt records under the lane root (``lane_recovery.open_slice_ids``);
+    without them, at most one slice may be ``in_progress``.
     """
     if not queue_path.exists():
         raise ConfigError(

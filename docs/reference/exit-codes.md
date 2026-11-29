@@ -131,8 +131,8 @@ Judges a handoff for a slice finished outside `run_next.py` and prints the repor
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | 0 | The slice's queue status is `done`. | |
-| 1 | The slice's queue status is `blocked` or `failed`, and the report was printed. **Or**, with a traceback and no report, the command couldn't read an input, such as a missing or invalid handoff or queue, and reached no verdict. | With a report, read its `decision` and `reason`. With a traceback, fix the input it names. |
-| 78 | Refused: run without `--dry-run` inside a supervised slice, or telemetry is required but can't be turned on. **Or** the slice has `delegation` in the queue, with or without `--dry-run`: its handoff may be a lane plan, which only `run_lanes.py` judges. A slice whose contract at `--base-sha` has `delegation` is rejected, exit 1. | For a delegating slice, run it with [`run_lanes.py`](run-lanes.md). |
+| 1 | The slice's queue status is `blocked` or `failed`, and the report was printed. **Or**, with a traceback and no report, the command couldn't read an input, such as a missing or invalid handoff or queue, and reached no verdict. A rejected slice whose contract at `--base-sha` has `delegation` is one: its handoff may be a lane plan, which only `run_lanes.py` judges. | With a report, read its `decision` and `reason`. With a traceback, fix the input it names. |
+| 78 | Refused: run without `--dry-run` inside a supervised slice, or telemetry is required but can't be turned on. | |
 
 ## `automation/supervisor/operator_status.py`
 

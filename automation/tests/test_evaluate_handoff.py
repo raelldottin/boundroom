@@ -28,12 +28,13 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, cast
 
 import pytest
 
-from automation.supervisor import evaluate_handoff
+from automation.supervisor import evaluate_handoff, lane_recovery, lane_workspace
 from automation.supervisor.policy import ValidationReplayResult
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -460,18 +461,29 @@ DELEGATION = {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}
 
 
 class TestDelegatingSlice:
-    """A slice with ``delegation`` (SPEC-014) is refused with 78, a dry run too: its handoff may be a lane plan."""
+    """Whether a slice delegates is read from its contract at --base-sha alone (SPEC-014, owner decision on #323)."""
 
     @pytest.mark.parametrize("dry_run", [True, False])
-    def test_a_delegating_slice_is_refused_and_the_queue_left_as_it_was(self, tmp_path, dry_run):
+    def test_a_slice_whose_contract_at_base_delegates_is_rejected_and_the_queue_left_as_it_was(self, tmp_path, dry_run):
         repo = Repo(tmp_path / "repo", delegation=DELEGATION)
         [head] = repo.commits(({"docs/a.md": "a\n"}, None))
         before = (repo.path / QUEUE).read_bytes()
         result = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=dry_run)
-        assert (result.code, result.report, result.stdout) == (78, None, "")
-        assert result.stderr.startswith(f"stop: slice {SLICE_ID} has delegation, so its handoff may be a lane plan")
-        assert "run_lanes" in result.stderr
+        report = assert_rejected(result, f"Slice '{SLICE_ID}' has delegation in its contract at base SHA '{repo.base}'")
+        assert "Only run_lanes runs and judges a delegating slice" in report["reason"]
         assert (repo.path / QUEUE).read_bytes() == before
+
+    def test_delegation_only_in_the_working_tree_queue_decides_nothing(self, tmp_path):
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        (repo.path / QUEUE).write_text(queue_text(delegation=DELEGATION), encoding="utf-8")
+        assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head))
+
+    def test_a_head_that_adds_delegation_to_its_contract_is_rejected_as_drift(self, tmp_path):
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n", QUEUE: queue_text(delegation=DELEGATION)}, None))
+        document = handoff(head)
+        assert_rejected(run(repo, tmp_path / "h.json", document, head), "enforcement contract between base and head: delegation")
 
     def test_another_slice_in_the_queue_with_delegation_is_no_refusal(self, tmp_path):
         repo = Repo(tmp_path / "repo")
@@ -480,6 +492,45 @@ class TestDelegatingSlice:
         document["slices"].append({**SLICE, "slice_id": "S-2", "delegation": DELEGATION})
         (repo.path / QUEUE).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head))
+
+
+class TestSeveralLanesInProgress:
+    """While run_lanes runs several lanes, their slices are in_progress together; each has an open attempt record."""
+
+    def lanes_in_progress(self, repo: Repo, env: dict[str, str], *, records: bool) -> None:
+        document = json.loads((repo.path / QUEUE).read_text(encoding="utf-8"))
+        document["slices"] += [{**SLICE, "slice_id": lane, "status": "in_progress"} for lane in ("L-1", "L-2")]
+        (repo.path / QUEUE).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        if not records:
+            return
+        root = lane_workspace.lane_root(repo.path, env)
+        for lane in ("L-1", "L-2"):
+            record = lane_recovery.new_attempt(
+                slice_id=lane,
+                attempt_id=f"t-{lane.lower()}",
+                run_id="r1",
+                base_sha=repo.base,
+                lane_root=root,
+                integration_ref="refs/heads/main",
+                now=datetime(2026, 11, 29, tzinfo=timezone.utc),
+            )
+            lane_recovery.write_record(root, record, new=True)
+
+    def test_a_queued_slice_is_evaluated_while_lanes_run(self, tmp_path):
+        env = isolated_env(XDG_STATE_HOME=str((tmp_path / "state").resolve()))
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        self.lanes_in_progress(repo, env, records=True)
+        assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head, env=env))
+
+    def test_several_slices_in_progress_without_open_lane_attempts_still_break_the_queue(self, tmp_path):
+        env = isolated_env(XDG_STATE_HOME=str((tmp_path / "state").resolve()))
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        self.lanes_in_progress(repo, env, records=False)
+        result = run(repo, tmp_path / "h.json", handoff(head), head, env=env)
+        assert (result.code, result.report) == (1, None)
+        assert "Queue integrity failure" in result.stderr
 
 
 def test_a_slice_with_nothing_for_the_supervisor_to_replay_is_accepted(tmp_path):
@@ -789,6 +840,7 @@ class TestDecideRejects:
             ("manual_proof", ["screenshot"]),
             ("required_proof_level", "doc-only"),
             ("depends_on", ["S-0"]),
+            ("delegation", {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}),
         ],
     )
     def test_a_head_that_changes_a_frozen_contract_field(self, field, value):
@@ -878,11 +930,14 @@ class TestDecideRejects:
 
     def test_a_contract_with_delegation_at_base(self):
         f = facts(base_slice=contract(delegation={"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}))
-        rejected(
-            replace(f, head_slice=f.base_slice),
+        reason = (
             f"Slice '{SLICE_ID}' has delegation in its contract at base SHA '{BASE_SHA}', so its handoff may be a lane plan "
-            "rather than finished work. Only run_lanes runs and judges a delegating slice (SPEC-014).",
+            "rather than finished work. Only run_lanes runs and judges a delegating slice (SPEC-014)."
         )
+        rejected(replace(f, head_slice=f.base_slice), reason)
+        # The contract at base alone decides: the queue as loaded and the contract at head are never read for it.
+        no_delegation = {"version": 1, "policy": POLICY, "slices": [dict(SLICE)]}
+        rejected(replace(f, queue=no_delegation, head_slice=UNKNOWN, changed_files=UNKNOWN), reason)
 
     def test_a_diff_outside_allowed_paths(self):
         rejected(
