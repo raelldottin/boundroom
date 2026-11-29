@@ -463,21 +463,29 @@ def controller_pid(repo: Repo) -> Path:
 
 
 def run_lanes_in_a_process(repo: Repo, flags: list[str]) -> subprocess.CompletedProcess[str]:
-    """``run_lanes`` in a process of its own, which a test may kill as ``kill -9`` would."""
+    """``run_lanes`` in a process of its own, which a test may kill as ``kill -9`` would.
+
+    Its output goes to files, not pipes, and only the controller is waited for. A killed
+    controller's runners outlive it and keep its output open, so reading pipes to their end
+    would wait for them, as long as a sleeping runner sleeps, though the controller is long gone.
+    """
     argv = ["--queue", QUEUE, "--agent-cmd", repo.agent_command(), *flags]
     code = (
         "import os, sys\nfrom pathlib import Path\nfrom automation.supervisor import run_lanes\n"
         f"Path({str(controller_pid(repo))!r}).write_text(str(os.getpid()))\n"
         f"sys.exit(run_lanes.main({argv!r}, repo_root=Path({str(repo.root)!r})))\n"
     )
-    return subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=REPO_ROOT,
-        env=dict(os.environ),
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
+    out_path, err_path = repo.work / "controller.out", repo.work / "controller.err"
+    command = [sys.executable, "-c", code]
+    with out_path.open("w", encoding="utf-8") as out, err_path.open("w", encoding="utf-8") as err:
+        process = subprocess.Popen(command, cwd=REPO_ROOT, env=dict(os.environ), stdout=out, stderr=err, text=True)
+        try:
+            returncode = process.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
+    return subprocess.CompletedProcess(
+        command, returncode, out_path.read_text(encoding="utf-8"), err_path.read_text(encoding="utf-8")
     )
 
 
