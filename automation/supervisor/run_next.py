@@ -108,20 +108,42 @@ class JsonQueue:
     def __init__(self, path: Path, lane_slice_ids: Callable[[], Collection[str]] = tuple) -> None:
         self.path = path
         self.lane_slice_ids = lane_slice_ids
-        self.written: Optional[bytes] = None  # the file as this store last wrote it
+        self.seen: Optional[bytes] = None  # the file as this store last wrote it, or last found it changed
+        self.changes: list[policy.QueueChange] = []  # every change someone else made to it, in order
 
     def load(self) -> dict:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
 
     def set_status(self, slice_record: dict, status: str, reason: str = "", handoff_path: Optional[Path] = None) -> None:
-        self.written = policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
+        """Record *status* onto the queue as it is now, so a change someone made meanwhile is kept, and noted first."""
+        self._notice()
+        self.seen = policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
 
-    def intact_writes(self) -> list[Path]:
-        """The files this store wrote that still hold what it wrote: the queue file, unless something changed it since."""
+    def mark(self) -> int:
+        """Where the changes noticed so far end: ``changes_since`` takes it, to see what changed after a claim."""
+        return len(self.changes)
+
+    def changes_since(self, mark: int) -> list[policy.QueueChange]:
+        """The changes someone else made to the queue file since *mark*, the latest included."""
+        self._notice()
+        return self.changes[mark:]
+
+    def own_paths(self) -> list[Path]:
+        """The files this store writes: the queue file, once it has written it."""
+        return [self.path] if self.seen is not None else []
+
+    def _notice(self) -> None:
+        """Note a change to the file since this store last wrote or noticed it, as the queue before and after."""
+        if self.seen is None:
+            return
         try:
-            return [self.path] if self.written is not None and self.path.read_bytes() == self.written else []
+            now: Optional[bytes] = self.path.read_bytes()
         except OSError:
-            return []
+            now = None
+        if now == self.seen:
+            return
+        self.changes.append((_json_or_none(self.seen), _json_or_none(now)))
+        self.seen = now
 
 
 class KanbanQueue:
@@ -156,9 +178,25 @@ class KanbanQueue:
             return
         self.backend.record(self.claims[slice_id], status, reason or status, handoff_path)
 
-    def intact_writes(self) -> list[Path]:
+    def mark(self) -> int:
+        return 0
+
+    def changes_since(self, mark: int) -> list[policy.QueueChange]:
+        """The board records each change itself, under its claims; there is no file for someone else to edit."""
+        return []
+
+    def own_paths(self) -> list[Path]:
         """The board isn't in the repository, so nothing this store writes is."""
         return []
+
+
+def _json_or_none(data: Optional[bytes]) -> Optional[dict]:
+    """*data* as a JSON object, or None when it is missing, not JSON or not an object."""
+    try:
+        parsed = json.loads(data) if data is not None else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def board_inside_repository(board_dir: Path, repo_root: Path) -> bool:
@@ -557,6 +595,7 @@ def judge_step(
     runner_profile: Optional[dict],
     base_sha: Optional[str],
     head_sha: Optional[str],
+    queue_edits: Optional[policy.QueueEdits] = None,
 ) -> Verdict:
     """From the policy's decision to the decision report, its digest, and the reason the store records."""
     report = make_decision_report(
@@ -569,6 +608,9 @@ def judge_step(
         base_sha=base_sha,
         head_sha=head_sha,
     )
+    if queue_edits is not None and (queue_edits.notes or queue_edits.protected):
+        # Only when someone else changed the queue file, so every other report keeps its shape.
+        report["queue_edits"] = queue_edits.report()
     return Verdict(
         report=report,
         report_sha256=hashlib.sha256(json.dumps(report, sort_keys=True).encode("utf-8")).hexdigest(),
@@ -692,6 +734,9 @@ class Workspace:
         its children's verdicts compose, or the failure of the plan or of a child.
         """
         return handoff
+
+    def measured(self, dirty_paths: list[str]) -> None:
+        """Called with the paths the slice left changed, measured before the supervisor's validation replay."""
 
     def judging_queue(self, queue_data: dict) -> dict:
         """The queue the verdict is judged against, once the agent has run: run_next's own copy."""
@@ -899,6 +944,8 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     except Exception:
         workspace.unclaimed(next_slice)
         raise
+    # Changes someone else makes to the queue file from here on are this slice's to review.
+    claim_mark = run.store.mark()
 
     fail_started = False
 
@@ -1026,6 +1073,8 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         changed_owned = policy.changed_owned_paths(owned_before, policy.owned_digests(work_root, owned_before, owned_paths))
         dirty_paths_before_judging = [path for path in dirty_paths_before_judging if path not in changed_owned]
         dirty_paths_after_run = sorted({*dirty_paths_after_run, *changed_owned})
+        # Measured before the validation replay, so what the replay itself writes is never the runner's.
+        workspace.measured(dirty_paths_after_run)
 
         validation_replays: list[policy.ValidationReplayResult] = []
         if handoff["status"] == "done":
@@ -1049,9 +1098,16 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         )
         # The queue as it stands now: run_next's own copy, or the file, which other lanes write too.
         queue_data = workspace.judging_queue(queue_data)
-        # What the supervisor wrote in this worktree and found as it wrote it: run_next's queue
-        # file. A lane's worktree holds none of it, since the queue is in the repository's.
-        supervisor_writes = [repo_relative(path, work_root) for path in run.store.intact_writes()]
+        # Someone else's change to the queue file while the slice ran is noted, unless it touches what
+        # this slice's verdict depends on, which makes the queue file a change the slice may not make.
+        queue_edits = policy.review_queue_edits(run.store.changes_since(claim_mark), next_slice["slice_id"])
+        queue_files = [repo_relative(path, run.repo_root) for path in run.store.own_paths()]
+        # The queue file, in the worktree it is in: run_next's. A lane's worktree has only a copy, which
+        # is the runner's. Committed, it is never the supervisor's: the supervisor commits nothing.
+        supervisor_writes = [] if queue_edits.protected else [repo_relative(path, work_root) for path in run.store.own_paths()]
+        if queue_edits.protected:
+            dirty_paths_before_judging = [path for path in dirty_paths_before_judging if path not in queue_files]
+            dirty_paths_after_run = sorted({*dirty_paths_after_run, *queue_files})
         decision = policy.evaluate_completion(
             queue_data=queue_data,
             slice_record=next_slice,
@@ -1068,6 +1124,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             proof_facts=proof_facts,
             supervisor_writes=supervisor_writes,
         )
+        decision = policy.stop_for_queue_edits(decision, queue_edits, next_slice["slice_id"])
         failure = workspace.settle(decision.queue_status, post_run_commit_sha, handoff_relative)
         if failure:
             return record_failure(failure)
@@ -1082,6 +1139,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             runner_profile=run.profile_record,
             base_sha=base_commit_sha,
             head_sha=post_run_commit_sha,
+            queue_edits=queue_edits,
         )
         run.tracer.mark(
             "boundroom.decision",

@@ -5,7 +5,7 @@ import json
 import posixpath
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
@@ -691,6 +691,99 @@ def owned_digests(root: Path, paths: Collection[str], supervisor_owned_paths: Co
 def changed_owned_paths(before: Mapping[str, Optional[str]], after: Mapping[str, Optional[str]]) -> list[str]:
     """The paths whose ``owned_digests`` differ between *before* and *after*."""
     return sorted(path for path, digest in before.items() if after.get(path) != digest)
+
+
+@dataclass(frozen=True)
+class QueueEdits:
+    """What changed in the queue file while a slice ran, other than by the supervisor's own writes.
+
+    ``protected`` are changes the slice's verdict depends on, which fail it; ``notes`` are the
+    others, which the decision report records and which stop an autonomous run for review.
+    """
+
+    notes: tuple[str, ...] = ()
+    protected: tuple[str, ...] = ()
+
+    def report(self) -> dict[str, list[str]]:
+        return {"notes": list(self.notes), "protected": list(self.protected)}
+
+
+QueueChange = tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]]]
+
+
+def review_queue_edits(changes: Sequence[QueueChange], slice_id: str) -> QueueEdits:
+    """Sort the changes someone else made to the queue file while *slice_id* ran into protected ones and notes.
+
+    Each change is the queue as the supervisor last saw it and the queue as it then found it; None is
+    a file that wasn't valid JSON. Protected, because the slice's verdict or this run depends on them:
+
+    - the queue's ``version`` and ``policy``, which hold the owned paths, the agent command and the
+      run's limits;
+    - the running slice's own entry, which must stay exactly what the claim wrote: its contract and its status;
+    - the status of each slice it depends on;
+    - a file that isn't a valid JSON queue.
+
+    Any other change, to another slice's entry or a slice added or removed, is a note. A note can't
+    change this slice's verdict, which is judged against the policy and the entry as the claim wrote
+    them; ``stop_for_queue_edits`` keeps it from steering the rest of the run.
+    """
+    notes: list[str] = []
+    protected: list[str] = []
+    for before, after in changes:
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            protected.append("the queue file wasn't a valid JSON queue")
+            continue
+        for key in ("version", "policy"):
+            if before.get(key) != after.get(key):
+                protected.append(f"the queue's {key}")
+        entries_before = _entries(before)
+        entries_after = _entries(after)
+        running = entries_before.get(slice_id)
+        if running is not None and entries_after.get(slice_id) != running:
+            protected.append(f"slice {slice_id}'s entry, which the claim wrote")
+        for dependency in (running or {}).get("depends_on", []):
+            was, now = entries_before.get(dependency, {}), entries_after.get(dependency, {})
+            if was.get("status") != now.get("status"):
+                protected.append(f"the status of slice {dependency}, which slice {slice_id} depends on")
+        others = (set(entries_before) | set(entries_after)) - {slice_id}
+        added = sorted(other for other in others if other not in entries_before)
+        removed = sorted(other for other in others if other not in entries_after)
+        changed = sorted(
+            other
+            for other in others
+            if other in entries_before and other in entries_after and entries_before[other] != entries_after[other]
+        )
+        notes += [f"slice {other} added" for other in added]
+        notes += [f"slice {other} removed" for other in removed]
+        notes += [f"slice {other} changed" for other in changed]
+    return QueueEdits(tuple(dict.fromkeys(notes)), tuple(dict.fromkeys(protected)))
+
+
+def _entries(queue: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    slices = queue.get("slices")
+    if not isinstance(slices, list):
+        return {}
+    return {item["slice_id"]: item for item in slices if isinstance(item, Mapping) and isinstance(item.get("slice_id"), str)}
+
+
+def stop_for_queue_edits(decision: CompletionDecision, edits: QueueEdits, slice_id: str) -> CompletionDecision:
+    """*decision*, but stopping for review where it would go on, when the queue changed while the slice ran.
+
+    The next slice would be chosen from a queue someone else changed during this run, which a runner
+    could have done, so a person looks first. The verdict itself is unchanged.
+    """
+    if not edits.notes or not decision.should_continue:
+        return decision
+    return replace(
+        decision,
+        decision="stop_for_review",
+        should_continue=False,
+        stop_reason=(
+            f"The queue file was changed outside the supervisor while slice {slice_id} ran ("
+            + "; ".join(edits.notes)
+            + "); stop for human review before the run goes on."
+        ),
+    )
 
 
 def introduced_paths(before_paths: list[str], after_paths: list[str]) -> list[str]:

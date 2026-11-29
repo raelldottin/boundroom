@@ -55,9 +55,9 @@ Every judged slice gets one decision in its decision report. Only `continue` let
 | --- | --- | --- |
 | `continue` | `done` | The slice passed, and the next eligible slice may start in this run. |
 | `stop` | `done` | The slice passed, and no eligible slice remains. |
-| `stop_for_review` | `done` | The slice passed, but policy refused to continue: the autonomous limit was reached, or the handoff recommended a slice that isn't the next eligible one. A person reviews. |
+| `stop_for_review` | `done` | The slice passed, but policy refused to continue: the autonomous limit was reached, the handoff recommended a slice that isn't the next eligible one, or someone else changed the queue file while the slice ran (the report's `queue_edits.notes`). A person reviews. |
 | `stop_blocked` | `blocked` | The handoff reported `blocked`. |
-| `stop_failed` | `failed` | The handoff reported `failed`, or the supervisor rejected it: a required validation missing or failed, a replay that failed, a path outside scope, or too many files changed. A path outside scope is one outside the slice's `allowed_paths`, or any supervisor-owned path, even inside them, apart from the slice's own handoff and the queue file as `run_next.py`'s claim wrote it. |
+| `stop_failed` | `failed` | The handoff reported `failed`, or the supervisor rejected it: a required validation missing or failed, a replay that failed, a path outside scope, or too many files changed. A path outside scope is one outside the slice's `allowed_paths`, or any supervisor-owned path, even inside them, apart from the slice's own handoff and an uncommitted change to the queue file that leaves what the slice's verdict depends on alone (its `queue_edits.protected` is empty; see [queue edits during a run](run-lanes.md#queue-edits-during-a-run)). |
 
 ### Prompt and rules errors
 

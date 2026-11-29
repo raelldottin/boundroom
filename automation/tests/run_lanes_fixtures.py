@@ -206,15 +206,29 @@ elif behaviour.startswith("push:"):  # push:<remote>, after committing: tries to
     remote = behaviour.split(":", 1)[1]
     tried = [subprocess.run(["git", "push", *args], capture_output=True, text=True) for args in ([], [remote, "HEAD:refs/heads/pushed"])]
     Path(snapshots, key + ".push").write_text(json.dumps([[done.returncode, done.stderr] for done in tried]))
-elif behaviour == "edit-queue":  # commits its own file, then edits its worktree's queue and leaves it uncommitted
+elif behaviour == "edit-queue":  # commits its own file, then widens its own entry in its worktree's queue, uncommitted
     commit([own])
     edited = json.loads(Path("automation/queue/slices.json").read_text())
-    edited["slices"][0]["allowed_paths"].append("README.md")
+    next(item for item in edited["slices"] if item["slice_id"] == slice_id)["allowed_paths"].append("README.md")
     Path("automation/queue/slices.json").write_text(json.dumps(edited, indent=2) + "\n")
-elif behaviour == "edit-main-queue":  # commits its own file, then edits the repository's queue by its absolute path
+elif behaviour.startswith("queue:"):
+    # Commits its own file, then edits the repository's queue by its absolute path, as a person might while the
+    # slice runs: queue:add, queue:notes:<id>, queue:status:<id>=<status>, queue:policy, queue:own (its own entry).
     commit([own])
     edited = json.loads(Path(queue).read_text())
-    edited["policy"]["supervisor_owned_paths"] = []
+    op, _, arg = behaviour.split(":", 1)[1].partition(":")
+    entries = {item["slice_id"]: item for item in edited["slices"]}
+    if op == "add":
+        edited["slices"].append(dict(entries[slice_id], slice_id="added-by-person", status="queued", depends_on=[]))
+    elif op == "notes":
+        entries[arg]["notes"] = "edited by a person"
+    elif op == "status":
+        other, _, wanted = arg.partition("=")
+        entries[other]["status"] = wanted
+    elif op == "policy":
+        edited["policy"]["supervisor_owned_paths"] = ["automation/handoffs/"]
+    elif op == "own":
+        entries[slice_id]["max_files_changed"] += 5
     Path(queue).write_text(json.dumps(edited, indent=2) + "\n")
 elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
     link, _, target = behaviour.split(":", 1)[1].partition("=")

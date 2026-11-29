@@ -950,6 +950,7 @@ class Lane(_Runner, run_next.Workspace):
         self.handoff_path: Optional[Path] = None
         self.delegation: Optional[Delegating] = None
         self.checkpoint: Optional[lane_recovery.Checkpoint] = None
+        self.measured_paths: Optional[frozenset[str]] = None  # what the slice left changed, before the replay
 
     # --- delegation --------------------------------------------------------------------------------
 
@@ -1131,27 +1132,24 @@ class Lane(_Runner, run_next.Workspace):
             )
         return left
 
+    def measured(self, dirty_paths: list[str]) -> None:
+        self.measured_paths = frozenset(dirty_paths)
+
     def judging_queue(self, queue_data: dict) -> dict:
         """The queue as the lanes that ended left it, with those still running seen as not yet started.
 
-        The queue file is the repository's, outside every lane's worktree, so no lane's scope check
-        sees it. A queue file that no longer holds what the supervisor last wrote was changed by
-        someone else while lanes ran, such as a runner writing it by its absolute path, and its
-        policy isn't one to judge by: that fails the slice being judged, with ``supervisor_error``.
+        The queue file is the repository's, outside every lane's worktree. A change someone else
+        made to it while this lane ran is reviewed by ``run_next.slice_steps`` against this slice
+        (``policy.review_queue_edits``), as for ``run_next``.
         """
-        store = self.controller.store
-        if not store.intact_writes():
-            raise policy.ConfigError(
-                f"the queue file {store.path} changed while lanes ran, other than by the supervisor's own writes, "
-                "so the slice isn't judged against it"
-            )
         others = {lane.slice_id for lane in self.controller.lanes if lane is not self}
-        return judging_view(store.load(), others)
+        return judging_view(self.controller.store.load(), others)
 
     def settle(self, queue_status: str, head_sha: str, handoff_relative: str) -> Optional[run_next.Failure]:
         record, workspace = self._open_record(), self._workspace()
         if queue_status == "done":
-            left = uncommitted_paths(workspace, handoff_relative, self.environ)
+            # What the supervisor's own validation replay wrote, after the slice was measured, isn't the runner's.
+            left = replay_excluded(uncommitted_paths(workspace, handoff_relative, self.environ), self.measured_paths)
             if left:
                 return uncommitted_failure(f"Lane for slice {record.slice_id}", left, workspace.path)
         self._write(lane_recovery.judged(record, head_sha, queue_status, _now()))
@@ -1606,7 +1604,8 @@ class ChildLane(_Runner):
             return self._verdict(
                 decision.queue_status, decision.decision, decision.stop_reason or "", head_sha=head, handoff=handoff
             )
-        left = uncommitted_paths(workspace, relative, self.environ)
+        # What the validation replay wrote, after the child was measured, isn't the child's.
+        left = replay_excluded(uncommitted_paths(workspace, relative, self.environ), dirty_after)
         if left:
             return self._failed(uncommitted_failure(f"Child lane {self.slice_id}", left, workspace.path), handoff)
         self._write(lane_recovery.judged(record, head, "done", _now()))
@@ -1741,6 +1740,17 @@ def current_branch(repo_root: Path, environ: Mapping[str, str]) -> Optional[str]
     """The full ref of the branch the repository's worktree has checked out, or None when ``HEAD`` is detached."""
     result = _git(repo_root, environ, "symbolic-ref", "-q", "HEAD")
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def replay_excluded(left: Sequence[str], measured: Optional[Collection[str]]) -> list[str]:
+    """The uncommitted paths in *left* the slice itself made: those it had left changed when it was measured.
+
+    The supervisor measures a slice, then replays its validations in the same worktree, and a replay
+    may write files, such as a lock file or a cache Git doesn't ignore. Those aren't the runner's, and
+    integration drops them with the worktree, so they don't fail the slice. Without a measurement every
+    path counts.
+    """
+    return list(left) if measured is None else [path for path in left if path in measured]
 
 
 def uncommitted_paths(workspace: lane_workspace.LaneWorkspace, handoff_relative: str, environ: Mapping[str, str]) -> list[str]:
