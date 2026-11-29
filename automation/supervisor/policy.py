@@ -12,6 +12,7 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ValidationError
 
+from automation.schemas import models
 from automation.schemas.models import Handoff, SliceQueue
 
 
@@ -606,12 +607,10 @@ def owned_entry_prefix(entry: str) -> str:
     """A supervisor-owned entry as the prefix ``path_matches_prefix`` matches (``a/``, ``a/**``, ``a/*`` and ``a`` alike).
 
     ``a/*`` owns all of ``a`` here, more than its glob says, so a scope check never owns less than
-    the runner profile's ``Edit(a/*)`` deny rule does.
+    the runner profile's ``Edit(a/*)`` deny rule does. The queue schema refuses an entry that comes
+    out as ``.``, the whole repository (``automation.schemas.models.owned_entry_prefix``, this rule).
     """
-    prefix = normalize_repo_path(entry)
-    while prefix.endswith(("/**", "/*")):
-        prefix = prefix[: prefix.rindex("/")]
-    return normalize_repo_path(prefix) if prefix else "."
+    return models.owned_entry_prefix(entry)
 
 
 def _resolved_repo_path(path: str) -> str:
