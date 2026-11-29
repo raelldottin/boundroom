@@ -501,6 +501,7 @@ def test_a_child_that_fails_as_it_starts_stops_the_rest_of_its_batch(tmp_path, s
     (report,) = outcome.reports
     (item,) = report["delegation"]["children"]
     assert (item["child_id"], item["reason_code"]) == ("first", "supervisor_error")
+    assert item["reason"].startswith(f"Supervisor error starting child lane {P}.first: lane setup command ")
     assert not ran(repo, f"{P}.second")
 
 
