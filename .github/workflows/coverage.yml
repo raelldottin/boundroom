@@ -38,8 +38,10 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          # fail_under in pyproject.toml fails this step below the floor.
+          # fail_under in pyproject.toml fails this step below the floor. -n auto runs one
+          # pytest-xdist worker per CPU; pytest-cov combines the workers' coverage.
           uv run --frozen pytest automation/tests \
+            -n auto \
             --cov=automation \
             --cov-report=xml \
             --cov-report=term-missing \
