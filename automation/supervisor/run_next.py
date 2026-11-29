@@ -115,9 +115,21 @@ class JsonQueue:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
 
     def set_status(self, slice_record: dict, status: str, reason: str = "", handoff_path: Optional[Path] = None) -> None:
-        """Record *status* onto the queue as it is now, so a change someone made meanwhile is kept, and noted first."""
-        self._notice()
-        self.seen = policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
+        """Record *status* onto the queue as it is now, so a change someone made meanwhile is kept, and noted first.
+
+        The write is built from the very bytes the change was noticed in, so nothing written between
+        the two reads can slip into the queue unnoticed.
+        """
+        now = self._notice()
+        if now is None:
+            queue_data = self.load()  # first write, or the file is gone: as load reports it
+        else:
+            try:
+                parsed = json.loads(now)
+            except (ValueError, UnicodeDecodeError) as error:
+                raise policy.ConfigError(f"invalid JSON in {self.path}: {error}") from error
+            queue_data = policy.check_queue(parsed, lane_slice_ids=self.lane_slice_ids())
+        self.seen = policy.write_json(self.path, policy.set_slice_status(queue_data, slice_record["slice_id"], status))
 
     def mark(self) -> int:
         """Where the changes noticed so far end: ``changes_since`` takes it, to see what changed after a claim."""
@@ -132,18 +144,37 @@ class JsonQueue:
         """The files this store writes: the queue file, once it has written it."""
         return [self.path] if self.seen is not None else []
 
-    def _notice(self) -> None:
-        """Note a change to the file since this store last wrote or noticed it, as the queue before and after."""
-        if self.seen is None:
+    def restore(self, slice_id: str, mark: int) -> None:
+        """Put back what a protected change since *mark* touched for *slice_id*, keeping every other change (SPEC-014).
+
+        The queue as it was before the first change since *mark* is the baseline. Nothing to do when
+        nothing changed.
+        """
+        changes = self.changes_since(mark)
+        baseline = changes[0][0] if changes else None
+        if baseline is None:
             return
+        try:
+            current = _json_or_none(self.path.read_bytes())
+        except OSError:
+            current = None
+        self.seen = policy.write_json(self.path, policy.restore_protected(current, baseline, slice_id))
+
+    def _notice(self) -> Optional[bytes]:
+        """Note a change to the file since this store last wrote or noticed it, as the queue before and after.
+
+        Returns the bytes it read, or None before this store's first write or when the file can't be read.
+        """
+        if self.seen is None:
+            return None
         try:
             now: Optional[bytes] = self.path.read_bytes()
         except OSError:
             now = None
-        if now == self.seen:
-            return
-        self.changes.append((_json_or_none(self.seen), _json_or_none(now)))
-        self.seen = now
+        if now != self.seen:
+            self.changes.append((_json_or_none(self.seen), _json_or_none(now)))
+            self.seen = now
+        return now
 
 
 class KanbanQueue:
@@ -188,6 +219,9 @@ class KanbanQueue:
     def own_paths(self) -> list[Path]:
         """The board isn't in the repository, so nothing this store writes is."""
         return []
+
+    def restore(self, slice_id: str, mark: int) -> None:
+        """Nothing to put back: the board has no file for someone else to edit."""
 
 
 def _json_or_none(data: Optional[bytes]) -> Optional[dict]:
@@ -838,9 +872,22 @@ def _supervise(
     )
 
 
+QUEUE_CHANGED = (
+    "stop: the queue file was changed outside the supervisor during this run, so no other slice starts un"
+    "til a person has looked at the change; run again once it is reviewed."
+)
+
+
 def supervise_in_order(run: Run, workspace: Workspace) -> int:
-    """Select and run slices one after another until one stops the run, or none is eligible."""
+    """Select and run slices one after another until one stops the run, or none is eligible.
+
+    No slice starts once someone else has changed the queue file during the run: the next slice
+    would be chosen from a queue a runner may have changed (SPEC-014, owner decision on #323).
+    """
     while True:
+        if run.store.changes_since(0):
+            print(QUEUE_CHANGED, file=sys.stderr)
+            return 0
         queue_data = run.store.load()
         selection = workspace.select(queue_data, run.args.include_blocked)
         if isinstance(selection, NothingEligible):
@@ -939,11 +986,23 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     # measured from here, for the scope check and the git diff --check replay.
     base_commit_sha = policy.git_head(run.repo_root)
     workspace.before_claim(next_slice, base_commit_sha, run.tracer.run_id)
+    before_claim = run.store.mark()
     try:
         run.store.set_status(next_slice, "in_progress")
     except Exception:
         workspace.unclaimed(next_slice)
         raise
+    if run.store.mark() != before_claim:
+        # The queue changed between the selection and the claim: the slice may have been chosen from a
+        # queue someone else changed. It goes back to queued, unrun, for a person to look first.
+        run.store.set_status(next_slice, "queued")
+        workspace.unclaimed(next_slice)
+        print(
+            f"stop: the queue file changed outside the supervisor as slice {next_slice['slice_id']} was claimed; "
+            "it is queued again, and nothing ran. Look at the change, then run again.",
+            file=sys.stderr,
+        )
+        return 2
     # Changes someone else makes to the queue file from here on are this slice's to review.
     claim_mark = run.store.mark()
 
@@ -1108,6 +1167,8 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         if queue_edits.protected:
             dirty_paths_before_judging = [path for path in dirty_paths_before_judging if path not in queue_files]
             dirty_paths_after_run = sorted({*dirty_paths_after_run, *queue_files})
+            # The slice fails, and the next run doesn't read what the change protected: put it back.
+            run.store.restore(next_slice["slice_id"], claim_mark)
         decision = policy.evaluate_completion(
             queue_data=queue_data,
             slice_record=next_slice,

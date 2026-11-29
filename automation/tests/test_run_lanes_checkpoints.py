@@ -94,6 +94,21 @@ def test_a_lane_that_does_not_land_keeps_its_commits_at_its_checkpoint(tmp_path,
     assert git(repo.root, "log", "-1", "--format=%s", expected["ref"]) == A
 
 
+def test_a_lane_that_fails_under_the_supervisor_keeps_its_commits_at_its_checkpoint(tmp_path, state, monkeypatch):
+    # Someone commits to the branch while the lane runs, so its integration is refused: supervisor_error.
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={A: "conflict-main"})
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    (report,) = outcome.reports
+    assert outcome.exit_code == 2 and repo.statuses() == {A: "failed"}, outcome.stderr
+    record = records(state)[A]
+    head = git(record.worktree, "rev-parse", "HEAD")
+    expected = {"ref": f"{CHECKPOINTS}{record.run_id}/{A}", "commit": head}
+    assert report["lane"]["checkpoint"] == expected
+    assert record.checkpoint is not None and record.checkpoint.to_json() == expected
+    assert checkpoint_refs(repo) == {expected["ref"]: head}
+
+
 def test_a_lane_that_lands_or_makes_no_commit_has_no_checkpoint(tmp_path, state, monkeypatch):
     repo = repo_with(
         tmp_path,
@@ -179,6 +194,61 @@ def test_reconcile_keeps_the_commits_of_a_lane_it_fails(tmp_path, state, monkeyp
     assert record.checkpoint is not None and record.checkpoint.to_json() == expected
     assert checkpoint_refs(repo) == {expected["ref"]: head}
     assert repo.statuses() == {A: "failed"}
+
+
+def test_reconcile_keeps_the_commits_of_a_child_lane_whose_parent_it_fails(tmp_path, state, monkeypatch):
+    plan = {
+        "children": [
+            {
+                "child_id": "lexer",
+                "objective": "Do the part.",
+                "allowed_paths": ["src/lexer/"],
+                "depends_on": [],
+                "max_files_changed": 1,
+                "required_validations": [],
+            }
+        ]
+    }
+    record = slice_record(P, 10, allowed_paths=["src/"], max_files_changed=4)
+    record["delegation"] = {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 600}
+    repo = repo_with(tmp_path, record, behaviours={P: {"lane_plan": plan}}, integration_validations=["true"])
+    repo.delegation = True
+
+    def crash(*args, **kwargs):  # the child committed; the run dies as the supervisor judges it
+        raise Crash("before the child's verdict")
+
+    with monkeypatch.context() as crashing:
+        crashing.setattr(policy, "evaluate_completion", crash)
+        with pytest.raises(Crash):
+            run_lanes_over(repo, [], monkeypatch)
+
+    reconciled = run_lanes_over(repo, ["--reconcile"], monkeypatch)
+    child = records(state)["lexer"]
+    head = git(child.worktree, "rev-parse", "HEAD")
+    expected = {"ref": f"{CHECKPOINTS}{child.run_id}/{P}.lexer", "commit": head}
+    assert {"slice_id": f"{P}.lexer", **expected} in json.loads(reconciled.stdout)["checkpoints"]
+    assert child.checkpoint is not None and child.checkpoint.to_json() == expected
+    assert checkpoint_refs(repo)[expected["ref"]] == head
+
+
+def test_a_checkpoint_never_moves_an_existing_ref_or_follows_a_symbolic_one(tmp_path, state, monkeypatch):
+    # A runner plants a symbolic ref at its checkpoint's name, pointing at the branch: the supervisor refuses it.
+    run_id_file = tmp_path / "run-id"
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={A: "failed"})
+    real = lane_recovery.make_checkpoint
+
+    def planted(repo_root, record, slice_id, environ):
+        run_id_file.write_text(record.run_id)
+        git(repo_root, "symbolic-ref", lane_recovery.checkpoint_ref(record.run_id, slice_id), "refs/heads/main")
+        return real(repo_root, record, slice_id, environ)
+
+    monkeypatch.setattr(lane_recovery, "make_checkpoint", planted)
+    base = repo.head()
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    assert repo.head() == base  # main didn't move
+    assert "couldn't keep slice a-slice's commits at a checkpoint" in outcome.stderr
+    assert outcome.reports[0]["lane"]["checkpoint"] is None
 
 
 # --- supervisor-run commands run without the runner's no-push guard ----------------------------------

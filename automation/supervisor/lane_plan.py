@@ -282,8 +282,8 @@ def check_plan(
     if total > delegation.max_children:
         counted = f" ({len(run_ids)} already run)" if run_ids else ""
         problems.append(f"the plan has {total} children{counted}, above the slice's max_children of {delegation.max_children}")
-    sessions = len(children) + (1 if proof_session else 0)
-    if sessions > budget_left:
+    charged = len(children) + (1 if proof_session else 0)
+    if charged > budget_left:
         proofs = " and the session that makes the slice's manual proofs" if proof_session else ""
         problems.append(
             f"the plan starts {len(children)} child lanes{proofs}, and the run's autonomous budget has {budget_left} left"
@@ -729,7 +729,8 @@ def final_handoff(
     if proof_handoff is not None:
         levels.append(str(proof_handoff["proof_level"]))
     proof_level = min(levels, key=lambda level: policy.PROOF_LADDER.get(level, -1)) if levels else "doc-only"
-    risks = _union(*(handoff["residual_risks"] for handoff in handoffs)) or ["None reported by the children."]
+    reported = [*handoffs, *([proof_handoff] if proof_handoff is not None else [])]
+    risks = _union(*(handoff["residual_risks"] for handoff in reported)) or ["None reported by the children."]
     return {
         "slice_id": parent["slice_id"],
         "status": "done",
@@ -753,7 +754,7 @@ def final_handoff(
         "git_mirror_status": "not-checked",
         "dirty_paths_outside_scope": _union(*(session["dirty_paths_outside_scope"] for session in sessions)),
         "timestamp": timestamp,
-        "open_questions": _union(*(handoff.get("open_questions", []) for handoff in handoffs)),
+        "open_questions": _union(*(handoff.get("open_questions", []) for handoff in reported)),
         "provided_proofs": [] if proof_handoff is None else list(proof_handoff.get("provided_proofs", [])),
     } | (
         {"verified_commit_sha": proof_handoff["verified_commit_sha"]}
@@ -833,9 +834,10 @@ def proof_brief(parent: Mapping[str, Any], state: DelegationState, handoff_path:
         f"proofs: {proofs}. Make each under `automation/proofs/{parent['slice_id']}/`, and name in your handoff's "
         "`provided_proofs` its `proof_type`, this `slice_id`, `commit_sha` (the commit HEAD is at now), `path`, "
         "`created_at` and the `sha256` of the file. Set `verified_commit_sha` to that commit.\n\n"
-        "Don't change the code. Anything you commit is judged with the children's work, against the slice's allowed "
-        "paths and file budget, and what you leave uncommitted, apart from your handoff and files Git ignores, "
-        "fails the slice. No `lane_plan`: the slice can't delegate again.\n\n"
+        "Commit nothing and don't move HEAD: the proofs are of the head the children landed, and a session that "
+        "moves it fails the slice. Leave the proof files where they are, uncommitted: anything else left "
+        "uncommitted, apart from your handoff and files Git ignores, fails the slice, so this repository ignores "
+        "`automation/proofs/`. No `lane_plan`: the slice can't delegate again.\n\n"
         f"Write your handoff at `{handoff_path}`, for slice `{parent['slice_id']}`, with status `done`, or `failed` "
         "or `blocked` if a proof can't be made.\n"
     )

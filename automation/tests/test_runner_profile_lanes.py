@@ -155,8 +155,8 @@ def test_a_lane_runner_s_settings_file_holds_the_lane_settings():
 # --- environment -----------------------------------------------------------------------------------
 
 LANE_PARAMETERS = (
-    "'push.default=nothing' 'push.autoSetupRemote=false' 'remote.pushDefault=boundroom-lane-no-push' "
-    "'url./dev/null/boundroom-lane-no-push/.pushInsteadOf='"
+    "'push.default'='nothing' 'push.autoSetupRemote'='false' 'remote.pushDefault'='boundroom-lane-no-push' "
+    "'url./dev/null/boundroom-lane-no-push/.pushInsteadOf'=''"
 )
 
 
@@ -172,19 +172,25 @@ def test_the_no_push_configuration_follows_inherited_git_c_settings_so_it_wins()
     assert env["GIT_CONFIG_PARAMETERS"] == "'push.default=current' " + LANE_PARAMETERS
 
 
-def test_each_remote_s_push_urls_are_cleared_then_replaced_and_names_are_quoted_as_git_reads_them():
-    env = rp.lane_environment({}, ("origin", "it's"))
+def test_each_remote_s_push_urls_are_cleared_replaced_and_rewritten_with_names_quoted_as_git_reads_them():
+    remotes = rp.Remotes(names=("origin", "it's"), urls=("https://h/o.git", "ssh://h/i"), push_urls=("ssh://h/o", "ssh://h/i"))
+    env = rp.lane_environment({}, remotes)
     assert env["GIT_CONFIG_PARAMETERS"] == (
-        LANE_PARAMETERS + " 'remote.origin.pushurl=' 'remote.origin.pushurl=/dev/null/boundroom-lane-no-push/origin'"
-        " 'remote.it'\\''s.pushurl=' 'remote.it'\\''s.pushurl=/dev/null/boundroom-lane-no-push/it'\\''s'"
+        LANE_PARAMETERS + " 'remote.origin.pushurl'='' 'remote.origin.pushurl'='/dev/null/boundroom-lane-no-push/origin'"
+        " 'remote.it'\\''s.pushurl'='' 'remote.it'\\''s.pushurl'='/dev/null/boundroom-lane-no-push/it'\\''s'"
+        # ssh://h/i begins a fetch URL, so rewriting it would stop fetching: only the first rule closes it.
+        " 'url./dev/null/boundroom-lane-no-push/.insteadOf'='ssh://h/o'"
     )
 
 
 def test_the_remotes_a_repository_configures_are_listed(lane_repo, tmp_path):
-    work, _, env = lane_repo
-    git(work, "remote", "add", "it's", str(tmp_path / "elsewhere.git"), env=env)
-    assert rp.configured_remotes(work, env) == ("it's", "origin")
-    assert rp.configured_remotes(tmp_path / "not-a-repository", env) == ()
+    work, remote, env = lane_repo
+    git(work, "remote", "add", "a=b", str(tmp_path / "elsewhere.git"), env=env)
+    git(work, "config", "remote.a=b.pushurl", str(tmp_path / "pushed.git"), env=env)
+    assert rp.configured_remotes(work, env) == rp.Remotes(
+        names=("origin", "a=b"), urls=(str(remote), str(tmp_path / "elsewhere.git")), push_urls=(str(tmp_path / "pushed.git"),)
+    )
+    assert rp.configured_remotes(tmp_path / "not-a-repository", env) == rp.Remotes()
 
 
 # --- Git itself ------------------------------------------------------------------------------------
@@ -273,3 +279,29 @@ def test_a_remote_s_own_push_url_is_replaced_and_fetch_and_clone_still_work(lane
     # The control: without the lane's settings, the explicit push URLs take the push, which the catch-all rule misses.
     assert git(work, "push", "origin", "HEAD:refs/heads/x", env=rp.lane_environment(env), check=False).returncode == 0
     assert remote_branches(elsewhere, env) == ["refs/heads/x"]
+
+
+def test_a_remote_named_with_an_equals_sign_is_closed_too(lane_repo, tmp_path):
+    # The older 'key=value' form would split at the first "=", and set remote.a's push URL instead.
+    work, _, env = lane_repo
+    pushed = tmp_path / "pushed.git"
+    git(tmp_path, "init", "-q", "--bare", str(pushed), env=env)
+    git(work, "remote", "add", "a=b", str(tmp_path / "elsewhere.git"), env=env)
+    git(work, "config", "remote.a=b.pushurl", str(pushed), env=env)
+    lane = rp.lane_environment(env, rp.configured_remotes(work, env))
+    assert git(work, "push", "a=b", "HEAD:refs/heads/x", env=lane, check=False).returncode != 0
+    assert remote_branches(pushed, env) == []
+
+
+def test_without_clearing_the_list_as_an_older_git_does_the_insteadof_rule_still_closes_a_push_url(lane_repo, tmp_path):
+    # Older Git adds the empty pushurl entry instead of clearing the list, so the explicit push URL survives that
+    # rule; leaving the clearing out here shows the insteadOf rule closes it on its own.
+    work, remote, env = lane_repo
+    elsewhere = tmp_path / "pushed-elsewhere.git"
+    git(tmp_path, "init", "-q", "--bare", str(elsewhere), env=env)
+    git(work, "config", "remote.origin.pushurl", str(elsewhere), env=env)
+    found = rp.configured_remotes(work, env)
+    lane = rp.lane_environment(env, rp.Remotes(urls=found.urls, push_urls=found.push_urls))
+    assert git(work, "push", "origin", "HEAD:refs/heads/x", env=lane, check=False).returncode != 0
+    assert remote_branches(elsewhere, env) == [] and remote_branches(remote, env) == ["refs/heads/main"]
+    assert git(work, "fetch", "-q", "origin", env=lane, check=False).returncode == 0

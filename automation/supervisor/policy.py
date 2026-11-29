@@ -350,7 +350,11 @@ def load_queue(queue_path: Path, *, lane_slice_ids: Collection[str] = ()) -> dic
             "hint: copy automation/examples/example-slices.json to that path "
             "and edit it for this repository's slices."
         )
-    queue_data = load_json(queue_path)
+    return check_queue(load_json(queue_path), lane_slice_ids=lane_slice_ids)
+
+
+def check_queue(queue_data: Any, *, lane_slice_ids: Collection[str] = ()) -> dict[str, Any]:
+    """*queue_data* if it is valid against the queue schema and the integrity rules, else ``ValueError`` (``load_queue``)."""
     validation = validate_document(queue_data, SliceQueue)
     if not validation.is_valid:
         raise ValueError("Invalid queue file:\n- " + "\n- ".join(validation.errors))
@@ -756,7 +760,43 @@ def review_queue_edits(changes: Sequence[QueueChange], slice_id: str) -> QueueEd
         notes += [f"slice {other} added" for other in added]
         notes += [f"slice {other} removed" for other in removed]
         notes += [f"slice {other} changed" for other in changed]
+        # The queue's order breaks ties between slices of one priority, so a new order is a change too.
+        kept = [slice_id for slice_id in entries_before if slice_id in entries_after]
+        if kept != [slice_id for slice_id in entries_after if slice_id in entries_before]:
+            notes.append("the slices' order changed")
     return QueueEdits(tuple(dict.fromkeys(notes)), tuple(dict.fromkeys(protected)))
+
+
+def restore_protected(current: Optional[Mapping[str, Any]], baseline: Mapping[str, Any], slice_id: str) -> dict[str, Any]:
+    """*current* with what ``review_queue_edits`` protects for *slice_id* put back as it was in *baseline*.
+
+    A protected change fails the slice, and isn't left for the next run to read: the version, the
+    policy, the slice's own entry and its dependencies' statuses come back from *baseline*, the queue
+    as the claim left it. Every other change in *current* is kept. A *current* that isn't a JSON
+    object is replaced by *baseline*.
+    """
+    if not isinstance(current, Mapping):
+        return dict(baseline)
+    restored: dict[str, Any] = {**current, "version": baseline.get("version"), "policy": baseline.get("policy")}
+    before = _entries(baseline)
+    running = before.get(slice_id)
+    dependencies = set((running or {}).get("depends_on", []))
+    slices: list[Any] = []
+    for item in current.get("slices", []) if isinstance(current.get("slices"), list) else []:
+        item_id = item.get("slice_id") if isinstance(item, Mapping) else None
+        if item_id == slice_id and running is not None:
+            continue  # put back below, where it was
+        if item_id in dependencies and item_id in before:
+            item = {**item, "status": before[item_id].get("status")}
+        slices.append(item)
+    if running is not None:
+        order = [entry.get("slice_id") for entry in baseline.get("slices", []) if isinstance(entry, Mapping)]
+        position = sum(
+            1 for item in slices if isinstance(item, Mapping) and item.get("slice_id") in order[: order.index(slice_id)]
+        )
+        slices.insert(position, dict(running))
+    restored["slices"] = slices
+    return restored
 
 
 def _entries(queue: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
@@ -778,6 +818,7 @@ def stop_for_queue_edits(decision: CompletionDecision, edits: QueueEdits, slice_
         decision,
         decision="stop_for_review",
         should_continue=False,
+        next_slice_id=None,
         stop_reason=(
             f"The queue file was changed outside the supervisor while slice {slice_id} ran ("
             + "; ".join(edits.notes)

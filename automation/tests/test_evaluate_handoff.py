@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
@@ -34,7 +35,7 @@ from typing import Any, Optional, cast
 
 import pytest
 
-from automation.supervisor import evaluate_handoff, lane_recovery, lane_workspace
+from automation.supervisor import evaluate_handoff, lane_recovery, lane_workspace, runner_profile
 from automation.supervisor.policy import ValidationReplayResult
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -71,10 +72,15 @@ SUPERVISOR_DIRS = ("automation/supervisor", "automation/schemas", "automation/co
 EVALUATE_HANDOFF = "automation/supervisor/evaluate_handoff.py"
 
 
+# A state directory of the tests' own, so the run lock a write takes is never a real run's.
+STATE_HOME = tempfile.mkdtemp(prefix="evaluate-handoff-state-")
+
+
 def isolated_env(**extra: str) -> dict[str, str]:
     """The caller's environment without its git state, global git config, telemetry settings or
-    supervised-slice markers, plus *extra*."""
+    supervised-slice markers, with a state directory of its own, plus *extra*."""
     env = {key: value for key, value in os.environ.items() if not key.startswith(SCRUBBED_ENV_PREFIXES)}
+    env["XDG_STATE_HOME"] = STATE_HOME
     env.update(
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
@@ -492,6 +498,20 @@ class TestDelegatingSlice:
         document["slices"].append({**SLICE, "slice_id": "S-2", "delegation": DELEGATION})
         (repo.path / QUEUE).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head))
+
+
+def test_a_write_while_another_supervised_run_holds_the_lock_is_refused(tmp_path):
+    # run_lanes and run_next hold the run lock while they write the queue; evaluating with a write waits for neither.
+    repo = Repo(tmp_path / "repo")
+    [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+    env = isolated_env(XDG_STATE_HOME=str((tmp_path / "state").resolve()))
+    with runner_profile.run_lock(env):
+        refused = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=False, env=env)
+        dry = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=True, env=env)
+    assert (refused.code, refused.report) == (78, None)
+    assert "another supervised run holds" in refused.stderr
+    assert repo.queue_status() == "queued"
+    assert_accepted(dry)  # a dry run writes nothing, so it needs no lock
 
 
 class TestSeveralLanesInProgress:

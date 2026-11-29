@@ -220,8 +220,9 @@ elif behaviour.startswith("queue:"):
     edited = json.loads(Path(queue).read_text())
     op, _, arg = behaviour.split(":", 1)[1].partition(":")
     entries = {item["slice_id"]: item for item in edited["slices"]}
-    if op == "add":
-        edited["slices"].append(dict(entries[slice_id], slice_id="added-by-person", status="queued", depends_on=[]))
+    if op == "add":  # a copy of the running slice's entry, or the queue's first for a child lane, which has none
+        template = entries.get(slice_id) or edited["slices"][0]
+        edited["slices"].append(dict(template, slice_id="added-by-person", status="queued", depends_on=[], priority=0))
     elif op == "notes":
         entries[arg]["notes"] = "edited by a person"
     elif op == "status":
@@ -231,7 +232,11 @@ elif behaviour.startswith("queue:"):
         edited["policy"]["supervisor_owned_paths"] = ["automation/handoffs/"]
     elif op == "own":
         entries[slice_id]["max_files_changed"] += 5
+    elif op in ("entry", "entry-exit"):  # another slice's entry; entry-exit then exits 3, so no verdict is judged
+        entries[arg]["max_files_changed"] += 5
     Path(queue).write_text(json.dumps(edited, indent=2) + "\n")
+    if op == "entry-exit":
+        sys.exit(3)
 elif behaviour.startswith("proofs:"):  # proofs:<type,...>: makes each manual proof at HEAD, commits nothing
     import hashlib
     touched = []
@@ -243,6 +248,9 @@ elif behaviour.startswith("proofs:"):  # proofs:<type,...>: makes each manual pr
         proof.write_text("proof of " + proof_type + " at " + head_sha + "\n")
         provided.append({"proof_type": proof_type, "slice_id": slice_id, "commit_sha": head_sha, "path": str(proof),
                          "created_at": "2026-11-27T00:00:00Z", "sha256": hashlib.sha256(proof.read_bytes()).hexdigest()})
+elif behaviour == "reset-one":  # throws away the commit HEAD is at, then hands over no plan
+    touched = []
+    git("reset", "-q", "--hard", "HEAD~1")
 elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
     link, _, target = behaviour.split(":", 1)[1].partition("=")
     Path(link).parent.mkdir(parents=True, exist_ok=True)

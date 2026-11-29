@@ -92,6 +92,29 @@ def test_a_proof_session_that_makes_no_proof_fails_the_parent_s_final_check(tmp_
     assert repo.head() == base
 
 
+def test_a_proof_session_that_commits_fails_the_parent_and_lands_nothing(tmp_path, state, monkeypatch):
+    repo = proving_repo(tmp_path, {P: {"lane_plan": {"children": [LEXER]}}, f"{P}#proofs": "done"})
+    base = repo.head()
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    assert repo.statuses() == {P: "failed"}
+    (report,) = outcome.reports
+    assert report["reason"].startswith(f"The manual-proof session of slice {P} moved its lane branch from ")
+    assert repo.head() == base
+
+
+def test_a_revision_that_throws_away_a_landed_child_s_commit_fails_the_parent(tmp_path, state, monkeypatch):
+    plan = {"children": [LEXER, dict(LEXER, child_id="later", allowed_paths=["src/later/"])], "revise_after": ["lexer"]}
+    repo = proving_repo(tmp_path, {P: {"lane_plan": plan}, f"{P}#revision": "reset-one"}, manual_proof=())
+    base = repo.head()
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    assert repo.statuses() == {P: "failed"}
+    (report,) = outcome.reports
+    assert report["reason"].startswith(f"Supervisor error judging slice {P}: the commits of child lanes lexer are no longer")
+    assert repo.head() == base
+
+
 def test_a_proof_session_that_writes_a_lane_plan_fails_the_parent(tmp_path, state, monkeypatch):
     repo = proving_repo(tmp_path, {P: {"lane_plan": {"children": [LEXER]}}, f"{P}#proofs": {"lane_plan": {"children": [LEXER]}}})
     outcome = run_lanes_over(repo, [], monkeypatch)

@@ -26,7 +26,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Optional
 
 PROFILES = ("parent", "bounded", "edits", "unbounded", "custom")
 # Ordered by what runs without anyone's approval.
@@ -411,27 +411,51 @@ def lane_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     return lane
 
 
+def _sq(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
 def _git_parameter(key: str, value: str) -> str:
-    """One ``GIT_CONFIG_PARAMETERS`` entry, single-quoted as Git's own ``sq_quote`` writes it."""
-    entry = f"{key}={value}"
-    return "'" + entry.replace("'", "'\\''") + "'"
+    """One ``GIT_CONFIG_PARAMETERS`` entry in Git's newer form, ``'key'='value'``, each part quoted as ``sq_quote`` does.
+
+    The older ``'key=value'`` form splits at the first ``=``, so a remote named ``a=b`` would set the wrong key.
+    """
+    return f"{_sq(key)}={_sq(value)}"
 
 
-def lane_git_config(remotes: Sequence[str] = ()) -> tuple[tuple[str, str], ...]:
-    """The Git settings a lane runner gets: ``LANE_GIT_CONFIG``, then each of *remotes*' push URLs replaced.
+@dataclass(frozen=True)
+class Remotes:
+    """What the repository's configuration says about its remotes: their names, fetch URLs and explicit push URLs."""
+
+    names: tuple[str, ...] = ()
+    urls: tuple[str, ...] = ()
+    push_urls: tuple[str, ...] = ()
+
+
+def lane_git_config(remotes: Remotes = Remotes()) -> tuple[tuple[str, str], ...]:
+    """The Git settings a lane runner gets: ``LANE_GIT_CONFIG``, then each remote's explicit push URLs closed.
 
     A remote with an explicit ``pushurl`` is pushed to as it says, and Git applies no
-    ``pushInsteadOf`` rule to it, so the catch-all rewrite can't reach it. For each remote, an empty
-    ``remote.<name>.pushurl`` clears the list the configuration files built (Git 2.46 and later), and
-    a second entry names a push URL that can't exist. Fetching keeps the remote's own URL.
+    ``pushInsteadOf`` rule to it, so the catch-all rewrite can't reach it. Two rules close it, each
+    leaving fetch alone:
+
+    - for each remote, an empty ``remote.<name>.pushurl`` clears the list the configuration files
+      built (Git 2.46 and later; an older Git adds the empty entry instead), and a second entry names a
+      push URL that can't exist;
+    - for each explicit push URL that begins no fetch URL, an ``insteadOf`` rule rewrites it to a path
+      that can't exist, which every Git applies to push URLs too. A push URL that begins a fetch URL
+      is left to the first rule, since rewriting it would stop fetching.
     """
     replaced: list[tuple[str, str]] = []
-    for name in remotes:
+    for name in remotes.names:
         replaced += [(f"remote.{name}.pushurl", ""), (f"remote.{name}.pushurl", f"{LANE_PUSH_URL}{name}")]
+    for push_url in dict.fromkeys(remotes.push_urls):
+        if not any(url.startswith(push_url) for url in remotes.urls):
+            replaced.append((f"url.{LANE_PUSH_URL}.insteadOf", push_url))
     return (*LANE_GIT_CONFIG, *replaced)
 
 
-def lane_environment(environ: Mapping[str, str], remotes: Sequence[str] = ()) -> dict[str, str]:
+def lane_environment(environ: Mapping[str, str], remotes: Remotes = Remotes()) -> dict[str, str]:
     """A lane runner's environment: *environ* with ``lane_git_config`` added after any ``git -c`` settings it carries.
 
     ``GIT_CONFIG_PARAMETERS`` is how ``git -c`` reaches the commands Git starts, and its entries win
@@ -446,13 +470,33 @@ def lane_environment(environ: Mapping[str, str], remotes: Sequence[str] = ()) ->
     return env
 
 
-def configured_remotes(worktree: Path, environ: Mapping[str, str]) -> tuple[str, ...]:
-    """The names of the remotes *worktree*'s repository configures, or none when Git can't list them."""
+def configured_remotes(worktree: Path, environ: Mapping[str, str]) -> Remotes:
+    """The remotes *worktree*'s repository configures, from one ``git config`` call; none when Git can't list them."""
     try:
-        listed = subprocess.run(["git", "remote"], cwd=worktree, env=dict(environ), capture_output=True, text=True, check=False)
+        listed = subprocess.run(
+            ["git", "config", "-z", "--get-regexp", r"^remote\..+\.(url|pushurl)$"],
+            cwd=worktree,
+            env=dict(environ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     except OSError:
-        return ()
-    return tuple(name for name in listed.stdout.splitlines() if name) if listed.returncode == 0 else ()
+        return Remotes()
+    if listed.returncode != 0:  # 1 is no remote at all; anything else, Git couldn't say
+        return Remotes()
+    names: dict[str, None] = {}
+    urls: list[str] = []
+    push_urls: list[str] = []
+    for item in listed.stdout.split("\0"):
+        key, _, value = item.partition("\n")  # -z: the key, a newline, the value
+        lowered = key.lower()
+        if not lowered.startswith("remote.") or not lowered.endswith((".url", ".pushurl")):
+            continue
+        name = key[len("remote.") : key.rindex(".")]
+        names[name] = None
+        (push_urls if lowered.endswith(".pushurl") else urls).append(value)
+    return Remotes(tuple(names), tuple(urls), tuple(push_urls))
 
 
 def runner_notes(settings: Mapping[str, Any]) -> str:

@@ -2,9 +2,10 @@
 
 1. ``run_next`` refuses a selected slice with ``delegation`` (exit 78, a dry run too); only ``run_lanes`` runs one.
 2. No runner ``run_lanes`` starts, a lane's, a child lane's or a revision session's, can push.
-3. A slice that changes a supervisor-owned path, other than its handoff and the queue file run_next itself
-   wrote, is out of scope, under ``run_next``, ``run_lanes`` and for a child lane alike.
-4. ``run_lanes`` refuses a delegating slice that requires manual proofs (exit 78), before anything runs.
+3. A slice that changes a supervisor-owned path, other than its handoff and an uncommitted queue edit that leaves
+   its verdict alone (``test_queue_edits.py``), is out of scope, under ``run_next``, ``run_lanes`` and for a
+   child lane alike.
+4. A delegating slice's manual proofs: ``test_run_lanes_proofs.py``.
 
 And the integration conflict path, which lanes with disjoint paths can no longer reach (3 closed the
 only way), tested on ``merge_no_ff`` with a real Git conflict.
@@ -286,21 +287,6 @@ def test_a_child_lane_that_writes_a_supervisor_owned_directory_fails_its_parent(
     (item,) = report["delegation"]["children"]
     assert (item["child_id"], item["queue_status"], item["reason_code"]) == ("lexer", "failed", "stop_failed")
     assert repo.head() == base
-
-
-# --- 4. run_lanes refuses a delegating slice that requires manual proofs ------------------------------
-
-
-@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
-def test_run_lanes_refuses_a_delegating_slice_that_requires_manual_proofs(tmp_path, state, monkeypatch, dry_run):
-    repo = delegating(tmp_path, {}, manual_proof=["screenshot"])
-    before = repo.queue.read_text(encoding="utf-8")
-    outcome = run_lanes_over(repo, ["--dry-run"] if dry_run else [], monkeypatch)
-
-    assert outcome.exit_code == 78
-    assert outcome.stderr.startswith(f"stop: the queue gives delegation to {P}, which also requires manual_proof.")
-    assert (outcome.reports, outcome.snapshots, outcome.queue_text) == ([], {}, before)
-    assert list(state.rglob("*.json")) == []  # no attempt record: nothing started
 
 
 # --- the integration conflict path -------------------------------------------------------------------

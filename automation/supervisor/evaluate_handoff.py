@@ -21,6 +21,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -654,6 +655,14 @@ def main() -> int:
     telemetry_block = resolved.report()
     started = time.monotonic()
     code: Optional[int] = None
+    # A write takes the run lock, so it never races run_next's or run_lanes' writes to the same queue.
+    lock = contextlib.nullcontext() if args.dry_run else runner_profile.run_lock(os.environ)
+    try:
+        lock.__enter__()
+    except runner_profile.ProfileRefused as error:
+        print(f"stop: {error}", file=sys.stderr)
+        tracer.flush()
+        return 78
     try:
         with tracer.span("boundroom.run", entry="evaluate_handoff", run_id=tracer.run_id, slice_id=args.slice_id) as root:
             telemetry_block["trace_id"] = telemetry.trace_id(root)
@@ -685,6 +694,7 @@ def main() -> int:
             if code != 0:
                 tracer.fail(root, "exit_nonzero")
     finally:
+        lock.__exit__(None, None, None)
         outcome = "error" if code is None else telemetry_metrics.run_outcome(code)
         tracer.record_run("evaluate_handoff", outcome, time.monotonic() - started)
         tracer.flush()

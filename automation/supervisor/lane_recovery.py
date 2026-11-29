@@ -720,8 +720,10 @@ def make_checkpoint(repo_root: Path, record: AttemptRecord, slice_id: str, envir
     if head is None or head == record.base_sha:
         return None
     ref = checkpoint_ref(record.run_id, slice_id)
+    # --no-deref and an old value of zeros: the ref is made new, never moved, and a symbolic ref
+    # a runner planted at that name is refused rather than followed to the branch it names.
     made = subprocess.run(
-        ["git", "update-ref", "-m", f"boundroom checkpoint of attempt {record.attempt_id}", ref, head],
+        ["git", "update-ref", "--no-deref", "-m", f"boundroom checkpoint of attempt {record.attempt_id}", ref, head, "0" * 40],
         cwd=repo_root,
         env=dict(environ),
         capture_output=True,
@@ -735,7 +737,8 @@ def make_checkpoint(repo_root: Path, record: AttemptRecord, slice_id: str, envir
 
 def _lane_tip(record: AttemptRecord, repo_root: Path, environ: Mapping[str, str]) -> Optional[str]:
     for cwd, rev in ((record.worktree, "HEAD"), (repo_root, f"{BRANCH_REF_PREFIX}{record.branch}")):
-        if not cwd.is_dir():
+        # A lane worktree has its own .git file; a directory left without one would have Git read an enclosing repository.
+        if not (cwd / ".git").exists():
             continue
         found = subprocess.run(
             ["git", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
