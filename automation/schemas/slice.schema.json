@@ -1,6 +1,36 @@
 {
   "$comment": "Generated from automation/schemas/models.py. Do not edit by hand.",
   "$defs": {
+    "Delegation": {
+      "additionalProperties": false,
+      "description": "A slice's opt-in to supervisor-controlled delegation (SPEC-014): the most a lane plan may ask for.",
+      "properties": {
+        "max_children": {
+          "maximum": 16,
+          "minimum": 1,
+          "title": "Max Children",
+          "type": "integer"
+        },
+        "max_lanes": {
+          "maximum": 8,
+          "minimum": 1,
+          "title": "Max Lanes",
+          "type": "integer"
+        },
+        "child_timeout_seconds": {
+          "minimum": 1,
+          "title": "Child Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_children",
+        "max_lanes",
+        "child_timeout_seconds"
+      ],
+      "title": "Delegation",
+      "type": "object"
+    },
     "QueuePolicy": {
       "additionalProperties": false,
       "properties": {
@@ -207,6 +237,10 @@
           "default": null,
           "title": "Exclusive",
           "type": "boolean"
+        },
+        "delegation": {
+          "$ref": "#/$defs/Delegation",
+          "default": null
         }
       },
       "required": [

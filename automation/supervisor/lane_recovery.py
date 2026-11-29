@@ -22,6 +22,8 @@ This is a library. ``run_lanes`` (RA-LANE-005) calls it, and its ``--reconcile``
   record doesn't show an integration that was refused or a merge that never finished. That is the
   case of an integration that landed whose status write was lost. Every other ``in_progress`` slice
   becomes ``failed`` with ``supervisor_error``. A head the supervisor didn't judge is never ``done``.
+  A child lane's record (RA-LANE-007, ``new_child_attempt``) never decides its slice: only the
+  slice's own record holds the final-check verdict, and a child's record is closed with it.
   Reconcile never removes a worktree: a ``done`` slice's is removed by
   ``lane_workspace.retain_or_remove``, as after any integration, and every other one is kept.
 - **Refusing to start.** ``start_refusal`` refuses while any slice is ``in_progress``, with
@@ -56,6 +58,10 @@ from typing import Any, Callable, Generator, Mapping, Optional, Sequence
 from automation.supervisor import lane_workspace, policy, run_next
 
 RECORD_FORMAT = "boundroom.lane-attempt/1"
+# A child lane's record (SPEC-014 RA-LANE-007) has a format of its own, so a supervisor that predates
+# child lanes reads it as unreadable, and reconcile then fails the slice, rather than taking it for
+# the slice's own attempt.
+CHILD_RECORD_FORMAT = "boundroom.lane-child-attempt/1"
 ATTEMPTS_DIRNAME = ".attempts"
 RECORD_SUFFIX = ".json"
 # What reconcile and an interrupt record for a slice whose outcome isn't known. It is the failure
@@ -133,10 +139,18 @@ class AttemptRecord:
     judgement: Optional[Judgement] = None
     integration: Optional[Integration] = None
     closure: Optional[Closure] = None
+    # A child lane's record names its parent's attempt and its child id; a slice's own record has neither.
+    # Its slice_id is the parent's slice, and its integration_ref the parent's lane branch.
+    parent_attempt_id: Optional[str] = None
+    child_id: Optional[str] = None
 
     @property
     def is_open(self) -> bool:
         return self.closure is None
+
+    @property
+    def is_child(self) -> bool:
+        return self.parent_attempt_id is not None
 
 
 @dataclass(frozen=True)
@@ -218,6 +232,24 @@ def new_attempt(
     )
 
 
+def new_child_attempt(
+    *, parent: AttemptRecord, child_id: str, attempt_id: str, base_sha: str, lane_root: Path, now: datetime
+) -> AttemptRecord:
+    """The record of a child lane about to start: it lands on its parent's lane branch, never the repository's."""
+    if parent.is_child:
+        raise AttemptRecordError(f"attempt {parent.attempt_id} is a child lane's; a child can't have children")
+    record = new_attempt(
+        slice_id=parent.slice_id,
+        attempt_id=attempt_id,
+        run_id=parent.run_id,
+        base_sha=base_sha,
+        lane_root=lane_root,
+        integration_ref=BRANCH_REF_PREFIX + parent.branch,
+        now=now,
+    )
+    return replace(record, parent_attempt_id=parent.attempt_id, child_id=_component(child_id, "child id"))
+
+
 def _still_open(record: AttemptRecord, change: str) -> None:
     if not record.is_open:
         raise AttemptRecordError(f"attempt {record.attempt_id} is closed; it can't record {change}")
@@ -272,8 +304,9 @@ def closed(record: AttemptRecord, queue_status: str, reason: str, now: datetime)
 
 def to_json(record: AttemptRecord) -> dict[str, Any]:
     judgement, integration, closure = record.judgement, record.integration, record.closure
-    return {
-        "format": RECORD_FORMAT,
+    child = {"parent_attempt_id": record.parent_attempt_id, "child_id": record.child_id} if record.is_child else {}
+    return child | {
+        "format": CHILD_RECORD_FORMAT if record.is_child else RECORD_FORMAT,
         "slice_id": record.slice_id,
         "attempt_id": record.attempt_id,
         "run_id": record.run_id,
@@ -326,8 +359,11 @@ def from_json(data: Any) -> AttemptRecord:
     """Read a record back, refusing what the changes above could never produce."""
     if not isinstance(data, dict):
         raise AttemptRecordError("an attempt record must be a JSON object")
-    if data.get("format") != RECORD_FORMAT:
-        raise AttemptRecordError(f"format is {data.get('format')!r}, not {RECORD_FORMAT!r}")
+    if data.get("format") not in (RECORD_FORMAT, CHILD_RECORD_FORMAT):
+        raise AttemptRecordError(f"format is {data.get('format')!r}, not {RECORD_FORMAT!r} or {CHILD_RECORD_FORMAT!r}")
+    is_child = data["format"] == CHILD_RECORD_FORMAT
+    parent_attempt_id = _component(_text(data, "parent_attempt_id"), "parent attempt id") if is_child else None
+    child_id = _component(_text(data, "child_id"), "child id") if is_child else None
     slice_id = _component(_text(data, "slice_id"), "slice id")
     attempt_id = _component(_text(data, "attempt_id"), "attempt id")
     branch = _text(data, "branch")
@@ -392,6 +428,8 @@ def from_json(data: Any) -> AttemptRecord:
         judgement=judgement,
         integration=integration,
         closure=closure,
+        parent_attempt_id=parent_attempt_id,
+        child_id=child_id,
     )
 
 
@@ -508,14 +546,19 @@ def decide_reconcile(queue_data: dict, facts: Sequence[AttemptFacts], unreadable
         if slice_record["status"] != "in_progress":
             continue
         slice_id = slice_record["slice_id"]
-        mine = [fact for fact in open_facts if fact.record.slice_id == slice_id]
+        # A child lane's record never decides its slice: only the slice's own record holds the
+        # supervisor's final-check verdict, and a child's head lands on the parent's lane branch.
+        mine = [fact for fact in open_facts if fact.record.slice_id == slice_id and not fact.record.is_child]
         resolutions[slice_id] = resolve_slice(slice_id, mine, records_in_doubt=bool(unreadable))
     statuses = {slice_record["slice_id"]: slice_record["status"] for slice_record in queue_data["slices"]}
     closures: list[RecordClosure] = []
     for fact in open_facts:
         slice_id = fact.record.slice_id
         resolution = resolutions.get(slice_id)
-        if resolution is not None:
+        if resolution is not None and fact.record.is_child:
+            child = f"Child lane {fact.record.child_id} of attempt {fact.record.parent_attempt_id}; its slice: "
+            closures.append(RecordClosure(fact.record.attempt_id, resolution.queue_status, child + _coded(resolution)))
+        elif resolution is not None:
             closures.append(RecordClosure(fact.record.attempt_id, resolution.queue_status, _coded(resolution)))
         elif slice_id in statuses:
             closures.append(
@@ -709,7 +752,7 @@ def gather_facts(repo_root: Path, records: Sequence[AttemptRecord], environ: Map
         if not record.is_open:
             continue
         landed: Optional[bool] = None
-        if record.judgement is not None and record.judgement.queue_status == "done":
+        if record.judgement is not None and record.judgement.queue_status == "done" and not record.is_child:
             try:
                 landed = lane_workspace.is_ancestor(repo_root, record.judgement.head, record.integration_ref, environ)
             except lane_workspace.LaneWorkspaceError:
@@ -858,6 +901,8 @@ def record_interrupted_attempts(queue_path: Path, lane_root: Path, records: Sequ
     queue_data = load_queue(queue_path, lane_root, loaded)
     failed: set[str] = set()
     for record in open_records:
+        if record.is_child:
+            continue  # a child lane's record never changes its slice's status
         found = policy.find_slice(queue_data, record.slice_id)
         if found is not None and found["status"] == "in_progress":
             queue_data = policy.set_slice_status(queue_data, record.slice_id, "failed")
@@ -872,6 +917,8 @@ def record_interrupted_attempts(queue_path: Path, lane_root: Path, records: Sequ
             )
             continue
         found = policy.find_slice(queue_data, record.slice_id)
+        if record.is_child and found is not None and found["status"] == "in_progress":
+            continue  # its parent was integrating and stays for reconcile, which closes this record with it
         status = NOT_IN_QUEUE if found is None else found["status"]
         reason = f"The run was interrupted and its runner was stopped; the queue records {status}."
         write_record(lane_root, closed(record, status, reason, now))

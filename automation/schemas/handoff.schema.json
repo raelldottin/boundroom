@@ -236,6 +236,13 @@
       "minLength": 1,
       "title": "Verified Commit Sha",
       "type": "string"
+    },
+    "lane_plan": {
+      "additionalProperties": true,
+      "default": null,
+      "description": "A lane plan (lane-plan.schema.json). Only run_lanes reads it; run_next ignores it.",
+      "title": "Lane Plan",
+      "type": "object"
     }
   },
   "required": [

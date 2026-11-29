@@ -40,24 +40,42 @@ GIT_ENV = {
     "GIT_COMMITTER_DATE": FIXED_DATE,
 }
 
-# The scripted agent: argv is the handoff file, the slice id, the behaviours file, the queue file
-# and the directory it copies the queue into when it starts. Its working directory is the worktree
-# the supervisor runs it in.
+# The scripted agent: argv is the handoff file, the slice id, the behaviours file, the queue file,
+# the directory it copies the queue into when it starts and, for a repository made for delegation
+# (``Repo.delegation``), the context file and the prompt file. Those two are temporary files whose
+# names differ between runs, and a timeout's reason quotes the whole command, so the parity tests'
+# repositories leave them out. Its working directory is the worktree the supervisor runs it in.
+#
+# A child lane (SPEC-014 RA-LANE-007) is run with its own slice id, "<parent>.<child>", which the
+# queue doesn't have, so the agent reads its record from the context file. A delegating parent's
+# revision session is run with the parent's id; the agent tells it by its prompt, and looks up its
+# behaviour, and names its snapshots, as "<parent>#revision". A behaviour may be an object,
+# {"lane_plan": {...}, "do": "<behaviour>"}, whose handoff then carries that lane plan; "do"
+# defaults to "plan", which commits nothing.
 AGENT = r"""
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 handoff, slice_id, behaviours, queue, snapshots = sys.argv[1:6]
-behaviour = json.loads(Path(behaviours).read_text()).get(slice_id, "done")
+context, prompt = (sys.argv[6:8] + [None, None])[:2]  # passed only by a repository made for delegation
+# The revision session's prompt ends with this heading (lane_plan.revision_brief); a rename fails the revision tests loudly.
+revision = prompt is not None and "## Lane plan revision" in Path(prompt).read_text()
+key = slice_id + "#revision" if revision else slice_id
+behaviour = json.loads(Path(behaviours).read_text()).get(key, "done")
+lane_plan = None
+if isinstance(behaviour, dict):
+    lane_plan, behaviour = behaviour.get("lane_plan"), behaviour.get("do", "plan")
 Path(snapshots).mkdir(parents=True, exist_ok=True)
-Path(snapshots, slice_id + ".json").write_text(Path(queue).read_text())
-Path(snapshots, slice_id + ".cwd").write_text(os.getcwd())
+Path(snapshots, key + ".json").write_text(Path(queue).read_text())
+Path(snapshots, key + ".cwd").write_text(os.getcwd())
+if prompt is not None:
+    Path(snapshots, key + ".prompt").write_text(Path(prompt).read_text())
 attempts = Path.cwd().parent / ".attempts" / (Path.cwd().name + ".json")
 if attempts.exists():
-    Path(snapshots, slice_id + ".record").write_text(attempts.read_text())
+    Path(snapshots, key + ".record").write_text(attempts.read_text())
 setup_marker = Path("setup-ran.marker")
-Path(snapshots, slice_id + ".setup").write_text("yes" if setup_marker.exists() else "no")
-Path(snapshots, slice_id + ".session").write_text(str(os.getsid(0)))
+Path(snapshots, key + ".setup").write_text("yes" if setup_marker.exists() else "no")
+Path(snapshots, key + ".session").write_text(str(os.getsid(0)))
 repository = Path(queue).parents[2]
 
 # Barriers, so a test orders lanes by what happened, never by time: "after:<slice>=<status>;" waits
@@ -76,16 +94,28 @@ def status_of(other):
     except (OSError, ValueError, StopIteration):
         return None  # read while the supervisor was writing it
 
-# "next:<slice>;" makes the handoff recommend that slice next.
+# "next:<slice>;" makes the handoff recommend that slice next. "glob:<absolute pattern>;" waits until a
+# file matches, such as a child's handoff the supervisor keeps once that child has landed.
+# "claim:<a,b>;" makes the handoff claim those validations passed, instead of the record's required ones,
+# and "as:<slice>;" makes it name that slice.
 recommended = ""
-while behaviour.startswith(("after:", "await:", "next:")):
+claimed = None
+named = slice_id
+while behaviour.startswith(("after:", "await:", "next:", "glob:", "claim:", "as:")):
     head, _, behaviour = behaviour.partition(";")
     kind, _, what = head.partition(":")
     if kind == "next":
         recommended = what
+    elif kind == "claim":
+        claimed = [item for item in what.split(",") if item]
+    elif kind == "as":
+        named = what
     elif kind == "after":
         other, _, wanted = what.partition("=")
         wait_for(lambda: status_of(other) == wanted, what)
+    elif kind == "glob":
+        import glob
+        wait_for(lambda: bool(glob.glob(what)), what)
     else:
         wait_for(lambda: Path(snapshots, what).exists(), what)
 behaviour = behaviour or "done"
@@ -111,17 +141,24 @@ if behaviour.startswith("kill9:"):  # kill9:<file holding the supervisor's pid>
     os.kill(int(Path(behaviour.split(":", 1)[1]).read_text()), signal.SIGKILL)
     time.sleep(300)
     sys.exit("the scripted agent was not stopped")
+if behaviour.startswith("kill9-exit:"):  # as kill9, then exits, so nothing holds the dead supervisor's output open
+    os.kill(int(Path(behaviour.split(":", 1)[1]).read_text()), signal.SIGKILL)
+    sys.exit("the scripted agent killed the supervisor")
 if behaviour == "sleep":
     time.sleep(300)
     sys.exit("the scripted agent was not stopped")
 
-record = next(item for item in json.loads(Path(queue).read_text())["slices"] if item["slice_id"] == slice_id)
+record = next((item for item in json.loads(Path(queue).read_text())["slices"] if item["slice_id"] == slice_id), None)
+if record is None:  # a child lane, whose record only its context carries
+    record = json.loads(Path(context).read_text())["slice"]
 # The agent's own file, inside the slice's first allowed directory, so slices with disjoint paths stay disjoint.
 first = (record["allowed_paths"] or ["docs/"])[0]
 own = (first if first.endswith("/") else "docs/") + slice_id + ".md"
 touched = [own]
 status = "done"
-if behaviour in ("done", "commit-handoff", "edit-handoff", "failed", "blocked", "nohandoff"):
+if behaviour == "plan":
+    touched = []
+elif behaviour in ("done", "commit-handoff", "edit-handoff", "failed", "blocked", "nohandoff"):
     commit([own])
     status = {"failed": "failed", "blocked": "blocked"}.get(behaviour, "done")
 elif behaviour == "outside":
@@ -161,16 +198,27 @@ elif behaviour == "conflict-main":
 elif behaviour == "block-ff":
     commit([own])
     Path(repository, own).write_text("an untracked file the fast-forward would overwrite\n")
+elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
+    link, _, target = behaviour.split(":", 1)[1].partition("=")
+    Path(link).parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, link)
+    touched = [link]
+    git("add", "--", link)
+    git("commit", "-q", "-m", slice_id)
 if behaviour == "nohandoff":
     sys.exit(0)
 recommended = "someone-else" if behaviour == "next-other" else recommended
-Path(handoff).parent.mkdir(parents=True, exist_ok=True)
-Path(handoff).write_text(json.dumps({
-    "slice_id": slice_id, "status": status, "summary": "Scripted.", "files_touched": touched,
-    "validations_passed": record["required_validations"], "validations_failed": [], "proof_level": "doc-only",
+written = {
+    "slice_id": named, "status": status, "summary": "Scripted.", "files_touched": touched,
+    "validations_passed": record["required_validations"] if claimed is None else claimed,
+    "validations_failed": [], "proof_level": "doc-only",
     "missing_proof_levels": [], "contract_status_changes": [], "residual_risks": ["None known."],
     "recommended_next_slice": recommended, "recommended_next_reason": "", "repo_clean_status": "clean",
-    "git_mirror_status": "not-checked", "dirty_paths_outside_scope": [], "timestamp": "2026-11-27T00:00:00Z"}))
+    "git_mirror_status": "not-checked", "dirty_paths_outside_scope": [], "timestamp": "2026-11-27T00:00:00Z"}
+if lane_plan is not None:
+    written["lane_plan"] = lane_plan
+Path(handoff).parent.mkdir(parents=True, exist_ok=True)
+Path(handoff).write_text(json.dumps(written))
 if behaviour in ("commit-handoff", "edit-handoff"):
     git("add", "-f", "--", handoff)
     git("commit", "-q", "-m", slice_id + " handoff")
@@ -232,6 +280,7 @@ class Repo:
 
     root: Path
     work: Path  # the agent script, its behaviours and its snapshots live here, outside the repository
+    delegation: bool = False  # the agent command also passes the context and prompt files (RA-LANE-007)
 
     @property
     def queue(self) -> Path:
@@ -257,10 +306,11 @@ class Repo:
                 shlex.quote(str(self.work / "behaviours.json")),
                 shlex.quote(str(self.queue)),
                 shlex.quote(str(self.snapshots)),
+                *(["{context_file}", "{prompt_file}"] if self.delegation else []),
             ]
         )
 
-    def behave(self, behaviours: dict[str, str]) -> None:
+    def behave(self, behaviours: dict[str, Any]) -> None:
         (self.work / "behaviours.json").write_text(json.dumps(behaviours), encoding="utf-8")
 
 
@@ -336,6 +386,46 @@ def run(entry: Callable[..., int], module: Any, repo: Repo, flags: list[str], mo
         else {}
     )
     return Outcome(code, out.getvalue(), err.getvalue(), reports, repo.queue.read_text(encoding="utf-8"), snapshots, repo.head())
+
+
+def is_ancestor(repo: Repo, commit: str, ref: str = "HEAD") -> bool:
+    return subprocess.run(["git", "-C", str(repo.root), "merge-base", "--is-ancestor", commit, ref], check=False).returncode == 0
+
+
+def group_alive(session_file: Path) -> bool:
+    try:
+        os.killpg(int(session_file.read_text(encoding="utf-8")), 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def controller_pid(repo: Repo) -> Path:
+    """Where a process run of ``run_lanes`` writes its pid, for an agent or a validation to kill it."""
+    return repo.work / "controller.pid"
+
+
+def run_lanes_in_a_process(repo: Repo, flags: list[str]) -> subprocess.CompletedProcess[str]:
+    """``run_lanes`` in a process of its own, which a test may kill as ``kill -9`` would."""
+    argv = ["--queue", QUEUE, "--agent-cmd", repo.agent_command(), *flags]
+    code = (
+        "import os, sys\nfrom pathlib import Path\nfrom automation.supervisor import run_lanes\n"
+        f"Path({str(controller_pid(repo))!r}).write_text(str(os.getpid()))\n"
+        f"sys.exit(run_lanes.main({argv!r}, repo_root=Path({str(repo.root)!r})))\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=REPO_ROOT,
+        env=dict(os.environ),
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+
+
+class Crash(BaseException):
+    """A crash nothing in the supervisor catches, as a power cut or kill -9 would leave it."""
 
 
 def run_next_over(repo: Repo, flags: list[str], monkeypatch: Any) -> Outcome:

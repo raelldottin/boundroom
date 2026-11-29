@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKED_IN = REPO_ROOT / "automation/schemas"
 SLICE = "slice.schema.json"
 HANDOFF = "handoff.schema.json"
+LANE_PLAN = "lane-plan.schema.json"
 EXAMPLE_QUEUE = json.loads((REPO_ROOT / "automation/examples/example-slices.json").read_text(encoding="utf-8"))
 EXAMPLE_HANDOFF = json.loads((REPO_ROOT / "automation/examples/example-handoff.json").read_text(encoding="utf-8"))
 RUN_HINT = "Run: uv run python -m automation.schemas.generate\n"
@@ -38,10 +39,11 @@ def schema_dir(tmp_path: Path) -> Path:
 def test_write_schemas_writes_the_checked_in_bytes_in_contract_order(schema_dir):
     written = generate.write_schemas(schema_dir)
 
-    assert written == [schema_dir / SLICE, schema_dir / HANDOFF]
+    assert written == [schema_dir / SLICE, schema_dir / HANDOFF, schema_dir / LANE_PLAN]
     assert {path.name: path.read_bytes() for path in written} == {
         SLICE: (CHECKED_IN / SLICE).read_bytes(),
         HANDOFF: (CHECKED_IN / HANDOFF).read_bytes(),
+        LANE_PLAN: (CHECKED_IN / LANE_PLAN).read_bytes(),
     }
 
 
@@ -49,6 +51,7 @@ def test_check_reports_every_missing_file(schema_dir):
     assert generate.check_schemas(schema_dir) == [
         f"automation/schemas/{SLICE}: missing",
         f"automation/schemas/{HANDOFF}: missing",
+        f"automation/schemas/{LANE_PLAN}: missing",
     ]
 
 
@@ -95,7 +98,10 @@ def test_main_without_check_writes_and_names_each_file(schema_dir, capsys):
     code = generate.main(["--schema-dir", str(schema_dir)])
 
     assert code == 0
-    assert capsys.readouterr() == (f"wrote {schema_dir / SLICE}\nwrote {schema_dir / HANDOFF}\n", "")
+    assert capsys.readouterr() == (
+        f"wrote {schema_dir / SLICE}\nwrote {schema_dir / HANDOFF}\nwrote {schema_dir / LANE_PLAN}\n",
+        "",
+    )
     assert generate.check_schemas(schema_dir) == []
 
 
