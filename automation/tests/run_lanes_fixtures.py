@@ -60,7 +60,9 @@ handoff, slice_id, behaviours, queue, snapshots = sys.argv[1:6]
 context, prompt = (sys.argv[6:8] + [None, None])[:2]  # passed only by a repository made for delegation
 # The revision session's prompt ends with this heading (lane_plan.revision_brief); a rename fails the revision tests loudly.
 revision = prompt is not None and "## Lane plan revision" in Path(prompt).read_text()
-key = slice_id + "#revision" if revision else slice_id
+# The manual-proof session's prompt ends with this heading (lane_plan.proof_brief); it is looked up as "<parent>#proofs".
+proving = prompt is not None and "## Manual proofs at the final head" in Path(prompt).read_text()
+key = slice_id + "#revision" if revision else slice_id + "#proofs" if proving else slice_id
 behaviour = json.loads(Path(behaviours).read_text()).get(key, "done")
 lane_plan = None
 if isinstance(behaviour, dict):
@@ -230,6 +232,17 @@ elif behaviour.startswith("queue:"):
     elif op == "own":
         entries[slice_id]["max_files_changed"] += 5
     Path(queue).write_text(json.dumps(edited, indent=2) + "\n")
+elif behaviour.startswith("proofs:"):  # proofs:<type,...>: makes each manual proof at HEAD, commits nothing
+    import hashlib
+    touched = []
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    provided = []
+    for proof_type in behaviour.split(":", 1)[1].split(","):
+        proof = Path("automation/proofs", slice_id, proof_type + ".txt")
+        proof.parent.mkdir(parents=True, exist_ok=True)
+        proof.write_text("proof of " + proof_type + " at " + head_sha + "\n")
+        provided.append({"proof_type": proof_type, "slice_id": slice_id, "commit_sha": head_sha, "path": str(proof),
+                         "created_at": "2026-11-27T00:00:00Z", "sha256": hashlib.sha256(proof.read_bytes()).hexdigest()})
 elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
     link, _, target = behaviour.split(":", 1)[1].partition("=")
     Path(link).parent.mkdir(parents=True, exist_ok=True)
@@ -249,6 +262,9 @@ written = {
     "git_mirror_status": "not-checked", "dirty_paths_outside_scope": [], "timestamp": "2026-11-27T00:00:00Z"}
 if lane_plan is not None:
     written["lane_plan"] = lane_plan
+if behaviour.startswith("proofs:"):
+    written["provided_proofs"] = provided
+    written["verified_commit_sha"] = head_sha
 Path(handoff).parent.mkdir(parents=True, exist_ok=True)
 Path(handoff).write_text(json.dumps(written))
 if behaviour in ("commit-handoff", "edit-handoff"):

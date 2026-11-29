@@ -162,23 +162,10 @@ def test_a_done_slice_that_once_delegated_doesnt_need_integration_validations():
     assert run_lanes.delegation_refusal([{"slice_id": "a", "status": "done", "delegation": {}}], []) is None
 
 
-def test_a_queue_with_a_delegating_slice_that_requires_manual_proofs_is_refused():
-    # No session runs at a delegating parent's final head, so its manual proofs could never name it.
-    slices = [
-        {"slice_id": "a", "delegation": {}, "manual_proof": ["screenshot"]},
-        {"slice_id": "b", "delegation": {}, "manual_proof": []},
-        {"slice_id": "c", "manual_proof": ["screenshot"]},
-        {"slice_id": "d", "status": "done", "delegation": {}, "manual_proof": ["screenshot"]},
-        {"slice_id": "e", "delegation": {}, "manual_proof": ["device"], "required_proof_level": "device-verified"},
-    ]
-    assert run_lanes.manual_proof_refusal(slices) == (
-        "stop: the queue gives delegation to a, e, which also requires manual_proof. A manual proof names the commit it "
-        "verified, and no session runs at a delegating slice's final head to make one, so its final check would always "
-        "fail after its children ran. Remove delegation or manual_proof from the slice."
-    )
-    assert run_lanes.manual_proof_refusal(slices[1:4]) is None
-    # A required proof level alone is no refusal: the final check takes the lowest level the children reached.
-    assert run_lanes.manual_proof_refusal([{"slice_id": "f", "delegation": {}, "required_proof_level": "flow-verified"}]) is None
+def test_a_delegating_slice_that_requires_manual_proofs_adds_its_proof_session_to_the_worst_case():
+    delegation = lane_plan.Delegation(max_children=3, max_lanes=2, child_timeout_seconds=50)
+    assert run_lanes.session_time(100, delegation, proofs=True) == 100 + 3 * 50 + 100 + 100
+    assert run_lanes.session_time(100, None, proofs=True) == 100  # a slice that doesn't delegate makes its proofs itself
 
 
 def test_a_childs_handoff_is_written_beside_its_worktree_and_kept_under_its_own_name(tmp_path):

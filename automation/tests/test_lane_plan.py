@@ -537,6 +537,59 @@ def test_the_final_handoff_is_what_the_supervisor_judged_and_valid_against_the_h
     assert handoff["residual_risks"] == ["P.a risk", "P.b risk"]
 
 
+def test_the_final_handoff_takes_its_manual_proofs_from_the_proof_session_only():
+    state = lane_plan.ended(
+        lane_plan.started(state_of(child("a")), ["a"]), verdict("a", handoff=child_handoff("P.a", ["src/a/x"]))
+    )
+    proof = {"proof_type": "screenshot", "slice_id": "P", "commit_sha": "c" * 40, "path": "automation/proofs/P/s.png"}
+    proof |= {"created_at": "2026-11-28T00:00:00Z", "sha256": "d" * 64}
+    proving = child_handoff("P", [], proof_level="doc-only", provided_proofs=[proof], verified_commit_sha="c" * 40)
+    planning = child_handoff("P", [], provided_proofs=[proof], verified_commit_sha="e" * 40)  # never counts
+    handoff = lane_plan.final_handoff(parent(), [planning, proving], state, "2026-11-28T00:00:00Z", proof_handoff=proving)
+
+    assert policy.validate_document(handoff, Handoff).is_valid
+    assert (handoff["provided_proofs"], handoff["verified_commit_sha"]) == ([proof], "c" * 40)
+    assert handoff["proof_level"] == "doc-only"  # the proof session's level counts toward the lowest
+    without = lane_plan.final_handoff(parent(), [planning], state, "2026-11-28T00:00:00Z")
+    assert without["provided_proofs"] == [] and "verified_commit_sha" not in without
+
+
+def test_a_parent_that_requires_proofs_gets_its_proof_session_once_every_child_landed():
+    state = lane_plan.begin(DELEGATION, as_plan(child("a"), child("b")), needs_proofs=True)
+    running = lane_plan.started(state, ["a", "b"])
+    assert lane_plan.next_step(lane_plan.ended(running, verdict("a")), slots=2) == lane_plan.Wait()  # b still runs
+    landed = lane_plan.ended(lane_plan.ended(running, verdict("a")), verdict("b"))
+    assert lane_plan.next_step(landed, slots=2) == lane_plan.StartProofSession()
+    proving = lane_plan.proof_session_started(landed)
+    assert lane_plan.next_step(proving, slots=2) == lane_plan.Wait()
+    proved = lane_plan.proof_session_ended(proving)
+    assert lane_plan.next_step(proved, slots=2) == lane_plan.AllDone()
+    assert lane_plan.report(proved, None)["proof_session"] is True
+    # A failed child fails the parent, with no proof session.
+    failed = lane_plan.ended(lane_plan.ended(running, verdict("a", "failed", code="x")), verdict("b"))
+    assert lane_plan.next_step(failed, slots=2) == lane_plan.ChildFailed(verdict("a", "failed", code="x"))
+
+
+def test_the_proof_brief_names_the_proofs_from_the_queue_and_the_handoff_path():
+    state = lane_plan.ended(lane_plan.started(state_of(child("a")), ["a"]), verdict("a"))
+    brief = lane_plan.proof_brief(parent(manual_proof=["screenshot", "device"]), state, "automation/handoffs/h.json")
+    assert brief.startswith("## Manual proofs at the final head\n\n")
+    assert "Every child lane of slice `P` has landed on this worktree's branch (a)" in brief
+    assert "`screenshot`, `device`" in brief and "`automation/proofs/P/`" in brief
+    assert "Write your handoff at `automation/handoffs/h.json`, for slice `P`" in brief and "No `lane_plan`" in brief
+
+
+def test_a_plan_that_leaves_no_budget_for_the_proof_session_is_refused():
+    raw = {"children": [child("a")]}
+    refused = check(raw, budget_left=1, proof_session=True)
+    assert isinstance(refused, PlanRefusal)
+    assert refused.problems == (
+        "the plan starts 1 child lanes and the session that makes the slice's manual proofs, and the run's autonomous "
+        "budget has 1 left",
+    )
+    assert not isinstance(check(raw, budget_left=2, proof_session=True), PlanRefusal)
+
+
 def test_a_session_handoff_without_its_plan():
     assert lane_plan.without_plan({"slice_id": "P", "lane_plan": {}}) == {"slice_id": "P"}
 
@@ -593,6 +646,7 @@ def test_the_report_block_lists_the_plans_every_childs_verdict_and_a_refusal():
     assert lane_plan.report(None, PlanRefusal(("bad",))) == {
         "plans": [],
         "revised": False,
+        "proof_session": False,
         "children": [],
         "plan_refusal": ["bad"],
     }

@@ -39,10 +39,13 @@ output-based test (``test_lane_plan.py``). ``run_lanes`` gathers the facts and c
   parent fails with that child's reason. Once every ``revise_after`` child is done and none runs,
   the parent's runner revises the plan, once; the revision replaces the children not yet started.
 
+- **The manual-proof session** (``StartProofSession``, ``proof_brief``). A parent that requires
+  manual proofs gets one more session for itself once every child has landed, at that final head,
+  to make them; children make none.
 - **The parent's final check** (``final_handoff``). When every child is done, the parent is judged
   as one slice by ``policy.evaluate_completion``, on the union of its children's commits, with a
   handoff the supervisor composes from what it judged: the children's files and validations, the
-  lowest proof level any child reached, and no manual proof, which belongs to the parent alone.
+  lowest proof level reached, and the manual-proof session's proofs, if any.
 """
 
 from __future__ import annotations
@@ -229,6 +232,7 @@ def check_plan(
     revision: bool = False,
     symlinked_paths: Collection[str] = (),
     session_files: int = 0,
+    proof_session: bool = False,
 ) -> Plan | PlanRefusal:
     """Check a lane plan against the parent slice before any child runs (SPEC-014).
 
@@ -236,6 +240,8 @@ def check_plan(
     limits, and may depend on them. *symlinked_paths* are the plan's allowed paths that reach a
     symbolic link in the parent's worktree, and *session_files* the files the parent's own sessions
     have changed, both as the caller found them: the final check counts those files too.
+    *proof_session* is a first plan's parent that requires manual proofs, whose manual-proof session
+    the run's budget must also hold.
     """
     delegation = Delegation.of(parent)
     slice_id = parent["slice_id"]
@@ -276,8 +282,12 @@ def check_plan(
     if total > delegation.max_children:
         counted = f" ({len(run_ids)} already run)" if run_ids else ""
         problems.append(f"the plan has {total} children{counted}, above the slice's max_children of {delegation.max_children}")
-    if len(children) > budget_left:
-        problems.append(f"the plan starts {len(children)} child lanes, and the run's autonomous budget has {budget_left} left")
+    sessions = len(children) + (1 if proof_session else 0)
+    if sessions > budget_left:
+        proofs = " and the session that makes the slice's manual proofs" if proof_session else ""
+        problems.append(
+            f"the plan starts {len(children)} child lanes{proofs}, and the run's autonomous budget has {budget_left} left"
+        )
     files = sum(child.max_files_changed for child in (*already_run, *children))
     if files + session_files > parent["max_files_changed"]:
         sessions = f", and the slice's own sessions changed {session_files}" if session_files else ""
@@ -493,6 +503,10 @@ class DelegationState:
     revised: bool = False
     revising: bool = False
     plans: tuple[Plan, ...] = ()
+    # A parent that requires manual proofs gets one session after its children, to make them (``StartProofSession``).
+    needs_proofs: bool = False
+    proving: bool = False
+    proved: bool = False
 
     def child(self, child_id: str) -> ChildPlan:
         return next(child for child in self.planned if child.child_id == child_id)
@@ -508,13 +522,14 @@ class DelegationState:
         return tuple(child for child in self.planned if child.child_id in started)
 
 
-def begin(delegation: Delegation, plan: Plan) -> DelegationState:
+def begin(delegation: Delegation, plan: Plan, needs_proofs: bool = False) -> DelegationState:
     return DelegationState(
         delegation=delegation,
         planned=plan.children,
         pending=tuple(child.child_id for child in plan.children),
         revise_after=plan.revise_after,
         plans=(plan,),
+        needs_proofs=needs_proofs,
     )
 
 
@@ -536,6 +551,14 @@ def ended(state: DelegationState, verdict: ChildVerdict) -> DelegationState:
 
 def revision_started(state: DelegationState) -> DelegationState:
     return replace(state, revising=True)
+
+
+def proof_session_started(state: DelegationState) -> DelegationState:
+    return replace(state, proving=True)
+
+
+def proof_session_ended(state: DelegationState) -> DelegationState:
+    return replace(state, proving=False, proved=True)
 
 
 def revised(state: DelegationState, plan: Optional[Plan]) -> DelegationState:
@@ -564,6 +587,11 @@ class StartRevision:
 
 
 @dataclass(frozen=True)
+class StartProofSession:
+    """Every child landed, and the parent requires manual proofs: a session for the parent makes them, at the final head."""
+
+
+@dataclass(frozen=True)
 class Wait:
     pass
 
@@ -585,7 +613,7 @@ class Stalled:
     child_ids: tuple[str, ...]
 
 
-Step = StartChildren | StartRevision | Wait | AllDone | ChildFailed | Stalled
+Step = StartChildren | StartRevision | StartProofSession | Wait | AllDone | ChildFailed | Stalled
 
 
 def child_slots(ceiling: int, max_lanes: int, others: int) -> int:
@@ -651,7 +679,7 @@ def next_step(state: DelegationState, slots: int, parent_exclusive: bool = False
     failed = next((verdict for verdict in state.verdicts if not verdict.done), None)
     if failed is not None:
         return Wait() if state.running or state.revising else ChildFailed(failed)
-    if state.revising:
+    if state.revising or state.proving:
         return Wait()
     if revision_due(state):
         return Wait() if state.running else StartRevision()
@@ -662,6 +690,8 @@ def next_step(state: DelegationState, slots: int, parent_exclusive: bool = False
         return Wait()
     if state.pending:
         return Stalled(state.pending)
+    if state.needs_proofs and not state.proved:
+        return StartProofSession()
     return AllDone()
 
 
@@ -675,21 +705,29 @@ def _union(*groups: Sequence[str]) -> list[str]:
 
 
 def final_handoff(
-    parent: Mapping[str, Any], sessions: Sequence[Mapping[str, Any]], state: DelegationState, timestamp: str
+    parent: Mapping[str, Any],
+    sessions: Sequence[Mapping[str, Any]],
+    state: DelegationState,
+    timestamp: str,
+    proof_handoff: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """The handoff the parent is judged by once every child is done: what the supervisor judged, not what a runner claimed.
 
     *sessions* are the handoffs of the parent's own sessions, the planning one first, then a
-    revision's. Its validations are those the children were judged on, its proof level the lowest a
-    child reached, and its files the children's and the parent sessions'. It provides no manual
-    proof: no session runs at the final head to make one, so a parent that needs one fails its final
-    check. The recommendation is the parent's latest session's.
+    revision's and the manual-proof session's. Its validations are those the children were judged
+    on, its proof level the lowest a child or the manual-proof session reached, and its files the
+    children's and the parent sessions'. Its manual proofs, and the commit they verified, are the
+    manual-proof session's (*proof_handoff*), the one session that runs at the final head; without
+    one it provides none. The final check then checks them as it checks any slice's. The
+    recommendation is the parent's latest session's.
     """
     session_handoff = sessions[-1]
     done = [verdict for verdict in state.verdicts if verdict.done]
     handoffs = [verdict.handoff for verdict in done if verdict.handoff is not None]
     by_id = {child.child_id: child for child in state.planned}
     levels = [str(handoff["proof_level"]) for handoff in handoffs]
+    if proof_handoff is not None:
+        levels.append(str(proof_handoff["proof_level"]))
     proof_level = min(levels, key=lambda level: policy.PROOF_LADDER.get(level, -1)) if levels else "doc-only"
     risks = _union(*(handoff["residual_risks"] for handoff in handoffs)) or ["None reported by the children."]
     return {
@@ -716,8 +754,12 @@ def final_handoff(
         "dirty_paths_outside_scope": _union(*(session["dirty_paths_outside_scope"] for session in sessions)),
         "timestamp": timestamp,
         "open_questions": _union(*(handoff.get("open_questions", []) for handoff in handoffs)),
-        "provided_proofs": [],
-    }
+        "provided_proofs": [] if proof_handoff is None else list(proof_handoff.get("provided_proofs", [])),
+    } | (
+        {"verified_commit_sha": proof_handoff["verified_commit_sha"]}
+        if proof_handoff is not None and proof_handoff.get("verified_commit_sha")
+        else {}
+    )
 
 
 def without_plan(handoff: Mapping[str, Any]) -> dict[str, Any]:
@@ -777,11 +819,34 @@ def revision_brief(parent: Mapping[str, Any], state: DelegationState, handoff_pa
     )
 
 
+PROOF_BRIEF_HEADING = "## Manual proofs at the final head"
+
+
+def proof_brief(parent: Mapping[str, Any], state: DelegationState, handoff_path: str) -> str:
+    """The section the manual-proof session's prompt ends with: every child landed, and which proofs to make, from the queue."""
+    landed = [verdict.child_id for verdict in state.verdicts if verdict.done]
+    proofs = ", ".join(f"`{proof}`" for proof in parent.get("manual_proof", []))
+    return (
+        f"{PROOF_BRIEF_HEADING}\n\n"
+        f"Every child lane of slice `{parent['slice_id']}` has landed on this worktree's branch "
+        f"({', '.join(landed) or 'none'}). This session runs once, at that final head, to make the slice's manual "
+        f"proofs: {proofs}. Make each under `automation/proofs/{parent['slice_id']}/`, and name in your handoff's "
+        "`provided_proofs` its `proof_type`, this `slice_id`, `commit_sha` (the commit HEAD is at now), `path`, "
+        "`created_at` and the `sha256` of the file. Set `verified_commit_sha` to that commit.\n\n"
+        "Don't change the code. Anything you commit is judged with the children's work, against the slice's allowed "
+        "paths and file budget, and what you leave uncommitted, apart from your handoff and files Git ignores, "
+        "fails the slice. No `lane_plan`: the slice can't delegate again.\n\n"
+        f"Write your handoff at `{handoff_path}`, for slice `{parent['slice_id']}`, with status `done`, or `failed` "
+        "or `blocked` if a proof can't be made.\n"
+    )
+
+
 def report(state: Optional[DelegationState], refusal: Optional[PlanRefusal]) -> dict[str, Any]:
     """The decision report's ``delegation`` block: the plans, every child's verdict, and a refusal if any."""
     block: dict[str, Any] = {
         "plans": [plan.to_json() for plan in state.plans] if state else [],
         "revised": bool(state and state.revised),
+        "proof_session": bool(state and state.proved),
         "children": [verdict.to_json() for verdict in state.verdicts] if state else [],
     }
     if refusal is not None:

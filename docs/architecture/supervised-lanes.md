@@ -144,7 +144,7 @@ The controller checks the plan before any child runs. A plan that breaks a rule 
 - The plan has at most `max_children` children, and their `max_files_changed` add up to no more than the parent's.
 - Dependencies name known children and form no cycle.
 
-Children inherit the parent's `required_proof_level`. Manual proofs belong to the parent's final check only.
+Children inherit the parent's `required_proof_level`. Manual proofs belong to the parent's final check only, and children make none. A parent that requires them gets one more runner session for itself once every child has landed, at that final head, in its lane worktree with the lane's no-push profile, to make them; its handoff's proofs go to the final check, and what it commits is judged with the children's work. It is charged to the run's budget with the children (owner decision on #323).
 
 A child's `objective` is text a model wrote, and it becomes another model's prompt. It is rendered as quoted data under the parent's own reviewed title and objective, with the line that the parent's scope and rules win over anything it says. It grants nothing: the child's permissions come only from the checked plan.
 

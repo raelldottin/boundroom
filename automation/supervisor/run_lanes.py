@@ -188,27 +188,6 @@ def delegation_refusal(slices: Sequence[dict], integration_validations: Sequence
     )
 
 
-def manual_proof_refusal(slices: Sequence[dict]) -> Optional[str]:
-    """Refuse a queue with a slice not yet done that both delegates and requires manual proofs (SPEC-014).
-
-    Manual proofs belong to a delegating parent's final check, and a proof must name the commit it
-    verified, but no session runs at the parent's final head to make one. Such a slice would always
-    fail after its children ran, so it is refused before anything runs.
-    """
-    both = [
-        record["slice_id"]
-        for record in slices
-        if record.get("delegation") is not None and record.get("manual_proof") and record.get("status") != "done"
-    ]
-    if not both:
-        return None
-    return (
-        f"stop: the queue gives delegation to {', '.join(both)}, which also requires manual_proof. A manual proof names "
-        "the commit it verified, and no session runs at a delegating slice's final head to make one, so its final "
-        "check would always fail after its children ran. Remove delegation or manual_proof from the slice."
-    )
-
-
 def admit_step(queue_data: dict, include_blocked: bool, ceiling: int) -> run_next.NothingEligible | run_next.Selected:
     """The one slice a dry run packages: the first the admission rule would start, or what to print when none can."""
     admission = lane_admission.admit(queue_data, (), lane_admission.Limits(ceiling=ceiling, budget=1))
@@ -228,18 +207,19 @@ def admission_lines(queue_data: dict, ceiling: int, budget: int) -> list[str]:
         lines.append(f"lanes: held {hold.slice_id} ({hold.reason}{by})")
     timeout = queue_data["policy"]["handoff_timeout_seconds"]
     worst = sum(
-        session_time(timeout, lane_plan.Delegation.of(policy.find_slice(queue_data, slice_id) or {}))
-        for slice_id in admission.start
+        session_time(timeout, lane_plan.Delegation.of(found), bool(found.get("manual_proof")))
+        for found in (policy.find_slice(queue_data, slice_id) or {} for slice_id in admission.start)
     )
     lines.append(f"lanes: worst-case session time {worst}s")
     return lines
 
 
-def session_time(timeout: int, delegation: Optional[lane_plan.Delegation]) -> int:
-    """A slice's worst-case session time: its runner's timeout, and for a slice that delegates, every child and one revision."""
+def session_time(timeout: int, delegation: Optional[lane_plan.Delegation], proofs: bool = False) -> int:
+    """A slice's worst-case session time: its runner's timeout, and for a slice that delegates, every child, one
+    revision and, when it requires manual proofs, the session that makes them."""
     if delegation is None:
         return timeout
-    return timeout + delegation.max_children * delegation.child_timeout_seconds + timeout
+    return timeout + delegation.max_children * delegation.child_timeout_seconds + timeout + (timeout if proofs else 0)
 
 
 def lane_budget(limit: int, started: int) -> int:
@@ -590,6 +570,9 @@ class LaneRun(run_next.Workspace):
         if lane.delegation is not None and lane.delegation.revision is not None:  # the parent's revision session ended
             self._advance_revision(lane, resume(lane.delegation.revision, outcome))
             return None
+        if lane.delegation is not None and lane.delegation.proof is not None:  # the parent's manual-proof session ended
+            self._advance_proof(lane, resume(lane.delegation.proof, outcome))
+            return None
         if isinstance(outcome, int) and outcome == 0 and self._begin_delegation(lane):
             return None  # its children run before its steps are sent the exit code
         assert lane.steps is not None  # a lane only waits once its steps have started
@@ -619,6 +602,8 @@ class LaneRun(run_next.Workspace):
         assert self.run is not None and lane.workspace is not None
         delegating = Delegating(exit_code=0, sessions=[handoff])
         lane.delegation = delegating
+        # A slice that requires manual proofs gets a session for them once its children land (SPEC-014).
+        needs_proofs = bool(lane.slice_record.get("manual_proof"))
         try:
             left = lane.uncommitted()
             if left:
@@ -634,6 +619,7 @@ class LaneRun(run_next.Workspace):
                 queue_slice_ids=[item["slice_id"] for item in self.store.load()["slices"]],
                 symlinked_paths=symlinked_plan_paths(lane.workspace.path, handoff["lane_plan"]),
                 session_files=lane.planning_files(handoff),
+                proof_session=needs_proofs,
             )
         except Exception as error:  # noqa: BLE001 - fails this slice, not every lane of the run
             delegating.outcome = delegation_error(lane.slice_id, "checking its lane plan", error)
@@ -644,8 +630,9 @@ class LaneRun(run_next.Workspace):
             return True
         delegation = lane_plan.Delegation.of(lane.slice_record)
         assert delegation is not None  # check_plan refuses a slice without one
-        self.started += len(checked.children)
-        delegating.state = lane_plan.begin(delegation, checked)
+        # The plan's children, and the manual-proof session, are charged to the run's budget now.
+        self.started += len(checked.children) + (1 if needs_proofs else 0)
+        delegating.state = lane_plan.begin(delegation, checked, needs_proofs=needs_proofs)
         return True
 
     def _drive_all(self) -> list[int]:
@@ -671,11 +658,17 @@ class LaneRun(run_next.Workspace):
                         break  # a child that failed as it started stops new children, its batch's too
             elif isinstance(step, lane_plan.StartRevision):
                 self._start_revision(lane)
+            elif isinstance(step, lane_plan.StartProofSession):
+                self._start_proof(lane)
             elif isinstance(step, lane_plan.Wait):
                 return None
             elif isinstance(step, lane_plan.AllDone):
                 delegating.outcome = lane_plan.final_handoff(
-                    lane.slice_record, delegating.sessions, delegating.state, lane_recovery.timestamp(_now())
+                    lane.slice_record,
+                    delegating.sessions,
+                    delegating.state,
+                    lane_recovery.timestamp(_now()),
+                    proof_handoff=delegating.proof_handoff,
                 )
             elif isinstance(step, lane_plan.ChildFailed):
                 failure = lane_plan.child_failure(lane.slice_id, step.verdict)
@@ -730,6 +723,49 @@ class LaneRun(run_next.Workspace):
             self._revision_ended(lane, ended.value)
             return
         lane.start_runner(request, self.finished)
+
+    def _start_proof(self, lane: Lane) -> None:
+        """Every child landed: run the parent's manual-proof session, in its worktree, at the final head."""
+        delegating = lane.delegation
+        assert delegating is not None and delegating.state is not None
+        delegating.state = lane_plan.proof_session_started(delegating.state)
+        try:
+            lane.keep_session_handoff()
+        except OSError as error:
+            delegating.outcome = delegation_error(lane.slice_id, "keeping the handoff its manual-proof session replaces", error)
+            return
+        delegating.proof = lane.proof_steps()
+        self._advance_proof(lane, partial(next, delegating.proof))
+
+    def _advance_proof(self, lane: Lane, step: Callable[[], run_next.Launch]) -> None:
+        try:
+            request = lane.context.run(step)
+        except StopIteration as ended:
+            self._proof_ended(lane, ended.value)
+            return
+        lane.start_runner(request, self.finished)
+
+    def _proof_ended(self, lane: Lane, result: dict | run_next.Failure) -> None:
+        """Take the manual-proof session's handoff: its proofs go to the final check, or it ends the delegation."""
+        delegating = lane.delegation
+        assert delegating is not None and delegating.state is not None
+        delegating.proof = None
+        delegating.state = lane_plan.proof_session_ended(delegating.state)
+        if isinstance(result, run_next.Failure):
+            delegating.outcome = result
+            return
+        delegating.sessions.append(result)
+        if "lane_plan" in result:
+            delegating.outcome = run_next.Failure(
+                f"The manual-proof session of slice {lane.slice_id} wrote a lane_plan in its handoff, and the slice can't "
+                "delegate again.",
+                lane_plan.PLAN_INVALID,
+                REFUSED,
+            )
+        elif result["status"] != "done":
+            delegating.outcome = result  # judged as the session reported it
+        else:
+            delegating.proof_handoff = result
 
     def _revision_ended(self, lane: Lane, result: dict | run_next.Failure) -> None:
         """Take the revised plan, check it by the first plan's rules, and let it replace the children not yet started."""
@@ -921,6 +957,8 @@ class Delegating:
     resumed: bool = False  # the parent's steps were sent the exit code
     children: list[ChildLane] = field(default_factory=list)
     revision: Optional[Generator[run_next.Launch, int, dict | run_next.Failure]] = None
+    proof: Optional[Generator[run_next.Launch, int, dict | run_next.Failure]] = None  # the manual-proof session
+    proof_handoff: Optional[dict] = None  # its handoff, once it ended done
 
 
 class Lane(_Runner, run_next.Workspace):
@@ -995,6 +1033,26 @@ class Lane(_Runner, run_next.Workspace):
 
     def revision_steps(self) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
         """The parent's one revision session: a fresh runner in its worktree that sees the children's verdicts so far."""
+        assert self.delegation is not None and self.delegation.state is not None
+        state = self.delegation.state
+        return self._session_steps(
+            "revision session", lambda handoff: lane_plan.revision_brief(self.slice_record, state, handoff)
+        )
+
+    def proof_steps(self) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
+        """The parent's manual-proof session: a fresh runner in its worktree, at the final head, after every child landed.
+
+        Its profile is the parent's lane profile, so it can't push either, and what it changes is
+        judged with the children's work by the final check: the same scope and file budget.
+        """
+        assert self.delegation is not None and self.delegation.state is not None
+        state = self.delegation.state
+        return self._session_steps(
+            "manual-proof session", lambda handoff: lane_plan.proof_brief(self.slice_record, state, handoff)
+        )
+
+    def _session_steps(self, what: str, brief: Callable[[str], str]) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
+        """One more runner session for the parent, in its worktree, with the parent's prompt and *brief* of its handoff path."""
         run, delegating, workspace, handoff_path = self.controller.run, self.delegation, self._workspace(), self.handoff_path
         assert run is not None and delegating is not None and delegating.state is not None and handoff_path is not None
         try:
@@ -1008,10 +1066,10 @@ class Lane(_Runner, run_next.Workspace):
                 queue_data=self.controller.store.load(),
             )
             prompt = run_next.render_prompt(run.repo_root, self.slice_record, bundle, handoff_path).rstrip()
-            prompt += "\n\n" + lane_plan.revision_brief(self.slice_record, delegating.state, self._handoff_relative())
+            prompt += "\n\n" + brief(self._handoff_relative())
         except Exception as error:  # noqa: BLE001 - fails the parent, which the controller records
             return run_next.Failure(
-                f"Supervisor error preparing the revision session of slice {self.slice_id}: {error}", "supervisor_error", REFUSED
+                f"Supervisor error preparing the {what} of slice {self.slice_id}: {error}", "supervisor_error", REFUSED
             )
         try:
             exit_code = yield from run_next.agent_steps(
@@ -1028,7 +1086,7 @@ class Lane(_Runner, run_next.Workspace):
             )
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return run_next.Failure(
-                f"Supervisor error while running the revision session of slice {self.slice_id}: {error}",
+                f"Supervisor error while running the {what} of slice {self.slice_id}: {error}",
                 "supervisor_error",
                 REFUSED,
             )
@@ -1042,7 +1100,7 @@ class Lane(_Runner, run_next.Workspace):
         assert isinstance(read, run_next.HandoffLoaded)
         left = self.uncommitted()
         if left:
-            return uncommitted_failure(f"The revision session of slice {self.slice_id}", left, workspace.path)
+            return uncommitted_failure(f"The {what} of slice {self.slice_id}", left, workspace.path)
         return read.data
 
     def prompt(self, prompt_text: str, slice_record: dict) -> str:
@@ -1072,6 +1130,8 @@ class Lane(_Runner, run_next.Workspace):
             self.context.run(self.steps.close)
         if self.delegation is not None and self.delegation.revision is not None:
             self.context.run(self.delegation.revision.close)
+        if self.delegation is not None and self.delegation.proof is not None:
+            self.context.run(self.delegation.proof.close)
         for child in self.children():
             if child.steps is not None:
                 child.context.run(child.steps.close)
@@ -1850,11 +1910,7 @@ def _start(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, s
         print(ceiling.message, file=sys.stderr)
         return ceiling.exit_code
     validations = settings.resolve("integration_validations", sources).value or []
-    refused = (
-        integration_refusal(policy_max_lanes, validations)
-        or delegation_refusal(queue_data["slices"], validations)
-        or manual_proof_refusal(queue_data["slices"])
-    )
+    refused = integration_refusal(policy_max_lanes, validations) or delegation_refusal(queue_data["slices"], validations)
     if refused:
         print(refused, file=sys.stderr)
         return EX_CONFIG
