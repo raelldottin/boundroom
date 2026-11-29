@@ -846,6 +846,15 @@ class LaneRun(run_next.Workspace):
                 )
         if not to_fail:
             return
+        for unit, record in in_flight:
+            if record in to_fail:
+                slice_id = unit.slice_id if isinstance(unit, ChildLane) else record.slice_id
+                try:
+                    checkpoint = lane_recovery.make_checkpoint(self.repo_root, record, slice_id, self.environ)
+                    if checkpoint is not None:
+                        lane_recovery.write_record(self.lane_root, lane_recovery.checkpointed(record, checkpoint))
+                except (OSError, lane_recovery.AttemptRecordError) as error:
+                    print(f"warning: couldn't keep slice {slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
         lane_recovery.record_interrupted_attempts(self.queue_path, self.lane_root, to_fail, _now())
         queue_data = lane_recovery.load_queue(self.queue_path, self.lane_root)
         for record in to_fail:
@@ -940,6 +949,7 @@ class Lane(_Runner, run_next.Workspace):
         self.merge_commit: Optional[str] = None
         self.handoff_path: Optional[Path] = None
         self.delegation: Optional[Delegating] = None
+        self.checkpoint: Optional[lane_recovery.Checkpoint] = None
 
     # --- delegation --------------------------------------------------------------------------------
 
@@ -1271,6 +1281,8 @@ class Lane(_Runner, run_next.Workspace):
         try:
             if record is None or workspace is None:
                 return
+            if queue_status != "done":
+                record = self._checkpoint(record)
             self._write(lane_recovery.closed(record, queue_status, reason, _now()))
             for child in self.children():
                 child.close(queue_status, reason)
@@ -1293,6 +1305,8 @@ class Lane(_Runner, run_next.Workspace):
         """Copy the handoff and close the record as failed. The worktree is kept for a person."""
         record, workspace = self.record, self.workspace
         try:
+            if record is not None:
+                record = self._checkpoint(record)
             # When the queue refused the failure too, the slice stays in_progress and reconcile closes the record.
             if record is not None and record.is_open and write_error is None:
                 self._write(lane_recovery.closed(record, "failed", f"{failure.code}: {failure.reason}", _now()))
@@ -1332,6 +1346,18 @@ class Lane(_Runner, run_next.Workspace):
         self.record = record
         return record
 
+    def _checkpoint(self, record: lane_recovery.AttemptRecord) -> lane_recovery.AttemptRecord:
+        """Keep the lane's commits at its checkpoint ref before its slice is recorded as not landed. A failure is a warning."""
+        try:
+            checkpoint = lane_recovery.make_checkpoint(self.repo_root, record, record.slice_id, self.environ)
+        except (OSError, lane_recovery.AttemptRecordError) as error:
+            print(f"warning: couldn't keep slice {record.slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
+            return record
+        if checkpoint is None:
+            return record
+        self.checkpoint = checkpoint
+        return self._write(lane_recovery.checkpointed(record, checkpoint))
+
     def _finish(self, kept: bool) -> None:
         workspace = self.workspace
         if workspace is not None:
@@ -1341,6 +1367,7 @@ class Lane(_Runner, run_next.Workspace):
                 "branch": workspace.branch,
                 "worktree_kept": kept,
                 "merge_commit": self.merge_commit,
+                "checkpoint": None if self.checkpoint is None else self.checkpoint.to_json(),
             }
         self.record, self.process = None, None
 
@@ -1384,6 +1411,8 @@ class ChildLane(_Runner):
 
     def _verdict(self, queue_status: str, code: str = "", reason: str = "", exit_code: int = REFUSED, **facts: Any):
         record = self.record
+        if queue_status != "done" and record is not None:
+            record = self._checkpoint(record)
         return lane_plan.ChildVerdict(
             child_id=self.child.child_id,
             attempt_id=self.attempt_id,
@@ -1394,8 +1423,18 @@ class ChildLane(_Runner):
             base_sha=record.base_sha if record is not None else "",
             worktree=str(self.workspace.path) if self.workspace is not None else "",
             merge_commit=self.merge_commit,
+            checkpoint=None if record is None or record.checkpoint is None else record.checkpoint.to_json(),
             **facts,
         )
+
+    def _checkpoint(self, record: lane_recovery.AttemptRecord) -> lane_recovery.AttemptRecord:
+        """Keep the child's commits at its checkpoint ref, ``<parent>.<child id>``. A failure is a warning."""
+        try:
+            checkpoint = lane_recovery.make_checkpoint(self.controller.repo_root, record, self.slice_id, self.environ)
+        except (OSError, lane_recovery.AttemptRecordError) as error:
+            print(f"warning: couldn't keep child lane {self.slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
+            return record
+        return record if checkpoint is None else self._write(lane_recovery.checkpointed(record, checkpoint))
 
     def _failed(self, failure: run_next.Failure, handoff: Optional[dict] = None) -> lane_plan.ChildVerdict:
         # A handoff that names another slice, or can't be read as one, isn't kept where a later run of
@@ -1849,11 +1888,16 @@ def _reconcile(
     }
     removed: list[str] = []
     kept: list[dict[str, str]] = []
+    checkpoints: list[dict[str, str]] = []
     for resolution in plan.slices:
         for attempt_id in resolution.attempt_ids:
             if attempt_id in by_id and remove_merge_worktree(repo_root, merge_worktree(by_id[attempt_id].worktree), environ):
                 removed.append(str(merge_worktree(by_id[attempt_id].worktree)))
         if resolution.queue_status != "done":
+            for attempt_id in resolution.attempt_ids:
+                made = reconcile_checkpoint(repo_root, lane_root, by_id.get(attempt_id), environ)
+                if made is not None:
+                    checkpoints.append({"slice_id": resolution.slice_id, **made.to_json()})
             continue
         record = by_id[resolution.attempt_ids[0]]
         if not resolution.worktrees:
@@ -1884,9 +1928,31 @@ def _reconcile(
                     removed.append(str(child.worktree))
             except (OSError, lane_workspace.LaneWorkspaceError) as error:
                 kept.append({"worktree": str(child.worktree), "reason": str(error)})
-    report = {"reconcile": lane_recovery.plan_report(plan), "applied": True, "removed_worktrees": removed, "kept_worktrees": kept}
+    report = {
+        "reconcile": lane_recovery.plan_report(plan),
+        "applied": True,
+        "removed_worktrees": removed,
+        "kept_worktrees": kept,
+        "checkpoints": checkpoints,
+    }
     print(json.dumps(report, indent=2))
     return 0
+
+
+def reconcile_checkpoint(
+    repo_root: Path, lane_root: Path, record: Optional[lane_recovery.AttemptRecord], environ: Mapping[str, str]
+) -> Optional[lane_recovery.Checkpoint]:
+    """Keep the commits of an attempt reconcile didn't mark done, unless it already has a checkpoint. A failure is a warning."""
+    if record is None or record.checkpoint is not None:
+        return None if record is None else record.checkpoint
+    try:
+        checkpoint = lane_recovery.make_checkpoint(repo_root, record, record.slice_id, environ)
+        if checkpoint is not None:
+            lane_recovery.write_record(lane_root, lane_recovery.checkpointed(record, checkpoint))
+        return checkpoint
+    except (OSError, lane_recovery.AttemptRecordError) as error:
+        print(f"warning: couldn't keep slice {record.slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
+        return None
 
 
 def children_of(records: Collection[lane_recovery.AttemptRecord], parent_attempt_id: str) -> list[lane_recovery.AttemptRecord]:

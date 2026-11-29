@@ -74,6 +74,9 @@ RECONCILE_HINT = "run 'run_lanes --reconcile' to resolve it"
 # What a closed record says when its slice has left the queue.
 NOT_IN_QUEUE = "not_in_queue"
 BRANCH_REF_PREFIX = "refs/heads/"
+# Where a lane's commits are kept when its slice doesn't land, so removing its worktree and branch
+# loses nothing: refs/boundroom/checkpoints/<run_id>/<slice_id> (owner decision 3 on #323).
+CHECKPOINT_REF_PREFIX = "refs/boundroom/checkpoints/"
 
 # The statuses a supervisor's verdict can record. queued and in_progress are never a verdict.
 VERDICT_STATUSES = frozenset({"done", "failed", "blocked", "deferred"})
@@ -126,6 +129,17 @@ class Closure:
 
 
 @dataclass(frozen=True)
+class Checkpoint:
+    """A ref the controller made at a lane's head when its slice didn't land, and the commit it names."""
+
+    ref: str
+    commit: str
+
+    def to_json(self) -> dict[str, str]:
+        return {"ref": self.ref, "commit": self.commit}
+
+
+@dataclass(frozen=True)
 class AttemptRecord:
     slice_id: str
     attempt_id: str
@@ -143,6 +157,8 @@ class AttemptRecord:
     # Its slice_id is the parent's slice, and its integration_ref the parent's lane branch.
     parent_attempt_id: Optional[str] = None
     child_id: Optional[str] = None
+    # The ref that keeps the lane's commits when its slice didn't land (``checkpoint_ref``), if it made any.
+    checkpoint: Optional[Checkpoint] = None
 
     @property
     def is_open(self) -> bool:
@@ -200,6 +216,28 @@ def check_integration_ref(value: str) -> str:
     for component in name.split("/"):
         _component(component, "integration ref component")
     return value
+
+
+def checkpoint_ref(run_id: str, slice_id: str) -> str:
+    """``refs/boundroom/checkpoints/<run_id>/<slice_id>``, each component safe by ``lane_workspace``'s rule.
+
+    A child lane's slice id is ``<parent>.<child id>``, so a child's checkpoint never takes its parent's name.
+    """
+    return f"{CHECKPOINT_REF_PREFIX}{_component(run_id, 'run id')}/{_component(slice_id, 'slice id')}"
+
+
+def check_checkpoint(ref: str, commit: str) -> Checkpoint:
+    """A checkpoint as a record holds it: a ref under ``refs/boundroom/checkpoints/`` and a full commit SHA."""
+    name = ref.removeprefix(CHECKPOINT_REF_PREFIX)
+    parts = name.split("/")
+    if name == ref or len(parts) != 2:
+        raise AttemptRecordError(f"checkpoint ref {ref!r} is not {CHECKPOINT_REF_PREFIX}<run id>/<slice id>")
+    return Checkpoint(checkpoint_ref(parts[0], parts[1]), _sha(commit, "checkpoint commit"))
+
+
+def checkpointed(record: AttemptRecord, checkpoint: Checkpoint) -> AttemptRecord:
+    """*record* naming *checkpoint*."""
+    return replace(record, checkpoint=check_checkpoint(checkpoint.ref, checkpoint.commit))
 
 
 def new_attempt(
@@ -330,6 +368,7 @@ def to_json(record: AttemptRecord) -> dict[str, Any]:
         "closure": None
         if closure is None
         else {"queue_status": closure.queue_status, "reason": closure.reason, "closed_at": closure.closed_at},
+        "checkpoint": None if record.checkpoint is None else record.checkpoint.to_json(),
     }
 
 
@@ -415,6 +454,11 @@ def from_json(data: Any) -> AttemptRecord:
             closed_at=_text(closure_data, "closed_at"),
         )
     )
+    # A record written before checkpoints existed has no such key, and reads as none.
+    checkpoint_data = _section(data, "checkpoint")
+    checkpoint = (
+        None if checkpoint_data is None else check_checkpoint(_text(checkpoint_data, "ref"), _text(checkpoint_data, "commit"))
+    )
     return AttemptRecord(
         slice_id=slice_id,
         attempt_id=attempt_id,
@@ -430,6 +474,7 @@ def from_json(data: Any) -> AttemptRecord:
         closure=closure,
         parent_attempt_id=parent_attempt_id,
         child_id=child_id,
+        checkpoint=checkpoint,
     )
 
 
@@ -662,6 +707,47 @@ def _write_durably(path: Path, text: str, prefix: str) -> None:
         Path(temp_name).unlink(missing_ok=True)
         raise
     _fsync_dir(directory)
+
+
+def make_checkpoint(repo_root: Path, record: AttemptRecord, slice_id: str, environ: Mapping[str, str]) -> Optional[Checkpoint]:
+    """Keep the lane's commits at ``checkpoint_ref(record.run_id, slice_id)``: the head of its worktree, or of its branch.
+
+    None when the lane made no commit since its base, or neither its worktree nor its branch is
+    there any more. Removing the worktree and the branch then loses no commit. Raises
+    ``AttemptRecordError`` when Git refuses the ref.
+    """
+    head = _lane_tip(record, repo_root, environ)
+    if head is None or head == record.base_sha:
+        return None
+    ref = checkpoint_ref(record.run_id, slice_id)
+    made = subprocess.run(
+        ["git", "update-ref", "-m", f"boundroom checkpoint of attempt {record.attempt_id}", ref, head],
+        cwd=repo_root,
+        env=dict(environ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if made.returncode != 0:
+        raise AttemptRecordError(f"git update-ref {ref} {head} failed: {(made.stderr or made.stdout).strip()}")
+    return Checkpoint(ref, head)
+
+
+def _lane_tip(record: AttemptRecord, repo_root: Path, environ: Mapping[str, str]) -> Optional[str]:
+    for cwd, rev in ((record.worktree, "HEAD"), (repo_root, f"{BRANCH_REF_PREFIX}{record.branch}")):
+        if not cwd.is_dir():
+            continue
+        found = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
+            cwd=cwd,
+            env=dict(environ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if found.returncode == 0 and found.stdout.strip():
+            return found.stdout.strip()
+    return None
 
 
 def write_record(lane_root: Path, record: AttemptRecord, *, new: bool = False) -> Path:

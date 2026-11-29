@@ -584,8 +584,12 @@ def test_the_report_block_lists_the_plans_every_childs_verdict_and_a_refusal():
             "head_sha": "h",
             "worktree": "",
             "merge_commit": None,
+            "checkpoint": None,
         }
     ]
+    kept = {"ref": "refs/boundroom/checkpoints/r/P.a", "commit": "c" * 40}
+    failed = lane_plan.ended(lane_plan.started(state_of(child("a")), ["a"]), verdict("a", "failed", checkpoint=kept))
+    assert lane_plan.report(failed, None)["children"][0]["checkpoint"] == kept
     assert lane_plan.report(None, PlanRefusal(("bad",))) == {
         "plans": [],
         "revised": False,

@@ -306,6 +306,43 @@ class RecordJsonTest(unittest.TestCase):
                 lr.from_json(data)
 
 
+class CheckpointTest(unittest.TestCase):
+    """refs/boundroom/checkpoints/<run_id>/<slice_id>, which RA-LANE-009's recovery reads too."""
+
+    def test_the_ref_is_named_by_run_and_slice(self) -> None:
+        self.assertEqual("refs/boundroom/checkpoints/run-1/S1", lr.checkpoint_ref("run-1", "S1"))
+        self.assertEqual("refs/boundroom/checkpoints/run-1/P.lexer", lr.checkpoint_ref("run-1", "P.lexer"))
+        for run_id, slice_id in (("run/1", "S1"), ("run-1", "../S1"), ("", "S1"), ("run-1", "S1.lock")):
+            with self.subTest(run_id=run_id, slice_id=slice_id), self.assertRaises(lr.AttemptRecordError):
+                lr.checkpoint_ref(run_id, slice_id)
+
+    def test_a_record_with_a_checkpoint_survives_a_round_trip_and_writes_ref_and_commit(self) -> None:
+        record = lr.checkpointed(
+            lr.judged(attempt(), HEAD2, "failed", LATER), lr.Checkpoint(lr.checkpoint_ref("run-1", "S1"), HEAD2)
+        )
+        data = lr.to_json(record)
+        self.assertEqual({"ref": "refs/boundroom/checkpoints/run-1/S1", "commit": HEAD2}, data["checkpoint"])
+        self.assertEqual(record, lr.from_json(json.loads(json.dumps(data))))
+        self.assertIsNone(lr.to_json(attempt())["checkpoint"])
+
+    def test_a_record_written_before_checkpoints_reads_as_having_none(self) -> None:
+        data = {key: value for key, value in lr.to_json(attempt()).items() if key != "checkpoint"}
+        self.assertIsNone(lr.from_json(data).checkpoint)
+
+    def test_a_checkpoint_this_module_would_never_write_is_refused(self) -> None:
+        good = lr.to_json(attempt())
+        for checkpoint in (
+            "refs/boundroom/checkpoints/run-1/S1",
+            {"ref": "refs/heads/main", "commit": HEAD2},
+            {"ref": "refs/boundroom/checkpoints/run-1", "commit": HEAD2},
+            {"ref": "refs/boundroom/checkpoints/run-1/S1/x", "commit": HEAD2},
+            {"ref": "refs/boundroom/checkpoints/run-1/S1", "commit": "abc"},
+            {"ref": "refs/boundroom/checkpoints/run-1/S1"},
+        ):
+            with self.subTest(checkpoint=checkpoint), self.assertRaises(lr.AttemptRecordError):
+                lr.from_json({**good, "checkpoint": checkpoint})
+
+
 # ---------------------------------------------------------------------------
 # The reconcile decision
 # ---------------------------------------------------------------------------

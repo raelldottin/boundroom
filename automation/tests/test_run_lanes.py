@@ -93,6 +93,7 @@ def test_a_done_lane_runs_in_its_worktree_lands_on_the_branch_and_is_removed(tmp
         "branch": f"boundroom/lane/{FIRST}/{record.attempt_id}",
         "worktree_kept": False,
         "merge_commit": None,
+        "checkpoint": None,
     }
     # The handoff is where run_next leaves it, in the repository's handoff directory.
     (handoff,) = (repo.root / "automation/handoffs").iterdir()

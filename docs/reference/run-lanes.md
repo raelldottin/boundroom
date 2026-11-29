@@ -51,9 +51,9 @@ One process does the supervising. Every lane's claim, judging, queue writes and 
    - Only then is the branch fast-forwarded to the merge commit. A refused merge never touches the branch, so it is undone by not landing. The scratch worktree is removed either way, and the lane's own worktree is never touched.
    - If anything else moved the branch, such as a person's commit, the slice fails with `supervisor_error`: `run_lanes` merges only onto its own integrations. With one lane the run never moves the branch while a lane runs, so a run of one lane only fast-forwards.
    - Then the queue records `done`, the attempt record is closed, the handoff is copied to the repository's handoff directory, where `run_next` leaves it, and the lane's worktree and branch are removed.
-7. **Any other verdict** is recorded as `run_next` records it, and the lane is kept.
+7. **Any other verdict** is recorded as `run_next` records it, and the lane is kept. Its commits are also kept at a [checkpoint](#checkpoints) first.
 
-Each report about a claimed slice carries a `lane` block naming the attempt, the worktree, its branch, whether the worktree is kept, and `merge_commit`, the merge commit that landed it, or `null`. The decision span's `report_sha256` is the digest of the report without that block.
+Each report about a claimed slice carries a `lane` block naming the attempt, the worktree, its branch, whether the worktree is kept, `merge_commit`, the merge commit that landed it, or `null`, and `checkpoint`, the [checkpoint](#checkpoints) that keeps its commits, or `null`. The decision span's `report_sha256` is the digest of the report without that block.
 
 ## No push from a lane
 
@@ -124,7 +124,7 @@ The parent's decision report gains a `delegation` block: `plans` (the first plan
 | --- | --- | --- |
 | The repository's worktree has a change inside the slice's scope before the run | runs the slice | refuses, exit 2: integration moves the branch |
 | The handoff says `done` but the runner left changes uncommitted | records `done` | fails the slice with `lane_uncommitted_changes`: integration takes commits only |
-| A slice fails | its commits stay on the repository's branch | its commits stay on the lane's branch, in the kept worktree |
+| A slice fails | its commits stay on the repository's branch | its commits stay on the lane's branch, in the kept worktree, and at its [checkpoint](#checkpoints) |
 | The worktree a failed slice ran in | is the repository's | is kept, and blocks the next lane until a person removes it |
 | `HEAD` is detached | runs | refuses, exit 2 |
 | The branch moved while the slice ran | — | merged and validated as above when another lane of the run moved it; the slice fails with `supervisor_error` when anything else did |
@@ -152,6 +152,21 @@ These are optional. A queue without them runs as before, under `run_next` and `r
 | `delegation` | each slice | `{"max_children", "max_lanes", "child_timeout_seconds"}`: the slice's runner may hand `run_lanes` a [lane plan](#lane-plans-delegation-inside-a-slice) of at most `max_children` children (1 to 16, a revision's included), at most `max_lanes` running at once (1 to 8, never above the run's ceiling), each with that timeout. Absent, a lane plan fails the slice with `lane_plan_invalid`. `run_next` refuses the slice, exit 78, and `evaluate_handoff.py` rejects it, exit 1, from its contract at `--base-sha`. Not with `manual_proof`: `run_lanes` refuses that pair, exit 78. |
 
 The handoff gains one optional field, `lane_plan`, which only `run_lanes` reads, for a slice with `delegation`. The handoff schema accepts any object there, so a plan that breaks `lane-plan.schema.json` fails as `lane_plan_invalid`. `run_next`, which runs no plan, judges the handoff of a slice without `delegation` as if it weren't there.
+
+## Checkpoints
+
+Before anything that didn't land can be lost, `run_lanes` keeps its commits at a ref of their own, `refs/boundroom/checkpoints/<run_id>/<slice_id>`, at the head of the lane's worktree. It does that for a lane whose slice ends `failed` or `blocked`, by its handoff, by a gate or under the supervisor (an integration conflict or a failed integration validation included); for a child lane that didn't land, under `<parent>.<child id>`; for each lane an interrupt stops; and for each attempt `--reconcile` doesn't mark `done`. A lane that landed, or made no commit since its base, gets none. The ref and the commit are recorded in the attempt record's `checkpoint` (`{"ref", "commit"}`), in the decision report's `lane.checkpoint`, in a child's entry in `delegation.children`, and in the reconcile report's `checkpoints`. `run_next` makes none: its commits stay on the repository's branch. The run id is the attempt record's `run_id`, and the `checkpoint` blocks name the whole ref.
+
+The ref is an ordinary Git ref, not a branch, so no push sends it by default. With it, a person can remove the kept worktree and its branch, as the refusal to start asks, and lose no commit:
+
+```
+git for-each-ref refs/boundroom/checkpoints/                          # every checkpoint
+git log --oneline <base_sha>..refs/boundroom/checkpoints/<run_id>/<slice_id>   # what the lane committed
+git switch -c resume/<slice_id> refs/boundroom/checkpoints/<run_id>/<slice_id>  # carry on from it
+git update-ref -d refs/boundroom/checkpoints/<run_id>/<slice_id>      # once it is no longer needed
+```
+
+To run the slice again from that work, land it on the branch through a reviewed change, or reset the slice to `queued` and start the next run from a branch that holds it. Nothing removes a checkpoint for you.
 
 ## Recovering from an interrupted run
 

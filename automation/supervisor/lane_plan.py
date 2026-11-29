@@ -459,6 +459,7 @@ class ChildVerdict:
     worktree: str = ""
     merge_commit: Optional[str] = None
     handoff: Optional[Mapping[str, Any]] = None
+    checkpoint: Optional[Mapping[str, str]] = None  # the ref keeping a child's commits when it didn't land
 
     @property
     def done(self) -> bool:
@@ -475,6 +476,7 @@ class ChildVerdict:
             "head_sha": self.head_sha,
             "worktree": self.worktree,
             "merge_commit": self.merge_commit,
+            "checkpoint": None if self.checkpoint is None else dict(self.checkpoint),
         }
 
 

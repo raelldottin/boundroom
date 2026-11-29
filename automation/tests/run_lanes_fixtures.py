@@ -133,6 +133,9 @@ def commit(paths, text="change\n"):
 if behaviour.startswith("exit:"):
     sys.exit(int(behaviour.split(":")[1]))
 # These wait to be stopped. One that isn't fails, rather than going on to a done handoff.
+if behaviour.startswith("commit-signal:"):  # as signal:, after committing docs/<slice id>.md
+    commit(["docs/" + slice_id + ".md"])
+    behaviour = "signal:" + behaviour.split(":", 1)[1]
 if behaviour.startswith("signal:"):
     os.kill(int(behaviour.split(":")[1]), signal.SIGTERM)
     time.sleep(300)
