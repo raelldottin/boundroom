@@ -14,6 +14,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
+import shlex
 import signal
 import time
 from pathlib import Path
@@ -39,6 +41,7 @@ from automation.tests.run_lanes_fixtures import (
 )
 
 A, B, C = "a-slice", "b-slice", "c-slice"
+SKILL = Path(__file__).resolve().parents[2] / "plugins/boundroom/skills/boundroom-run-lanes/SKILL.md"
 MAIN = "refs/heads/main"
 INTERRUPTED = "supervisor_error: The run was interrupted and its runner was stopped."
 
@@ -315,6 +318,39 @@ def test_the_autonomous_budget_limits_how_many_lanes_start(tmp_path, state, monk
     assert [report["decision"] for report in outcome.reports] == ["continue", "stop_for_review"]
     assert outcome.reports[-1]["reason"] == "Consecutive autonomous run limit reached; stop for human review."
     assert "no eligible queued slice" not in outcome.stdout
+
+
+def test_the_skill_documents_a_preview_then_one_run_lanes_command(tmp_path, state, monkeypatch):
+    """The plugin's boundroom-run-lanes skill (RA-LANE-008): its two fenced commands, run as written.
+
+    ``run_lanes_over`` adds ``--report-file`` outside the repository, as the skill tells the run to; the reports come from it.
+    """
+    commands = re.findall(r"```bash\n(.*?)\n```", SKILL.read_text(encoding="utf-8"), re.DOTALL)
+    preview, run = (shlex.split(command) for command in commands)  # exactly two: the preview, then the run
+    assert preview[:2] == run[:2] == ["python3", "automation/supervisor/run_lanes.py"]
+    assert preview[2:] == ["--dry-run"] and run[2:] == []  # no ceiling, budget or board flag of its own
+    repo = lanes_repo(
+        tmp_path,
+        # C starts when A lands and frees the lane; it waits for B, so the lanes end A, B, C.
+        {A: f"await:{B}.session;done", B: f"after:{A}=done;done", C: f"after:{B}=done;done"},
+        at(A, 10, "docs/a/"),
+        at(B, 20, "docs/b/"),
+        at(C, 30, "docs/a/"),
+    )
+    queue_before, head_before = repo.queue.read_bytes(), repo.head()
+
+    dry = run_lanes_over(repo, preview[2:], monkeypatch)
+    assert dry.exit_code == 0, dry.stderr
+    assert f"lanes: ceiling 2; would start {A}, {B}\nlanes: held {C} (overlap by {A})\n" in dry.stderr
+    assert (repo.queue.read_bytes(), repo.head()) == (queue_before, head_before)
+
+    outcome = run_lanes_over(repo, run[2:], monkeypatch)
+    assert outcome.exit_code == 0, outcome.stderr
+    assert repo.statuses() == {A: "done", B: "done", C: "done"}
+    # What the skill reports, per lane: the fast-forward has no merge commit, the merges name theirs.
+    landed = [(r["slice_id"], r["queue_status"], r["lane"]["merge_commit"] is not None) for r in outcome.reports]
+    assert landed == [(A, "done", False), (B, "done", True), (C, "done", True)]
+    assert not any(report["lane"]["worktree_kept"] for report in outcome.reports)
 
 
 def test_a_ceiling_flag_lowers_a_queue_that_allows_several_lanes_to_one(tmp_path, state, monkeypatch):

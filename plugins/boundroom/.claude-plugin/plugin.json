@@ -1,7 +1,7 @@
 {
   "name": "boundroom",
   "version": "0.5.3",
-  "description": "Drive a repository's synced Boundroom supervisor: see what is next, run exactly one slice, evaluate a handoff, and sync a consumer through a pull request.",
+  "description": "Drive a repository's synced Boundroom supervisor: see what is next, run exactly one slice or one supervised run of lanes, evaluate a handoff, and sync a consumer through a pull request.",
   "author": {
     "name": "Raell Dottin",
     "url": "https://github.com/raelldottin"

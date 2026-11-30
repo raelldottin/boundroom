@@ -11,6 +11,8 @@ python automation/supervisor/run_lanes.py --queue automation/queue/slices.json -
 python automation/supervisor/run_lanes.py --queue automation/queue/slices.json --reconcile
 ```
 
+The plugin's `boundroom-run-lanes` skill runs it this way from a harness: a `--dry-run` preview, then one run at the queue's own ceiling, then a report, and it stops. The [workflow guide](../workflows/boundroom.md#running-lanes-from-a-dynamic-workflow) shows a dynamic workflow calling it as one step.
+
 ## Flags
 
 `run_lanes` takes every `run_next` flag, with the same meaning, and two more. The [settings reference](settings.md) lists them all.

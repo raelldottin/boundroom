@@ -296,6 +296,100 @@ The summary keeps two sources apart. The handoff holds the agent's own claims, a
 
 The summary ends with a safe next action taken from the report, such as a person reviewing and approving, fixing a named failing validation, or "no action: queue stop". It never says to run the next slice. The tool reads its two inputs and nothing else. It changes no file, runs no subprocess, escapes terminal control characters in agent-written text, and truncates long lists with a count. An unreadable or malformed input exits with status 2.
 
+## Running Lanes from a Dynamic Workflow
+
+`automation/supervisor/run_lanes.py` runs queued slices each in its own Git worktree, a lane, and several at once when the queue's `policy.max_lanes` allows it ([reference](https://github.com/raelldottin/boundroom/blob/main/docs/reference/run-lanes.md), [SPEC-014](https://github.com/raelldottin/boundroom/blob/main/docs/architecture/supervised-lanes.md)). A dynamic workflow, such as a Claude Code Workflow script, a Hermes delegation or a plain script, calls it as **one step** and reads what it reports. The plugin's `boundroom-run-lanes` skill is that step for a person in a harness: it previews the run, runs `run_lanes` once, reports, and stops.
+
+The workflow doesn't pick slices or start runners. `run_lanes` admits the slices, starts a fresh runner for each lane, judges each one with the same gates as `run_next`, and integrates the ones that pass. The workflow's part is to start it once and read its output:
+
+- `run_lanes --dry-run` prints `lanes:` lines on stderr: the ceiling, the slices it would start first, each slice it holds and why, and the worst-case session time of those first slices. It launches no agent and changes nothing.
+- One `run_lanes` run starts slices until nothing is left to start: at most `max_lanes` at a time, and at most the queue's `consecutive_autonomous_limit` in total, child lanes included. `--single-slice` makes it one.
+- `run_lanes` prints one decision report per lane on stdout, in the shape `run_next` prints, in the order the lanes ended, mixed with the runners' own output. With `--report-file <file outside the repository>` it also appends each one to that file as a JSON line, so use a new file for each run. A report's `lane` block gives `merge_commit` (`null` for a fast-forward), `worktree_kept` and the `worktree`. A report about a slice refused before its claim has no `lane` block.
+- The exit code is the first lane's that stopped the run with a code other than 0, or 0. [Exit codes](https://github.com/raelldottin/boundroom/blob/main/docs/reference/exit-codes.md#automationsupervisorrun_lanespy) lists the refusals.
+
+### A Claude Code Workflow recipe
+
+A Claude Code Workflow script orchestrates subagents and has no shell of its own, so one subagent runs the commands and returns the reports as structured data. The script takes the report file's path through `args`, because a script can't make a temporary file. Pass a path outside the repository that doesn't exist yet. A run can outlast a command timeout, and a timeout that kills `run_lanes` records every running lane's slice `failed`, so the subagent runs it as a background command and waits for it to end:
+
+```js
+export const meta = {
+  name: 'boundroom-lanes',
+  description: "Run this repository's Boundroom lane controller once and summarise its decision reports",
+  phases: [{ title: 'Run lanes' }, { title: 'Explain failures' }],
+}
+
+const RUN = {
+  type: 'object',
+  properties: {
+    ran: { type: 'boolean' },
+    exit_code: { type: ['integer', 'null'] },
+    preview: { type: 'array', items: { type: 'string' } },
+    stops: { type: 'array', items: { type: 'string' } },
+    lanes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          slice_id: { type: 'string' },
+          decision: { type: 'string' },
+          queue_status: { type: 'string' },
+          reason: { type: ['string', 'null'] },
+          merge_commit: { type: ['string', 'null'] },
+          worktree: { type: ['string', 'null'] },
+          worktree_kept: { type: ['boolean', 'null'] },
+        },
+        required: ['slice_id', 'decision', 'queue_status'],
+      },
+    },
+  },
+  required: ['ran', 'exit_code', 'preview', 'stops', 'lanes'],
+}
+
+// A plain absolute path only, so it can go on a command line unquoted.
+if (!args || !/^\/[A-Za-z0-9._\/-]+$/.test(args.reportFile || '')) {
+  return 'pass args.reportFile: an absolute path outside the repository that does not exist yet'
+}
+
+phase('Run lanes')
+const run = await agent(
+  'From the repository root, run `python3 automation/supervisor/run_lanes.py --dry-run` and keep its `lanes:` lines ' +
+  'and its exit code. If it exits 0 and would start a slice, and ' + args.reportFile + ' does not exist, run ' +
+  '`python3 automation/supervisor/run_lanes.py --report-file ' + args.reportFile + '` once, as a background command; ' +
+  'if the file exists, do not run it, and add "report file exists" to the `stop:` lines. ' +
+  'Do not return until that command has exited: wait for the notice that it ended. Add no other flag, edit nothing, ' +
+  'and run nothing else. Return `ran` (whether the run started), the exit code of the run, or of the dry run when ' +
+  'the run did not start (null when neither ran), the `lanes:` lines, every `stop:` line, and one entry per line of ' +
+  'the report file, with null for a field a report lacks.',
+  { schema: RUN },
+)
+if (!run) return 'run_lanes did not report'
+
+phase('Explain failures')
+const kept = run.lanes.filter(lane => lane.worktree_kept === true)
+const notes = await pipeline(kept, lane => agent(
+  'Read-only: explain for a person why slice ' + lane.slice_id + ' ended ' + lane.queue_status + ': ' + lane.reason +
+  ' Its kept worktree is ' + lane.worktree + '. Change nothing there, and do not remove it.',
+))
+return { ...run, notes }
+```
+
+The second phase only explains. A person decides what happens to a kept worktree, and whether to run again.
+
+Don't resume this workflow after an interruption. A resumed workflow runs again any step that hadn't finished, and the "Run lanes" step would then start a second `run_lanes`. Stopping the workflow can also stop the subagent's command, which stops every running lane. Instead, check the queue with the `boundroom-status` skill and `run_lanes --reconcile --dry-run`, and ask a person.
+
+### What the workflow must not do
+
+These are rules for whoever writes the workflow. `run_lanes` and the supervisor's gates are what enforce the run: the ceiling it won't raise, the run lock, admission, every lane's scope, file budget, handoff and validation checks, and the integration validations at each merge commit.
+
+- **Pick slices.** Name no slice to run, reorder nothing, and don't edit the queue. Admission is the supervisor's.
+- **Start runners.** Don't give a subagent a slice's work, in a worktree or anywhere else. `run_lanes` starts every lane's runner, and only its runners' work is judged and lands.
+- **Raise the ceiling or the budget.** Pass `--max-lanes` only to lower the queue's `max_lanes` when the person asked, and never `--autonomous-limit`. Raising `max_lanes`, naming `integration_validations` or giving a slice `delegation` is a reviewed change to the queue, made by a person, because more lanes are more agent sessions.
+- **Self-chain.** Call `run_lanes` once per workflow run. Don't loop on it, start it again when it returns, or run `run_next` after it. Run `--reconcile`, which changes the queue, only after a person says yes.
+- **Push or merge.** The lanes land on the repository's own branch, which reaches `main` the way that repository's changes always do: in Boundroom, a pull request with required checks and a person's approval.
+- **Run on a schedule.** Running the workflow or `run_lanes` on a schedule, in a loop or from CI is a schedule, and a schedule needs a person's approval.
+
+A lane's runner may use its own sub-agents, such as a Claude Code Workflow, inside its lane: that is agent-native delegation, bound by the lane's scope and gates. `run_next` and `run_lanes` refuse to start when `BOUNDROOM_SUPERVISOR_SLICE_ID` is set, as the runner wrapper `run_agent.sh` sets it for the runner it launches, or when another run holds the run lock. That is a check, not a guarantee: the rule that only the supervisor admits the next slice still holds as a rule.
+
 ## Clean GitHub Stop Contract
 
 Reusable automation assumes every task ends with a clean GitHub stop across all touched repositories. A clean stop requires:
