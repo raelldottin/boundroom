@@ -287,7 +287,7 @@ The classifier is intentionally small. It exists to make ownership legible, not 
 
 ## Historical Handoff Evaluation
 
-`automation/supervisor/evaluate_handoff.py` closes a slice whose implementation already landed, without launching another agent. It recomputes the changed files from `git diff base..head` itself, refuses any path outside the slice's `allowed_paths` as they stood at `--base-sha`, enforces `max_files_changed`, replays the supervisor-owned validations in a detached worktree at `--head-sha`, and owns the `queued` -> `done` transition.
+`automation/supervisor/evaluate_handoff.py` closes a slice whose implementation already landed, without launching another agent. It accepts only a handoff that reports `done`, and rejects a `blocked` or `failed` one with that status, as `run_next.py` does. It recomputes the changed files from `git diff base..head` itself, refuses any path outside the slice's `allowed_paths` as they stood at `--base-sha`, enforces `max_files_changed`, replays the supervisor-owned validations in a detached worktree at `--head-sha`, and owns the `queued` -> `done` transition.
 
 ```bash
 python3 automation/supervisor/evaluate_handoff.py \

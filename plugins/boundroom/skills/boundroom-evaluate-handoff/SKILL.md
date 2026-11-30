@@ -18,7 +18,7 @@ This skill runs the evaluator in the supervisor copy that `Tools/boundroom-sync.
    - the commit that holds the verified work (head).
 
    Use full commit SHAs, not branch names. If any of these is unclear, ask.
-3. Check the slice in `automation/queue/slices.json`. The evaluator accepts only a slice whose status is `queued`, and only if the slice was already in the queue at the base commit. It rejects a `done` slice, and a slice with no contract at the base. If either applies, say so and stop. Don't edit the queue to get past it.
+3. Check the slice in `automation/queue/slices.json`. The evaluator accepts only a slice whose status is `queued`, and only if the slice was already in the queue at the base commit. It rejects a `done` slice, and a slice with no contract at the base. If either applies, say so and stop. Don't edit the queue to get past it. It also accepts only a handoff whose `status` is `done`: a `blocked` or `failed` handoff is rejected, with that status as the report's `queue_status`.
 
 ## The command
 

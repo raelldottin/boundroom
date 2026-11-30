@@ -35,7 +35,7 @@ from typing import Any, Optional, cast
 
 import pytest
 
-from automation.supervisor import evaluate_handoff, lane_recovery, lane_workspace, runner_profile
+from automation.supervisor import evaluate_handoff, lane_recovery, lane_workspace, policy, runner_profile
 from automation.supervisor.policy import ValidationReplayResult
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -221,9 +221,11 @@ def checked_report(result: Result) -> dict[str, Any]:
     return report
 
 
-def assert_rejected(result: Result, reason: str, *, missing_proof_level: bool = False) -> dict[str, Any]:
+def assert_rejected(
+    result: Result, reason: str, *, missing_proof_level: bool = False, queue_status: str = "failed"
+) -> dict[str, Any]:
     report = checked_report(result)
-    assert (result.code, report["decision"], report["queue_status"]) == (1, "reject", "failed"), report["reason"]
+    assert (result.code, report["decision"], report["queue_status"]) == (1, "reject", queue_status), report["reason"]
     assert reason in report["reason"]
     assert report["missing_proof_level"] is missing_proof_level
     return report
@@ -306,6 +308,16 @@ class TestGates:
     def test_a_handoff_declaring_dirty_paths_outside_scope_is_rejected(self, repo, heads, tmp_path):
         document = handoff(heads["one"], dirty_paths_outside_scope=["README.md"])
         assert_rejected(run(repo, tmp_path / "h.json", document, heads["one"]), "dirty paths outside slice scope")
+
+    # The handoff's own status: only done can be accepted, as run_next records it (policy.evaluate_completion).
+
+    @pytest.mark.parametrize("status", ["blocked", "failed"])
+    def test_a_handoff_that_reports_it_did_not_finish_is_rejected_with_its_own_status(self, repo, heads, tmp_path, status):
+        # Everything else about this handoff passes: the same document with status done is accepted below.
+        result = run(repo, tmp_path / "h.json", handoff(heads["one"], status=status), heads["one"])
+        report = assert_rejected(result, f"Slice reported {status} status.", queue_status=status)
+        assert (report["changed_files"], report["supervisor_validation_replays"]) == ([], [])
+        assert repo.queue_status() == "queued"
 
     # The commits.
 
@@ -438,6 +450,16 @@ class TestExitCodes:
         before = (repo.path / QUEUE).read_bytes()
         document = handoff(head, files_touched=["README.md"])
         report = assert_rejected(run(repo, tmp_path / "h.json", document, head, dry_run=False), "outside allowed_paths")
+        assert report["dry_run"] is False
+        assert (repo.path / QUEUE).read_bytes() == before
+
+    def test_a_handoff_that_reports_it_did_not_finish_leaves_the_queue_as_it_was(self, tmp_path):
+        # Before the fix, this handoff passed every gate and its slice was marked done.
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        before = (repo.path / QUEUE).read_bytes()
+        result = run(repo, tmp_path / "h.json", handoff(head, status="blocked"), head, dry_run=False)
+        report = assert_rejected(result, "Slice reported blocked status.", queue_status="blocked")
         assert report["dry_run"] is False
         assert (repo.path / QUEUE).read_bytes() == before
 
@@ -724,11 +746,11 @@ NO_DETAILS = {
 }
 
 
-def rejected(f: Facts, reason: str, **details: Any) -> None:
-    """decide() rejects *f* with exactly *reason* and *details*, and echoes the request."""
+def rejected(f: Facts, reason: str, *, queue_status: str = "failed", **details: Any) -> None:
+    """decide() rejects *f* with exactly *reason*, *queue_status* and *details*, and echoes the request."""
     assert decided(f) == {
         "slice_id": f.slice_id,
-        "queue_status": "failed",
+        "queue_status": queue_status,
         "decision": "reject",
         "reason": reason,
         **NO_DETAILS,
@@ -807,6 +829,11 @@ class TestDecideRejects:
 
     def test_a_handoff_for_another_slice(self):
         rejected(facts(handoff_fields={"slice_id": "S-2"}), "Handoff slice_id 'S-2' does not match --slice-id 'S-1'.")
+
+    @pytest.mark.parametrize("status", ["blocked", "failed"])
+    def test_a_handoff_that_reports_it_did_not_finish(self, status):
+        # The handoff's status names the queue status, as policy.evaluate_completion records it for run_next.
+        rejected(facts(handoff_fields={"status": status}), f"Slice reported {status} status.", queue_status=status)
 
     def test_a_handoff_without_a_verified_commit(self):
         f = facts()
@@ -1102,6 +1129,7 @@ GATES: list[tuple[str, Callable[[Facts], Facts], str]] = [
     ("slice", _set(slice_id="S-9"), "Slice 'S-9' not found"),
     ("status", lambda f: replace(f, queue={**f.queue, "slices": [contract(status="done")]}), "Slice status is"),
     ("handoff slice", _handoff(slice_id="S-2"), "Handoff slice_id"),
+    ("handoff status", _handoff(status="blocked"), "Slice reported blocked status."),
     ("verified declared", _handoff(verified_commit_sha=""), "Handoff does not declare"),
     ("clean", _handoff(repo_clean_status="dirty"), "Handoff repo_clean_status"),
     ("dirty paths", _handoff(dirty_paths_outside_scope=["README.md"]), "Handoff declares dirty paths"),
@@ -1119,6 +1147,7 @@ GATES: list[tuple[str, Callable[[Facts], Facts], str]] = [
     ("proofs", _set(proofs=(["screenshot"], True)), "Required manual proof"),
 ]
 ADJACENT = list(zip(GATES, GATES[1:]))
+AFTER_STATUS = GATES[[gate[0] for gate in GATES].index("handoff status") + 1 :]
 
 
 class TestDecideGateOrder:
@@ -1133,6 +1162,56 @@ class TestDecideGateOrder:
     def test_a_gate_decides_before_the_next(self, earlier, later):
         report = decided(earlier[1](later[1](facts())))
         assert report["reason"].startswith(earlier[2]), report["reason"]
+
+    @pytest.mark.parametrize("status", ["blocked", "failed"])
+    @pytest.mark.parametrize(("name", "trip", "reason"), AFTER_STATUS, ids=[gate[0] for gate in AFTER_STATUS])
+    def test_a_handoff_that_did_not_finish_keeps_its_status_whatever_else_fails(self, status, name, trip, reason):
+        # run_next judges the handoff's status before its work, so a blocked handoff that also strays out
+        # of scope is blocked, not failed (policy.evaluate_completion). Here too.
+        rejected(_handoff(status=status)(trip(facts())), f"Slice reported {status} status.", queue_status=status)
+
+
+def run_next_queue_status(f: Facts) -> str:
+    """The queue status run_next and run_lanes record for the same handoff and work, through
+    ``policy.evaluate_completion``: the slice as run_next's claim leaves it, the diff as the run's commits,
+    the same replays, and no proof file to look at."""
+    claimed = {**cast(dict[str, Any], f.base_slice), "status": "in_progress"}
+    return policy.evaluate_completion(
+        queue_data={**f.queue, "slices": [claimed]},
+        slice_record=claimed,
+        handoff=f.handoff,
+        dirty_paths_before_run=[],
+        dirty_paths_after_run=[],
+        completed_autonomous_runs=0,
+        run_limit=1,
+        validation_replays=cast(list[ValidationReplayResult], f.replays),
+        post_run_commit_sha=f.head_sha,
+        committed_paths=cast(list[str], f.changed_files),
+        handoff_path=f.handoff_relative,
+        handoff_commit_parent=cast(Optional[str], f.handoff_commit_parent),
+        proof_facts={},
+    ).queue_status
+
+
+# The same work, judged by both evaluators: what it changed and what its handoff claims.
+WORK: list[tuple[str, Callable[[Facts], Facts]]] = [
+    ("passing work", _set()),
+    ("a path outside scope", _more_changed("README.md")),
+    ("a validation not passed", _handoff(validations_passed=[])),
+    ("too many files", _more_changed("docs/b.md", "docs/c.md")),
+]
+
+
+class TestParityWithRunNext:
+    """evaluate_handoff reaches the queue status run_next would record for the same handoff: the handoff's
+    own blocked or failed, whatever its work, and done only for a done handoff whose work passes."""
+
+    @pytest.mark.parametrize("status", ["done", "blocked", "failed"])
+    @pytest.mark.parametrize(("work", "change"), WORK, ids=[work for work, _ in WORK])
+    def test_both_evaluators_reach_the_same_queue_status(self, status, work, change):
+        f = _handoff(status=status)(change(facts()))
+        expected = status if status != "done" else ("done" if work == "passing work" else "failed")
+        assert (decided(f)["queue_status"], run_next_queue_status(f)) == (expected, expected)
 
 
 ALL_UNKNOWN: dict[str, Any] = {stage.value: UNKNOWN for stage in Stage}

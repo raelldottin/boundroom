@@ -299,6 +299,13 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
     if handoff["slice_id"] != f.slice_id:
         return _fail(f, f"Handoff slice_id '{handoff['slice_id']}' does not match --slice-id '{f.slice_id}'.")
 
+    # Only a handoff that reports done can be accepted. A blocked or failed one is judged by its own
+    # status before its work, as policy.evaluate_completion judges it for run_next and run_lanes, so it
+    # keeps that status whatever else would fail. The schema allows no other status; any would be failed.
+    status = handoff["status"]
+    if status != "done":
+        return _fail(f, f"Slice reported {status} status.", queue_status="blocked" if status == "blocked" else "failed")
+
     # The handoff must name the commit it verified; which commits it may name is checked
     # below, once the SHAs are known to exist.
     verified_sha = handoff.get("verified_commit_sha", "")
@@ -443,6 +450,7 @@ def _fail(
     reason: str,
     changed_files: Optional[list[str]] = None,
     *,
+    queue_status: str = "failed",
     out_of_scope_files: Optional[list[str]] = None,
     files_touched_outside_scope: Optional[list[str]] = None,
     required_validation_failures: Optional[list[str]] = None,
@@ -453,7 +461,7 @@ def _fail(
     """A reject. Its ``changed_file_count`` counts the diff, not the budget's count."""
     return EvaluationReport(
         slice_id=f.slice_id,
-        queue_status="failed",
+        queue_status=queue_status,
         decision="reject",
         reason=reason,
         changed_files=changed_files or [],
