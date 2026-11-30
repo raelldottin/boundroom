@@ -31,6 +31,15 @@ class CodeqlWorkflowTests(unittest.TestCase):
         pins = set(re.findall(r"uses: github/codeql-action/(?:init|analyze)@([0-9a-f]{40}) # (v\S+)", self.text))
         self.assertEqual(1, len(pins), pins)
 
+    def test_dependabot_bumps_init_and_analyze_in_one_pull_request(self) -> None:
+        """Bumped one at a time, each pull request fails the test above, so they are grouped."""
+        config = (REPO_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+        actions = config.split("package-ecosystem: github-actions", 1)[1].split("package-ecosystem:", 1)[0]
+        group = re.search(r"\n    groups:\n      codeql-action:\n        patterns:\n((?:          - .+\n)+)", actions)
+        self.assertIsNotNone(group, "the github-actions updates have no codeql-action group")
+        assert group is not None
+        self.assertIn('          - "github/codeql-action*"\n', group.group(1))
+
     def test_only_the_analyze_job_can_write_security_events(self) -> None:
         top = self.text.split("\njobs:\n", 1)[0]
         self.assertIn("permissions:\n  contents: read\n", top)
