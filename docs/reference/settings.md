@@ -40,6 +40,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `dry_run` | advanced | `false` | `--dry-run` |  |  | Decide without launching an agent or changing the queue. |
 | `reconcile` | advanced | `false` | `--reconcile` |  |  | Resolve the slices an interrupted run_lanes left in progress, from its attempt records, and run nothing. |
 | `recover` | advanced | `false` | `--recover` |  |  | Recover what a killed run_lanes left: keep each lane's work at a checkpoint ref, put slices that never landed back in the queue, remove the lanes' worktrees, and run nothing. |
+| `keep_proof_files` | advanced | `false` | `--keep-proof-files` |  |  | Keep the proof files a landed lane made and didn't commit, beside its handoff, instead of removing them with its worktree once the final check has read them; kept only where no later run sees them as a change. |
 
 ## Policy
 
@@ -54,7 +55,6 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `lower_max_lanes` | security |  | `--max-lanes` |  |  | Lowers the queue's max_lanes for one run_lanes run; a value above it is refused. |
 | `lane_setup` | security |  |  |  | `queue.policy.lane_setup, overlay.policy.lane_setup (any)` | Commands run_lanes runs in a fresh lane worktree before its runner starts, outside the runner's sandbox. |
 | `integration_validations` | advanced |  |  |  | `queue.policy.integration_validations, overlay.policy.integration_validations (any)` | Commands run_lanes runs at a lane's merge commit before its slice is marked done; required when max_lanes is above 1. |
-| `keep_proof_files` | advanced | `false` | `--keep-proof-files` |  |  | Keep the proof files a landed lane made and didn't commit, beside its handoff, instead of removing them with its worktree once the final check has read them; kept only where no later run sees them as a change. |
 
 ## Sync
 

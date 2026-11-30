@@ -401,7 +401,7 @@ SETTINGS: tuple[Setting, ...] = (
     ),
     Setting(
         "keep_proof_files",
-        "policy",
+        "work source",
         "advanced",
         "Keep the proof files a landed lane made and didn't commit, beside its handoff, instead of removing them with "
         "its worktree once the final check has read them; kept only where no later run sees them as a change.",

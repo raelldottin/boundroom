@@ -151,13 +151,14 @@ def options(parser) -> set[str]:
 
 
 def test_run_lanes_takes_every_run_next_flag_and_the_lane_flags():
-    assert options(run_lanes.build_parser()) == options(run_next.build_parser()) | {"--max-lanes", "--reconcile", "--recover"}
+    lane_flags = {"--max-lanes", "--reconcile", "--recover", "--keep-proof-files"}
+    assert options(run_lanes.build_parser()) == options(run_next.build_parser()) | lane_flags
 
 
 def test_run_nexts_command_line_is_unchanged():
-    assert not {"--max-lanes", "--reconcile", "--recover"} & options(run_next.build_parser())
+    assert not {"--max-lanes", "--reconcile", "--recover", "--keep-proof-files"} & options(run_next.build_parser())
     defaults = run_lanes.parse_args([])
-    assert defaults.max_lanes is None and defaults.reconcile is False
+    assert defaults.max_lanes is None and defaults.reconcile is False and defaults.keep_proof_files is False
 
 
 def test_run_nexts_own_workspace_changes_nothing(tmp_path):

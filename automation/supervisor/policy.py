@@ -788,7 +788,8 @@ def run_resets(changes: Sequence[QueueChange]) -> tuple[str, ...]:
       queued or in progress before or after the change, the running slice included;
     - changes, adds or removes a slice that such a slice depends on, by its entry before or after the change;
     - changes the queue's ``version`` or ``policy``;
-    - changes the slices' order, which breaks ties between slices of one priority;
+    - adds or removes any slice, or changes the slices' order: order breaks ties between slices of
+      one priority, and a slice's place decides which earlier handoff the next prompt quotes;
     - leaves no valid queue: not JSON, or not valid against the schema or the integrity rules, which
       the run's next read would refuse.
 
@@ -818,6 +819,10 @@ def run_resets(changes: Sequence[QueueChange]) -> tuple[str, ...]:
             was, now = entries_before.get(slice_id), entries_after.get(slice_id)
             if was != now:
                 resets.append(f"slice {slice_id} {'added' if was is None else 'removed' if now is None else 'changed'}")
+        # Any slice added or removed: the next slice's prompt quotes the handoff of the slice before it in the queue
+        # (build_context.find_previous_handoff), so even a done slice's place in the queue steers what a runner reads.
+        for slice_id in sorted((set(entries_before) ^ set(entries_after)) - needed):
+            resets.append(f"slice {slice_id} {'added' if slice_id in entries_after else 'removed'}")
         kept = [slice_id for slice_id in _slice_ids(before) if slice_id in entries_after]
         if kept != [slice_id for slice_id in _slice_ids(after) if slice_id in entries_before]:
             resets.append("the slices' order changed")

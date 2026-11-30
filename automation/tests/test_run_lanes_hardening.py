@@ -229,15 +229,19 @@ def test_the_push_guard_refuses_a_git_older_than_2_46_or_one_it_cannot_read(outp
     assert "package manager" in refusal and "mise" in refusal
 
 
-def old_git(tmp_path: Path, monkeypatch, version: str = "2.45.2") -> None:
-    """Put a ``git`` first on PATH that reports *version* and runs the real Git for everything else."""
+def old_git(tmp_path: Path, monkeypatch, version: str = "2.45.2", *, after: int = 0) -> None:
+    """Put a ``git`` first on PATH that reports *version*, after *after* answers of 2.54.0, and runs the real Git otherwise."""
     real = shutil.which("git")
     assert real is not None
     directory = tmp_path / "old-git"
     directory.mkdir()
     script = directory / "git"
+    count = shlex.quote(str(directory / "count"))
     script.write_text(
-        f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "git version {version}"; exit 0; fi\nexec {shlex.quote(real)} "$@"\n',
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
+        f"  echo x >> {count}\n"
+        f'  if [ "$(wc -l < {count})" -le {after} ]; then echo "git version 2.54.0"; else echo "git version {version}"; fi\n'
+        f'  exit 0\nfi\nexec {shlex.quote(real)} "$@"\n',
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -266,6 +270,21 @@ def test_run_next_s_runner_still_starts_on_git_older_than_2_46(tmp_path, state, 
 
     assert outcome.exit_code == 0, outcome.stderr
     assert repo.statuses() == {A: "done"}
+
+
+def test_a_git_that_turns_old_after_the_start_check_fails_the_slice_and_starts_no_runner(tmp_path, state, monkeypatch):
+    # The start check sees 2.54.0; the lane runner's own check then sees 2.45.2. The slice fails under the supervisor,
+    # recorded in the queue and its attempt record, instead of the run stopping with the slice left in progress.
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={})
+    old_git(tmp_path, monkeypatch, after=1)
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    assert outcome.exit_code == 2, outcome.stderr
+    assert repo.statuses() == {A: "failed"}
+    (report,) = outcome.reports
+    assert report["reason"].startswith("Supervisor error while running slice: a lane's push guard needs Git 2.46 or later")
+    assert report["lane"]["worktree_kept"] is True
+    assert outcome.snapshots == {}  # no runner started
 
 
 def test_no_lane_runner_starts_on_git_older_than_2_46_whoever_starts_it(tmp_path, state, monkeypatch):

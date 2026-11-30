@@ -110,6 +110,8 @@ class JsonQueue:
         self.lane_slice_ids = lane_slice_ids
         self.seen: Optional[bytes] = None  # the file as this store last wrote it, or last found it changed
         self.changes: list[policy.QueueChange] = []  # every change someone else made to it, in order
+        self.reviewed = 0  # how many of them ``resets`` has reviewed
+        self.reset_by: list[str] = []  # what those changes did that resets the run, in order
 
     def load(self) -> dict:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
@@ -139,6 +141,16 @@ class JsonQueue:
         """The changes someone else made to the queue file since *mark*, the latest included."""
         self._notice()
         return self.changes[mark:]
+
+    def resets(self) -> tuple[str, ...]:
+        """What the changes someone else made to the queue file this run did that resets the run (``policy.run_resets``).
+
+        Changes are only ever appended, so each is reviewed once, however often the run asks.
+        """
+        changes = self.changes_since(self.reviewed)
+        self.reviewed += len(changes)
+        self.reset_by += policy.run_resets(changes)
+        return tuple(dict.fromkeys(self.reset_by))
 
     def own_paths(self) -> list[Path]:
         """The files this store writes: the queue file, once it has written it."""
@@ -215,6 +227,10 @@ class KanbanQueue:
     def changes_since(self, mark: int) -> list[policy.QueueChange]:
         """The board records each change itself, under its claims; there is no file for someone else to edit."""
         return []
+
+    def resets(self) -> tuple[str, ...]:
+        """Nothing resets a run from outside: the board has no file for someone else to edit."""
+        return ()
 
     def own_paths(self) -> list[Path]:
         """The board isn't in the repository, so nothing this store writes is."""
@@ -884,7 +900,7 @@ def queue_reset(store: JsonQueue | KanbanQueue) -> Optional[str]:
     A change that doesn't, such as a note on a done slice, lets the run go on (``policy.run_resets``,
     owner decision on #323, 2026-11-30).
     """
-    resets = policy.run_resets(store.changes_since(0))
+    resets = store.resets()
     return f"{QUEUE_CHANGED} What changed: {'; '.join(resets)}." if resets else None
 
 

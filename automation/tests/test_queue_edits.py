@@ -122,55 +122,52 @@ E = "e-slice"
 SETTLED = queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done"))
 
 
-def settled(*slices: dict[str, Any], **policy_fields: Any) -> dict[str, Any]:
-    return queue(*slices, **policy_fields)
-
-
 @pytest.mark.parametrize(
     ("after", "resets"),
     [
         (SETTLED, ()),
         # Nothing the run could still select, nor anything such a slice depends on: the run goes on.
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="a person's note")), ()),
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "failed")), ()),
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry("old", "done")), ()),
-        (settled(RUNNING, entry(D, "done"), entry(B)), ()),
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="a person's note")), ()),
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "failed")), ()),
         (
-            settled(RUNNING, entry(D, "done"), entry(B), entry(E, "blocked", entry_condition="later")),
+            queue(RUNNING, entry(D, "done"), entry(B), entry(E, "blocked", entry_condition="later")),
             (),
         ),
+        # Any slice added or removed, settled or not: its place decides which handoff the next prompt quotes.
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry("old", "done")), ("slice old added",)),
+        (queue(RUNNING, entry(D, "done"), entry(B)), ("slice e-slice removed",)),
         # A slice the run could still select, before or after the change: the run resets.
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry("new")), ("slice new added",)),
-        (settled(RUNNING, entry(D, "done"), entry(B, notes="later"), entry(E, "done")), ("slice b-slice changed",)),
-        (settled(RUNNING, entry(D, "done"), entry(B, priority=0), entry(E, "done")), ("slice b-slice changed",)),
-        (settled(RUNNING, entry(D, "done"), entry(E, "done")), ("slice b-slice removed",)),
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "queued")), ("slice e-slice changed",)),
-        (settled(RUNNING, entry(D, "done"), entry(B, "done"), entry(E, "done")), ("slice b-slice changed",)),
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry("new")), ("slice new added",)),
+        (queue(RUNNING, entry(D, "done"), entry(B, notes="later"), entry(E, "done")), ("slice b-slice changed",)),
+        (queue(RUNNING, entry(D, "done"), entry(B, priority=0), entry(E, "done")), ("slice b-slice changed",)),
+        (queue(RUNNING, entry(D, "done"), entry(E, "done")), ("slice b-slice removed",)),
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "queued")), ("slice e-slice changed",)),
+        (queue(RUNNING, entry(D, "done"), entry(B, "done"), entry(E, "done")), ("slice b-slice changed",)),
         (
-            settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry("lane", "in_progress")),
+            queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry("lane", "in_progress")),
             ("slice lane added",),
         ),
         # A slice a selectable slice depends on, by its entry before or after the change.
-        (settled(RUNNING, entry(D, "done", notes="a person's note"), entry(B), entry(E, "done")), ("slice d-slice changed",)),
-        (settled(RUNNING, entry(D, "done"), entry(B, depends_on=[E]), entry(E, "done")), ("slice b-slice changed",)),
+        (queue(RUNNING, entry(D, "done", notes="a person's note"), entry(B), entry(E, "done")), ("slice d-slice changed",)),
+        (queue(RUNNING, entry(D, "done"), entry(B, depends_on=[E]), entry(E, "done")), ("slice b-slice changed",)),
         (
-            settled(RUNNING, entry(D, "done"), entry(B, depends_on=[E]), entry(E, "done", notes="x")),
+            queue(RUNNING, entry(D, "done"), entry(B, depends_on=[E]), entry(E, "done", notes="x")),
             ("slice b-slice changed", "slice e-slice changed"),
         ),
         # The running slice's own entry, the version and the policy, which also fail the slice.
         (
-            settled(entry(A, "in_progress", depends_on=[D], notes="x"), entry(D, "done"), entry(B), entry(E, "done")),
+            queue(entry(A, "in_progress", depends_on=[D], notes="x"), entry(D, "done"), entry(B), entry(E, "done")),
             ("slice a-slice changed",),
         ),
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), max_lanes=2), ("the queue's policy",)),
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), max_lanes=2), ("the queue's policy",)),
         (dict(SETTLED, version=2), ("the queue's version",)),
         # Any new order, since order breaks ties and names the handoffs a later prompt quotes.
-        (settled(RUNNING, entry(D, "done"), entry(E, "done"), entry(B)), ("the slices' order changed",)),
+        (queue(RUNNING, entry(D, "done"), entry(E, "done"), entry(B)), ("the slices' order changed",)),
         # A file that is no queue at all, or no valid one.
         (None, ("the queue file wasn't a valid JSON queue",)),
-        (settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done", priority=-1)), ("the queue file isn't a valid queue",)),
+        (queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done", priority=-1)), ("the queue file isn't a valid queue",)),
         (
-            settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry(E, "done")),
+            queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done"), entry(E, "done")),
             ("the slices' order changed", "the queue file isn't a valid queue"),
         ),
     ],
@@ -178,9 +175,9 @@ def settled(*slices: dict[str, Any], **policy_fields: Any) -> dict[str, Any]:
         "unchanged",
         "settled slice's notes",
         "settled slice's status",
+        "settled slice blocked",
         "settled slice added",
         "settled slice removed",
-        "settled slice blocked",
         "queued slice added",
         "queued slice's notes",
         "queued slice's priority",
@@ -206,9 +203,9 @@ def test_a_change_resets_the_run_only_when_it_changes_what_the_run_could_select(
 
 
 def test_every_change_in_the_run_counts_for_a_reset_and_each_is_listed_once():
-    noted = settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="x"))
-    added = settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="x"), entry("new"))
-    undone = settled(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="x"))
+    noted = queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="x"))
+    added = queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="x"), entry("new"))
+    undone = queue(RUNNING, entry(D, "done"), entry(B), entry(E, "done", notes="x"))
     assert policy.run_resets([(SETTLED, noted)]) == ()
     # A reset undone later still counts: the run may already have read the queue while it was there.
     assert policy.run_resets([(SETTLED, noted), (noted, added), (added, undone), (SETTLED, added)]) == (

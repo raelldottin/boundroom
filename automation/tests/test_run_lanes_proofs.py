@@ -245,11 +245,52 @@ def test_keep_proof_files_never_follows_a_symbolic_link_nor_copies_a_committed_f
     assert "committed.txt" not in warning  # it landed with the commits, so it was never a candidate
 
 
-def test_keep_proof_files_keeps_nothing_where_a_later_run_would_see_it_as_a_change(tmp_path, state, monkeypatch):
+def lane_with_a_proof(tmp_path: Path) -> tuple[Repo, Path, Path]:
+    """A repository, a real lane worktree of it holding one uncommitted proof, and that lane's handoff."""
+    repo = proving_slice_repo(tmp_path)
+    lane = tmp_path / "lane"
+    git(repo.root, "worktree", "add", "-q", "-b", "lane", str(lane))
+    (lane / "automation/proofs" / S).mkdir(parents=True)
+    (lane / "automation/proofs" / S / "plain.txt").write_text("proof\n", encoding="utf-8")
+    handoff = lane / "automation/handoffs/20261130T000000Z-proving.json"
+    handoff.parent.mkdir(parents=True)
+    handoff.write_text("{}", encoding="utf-8")
+    return repo, lane, handoff
+
+
+def test_keep_proof_files_writes_nothing_through_a_link_where_the_kept_files_go(tmp_path, state):
+    repo, lane, handoff = lane_with_a_proof(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (repo.root / "automation/handoffs").mkdir(parents=True)
+    (repo.root / "automation/handoffs/20261130T000000Z-proving.proofs").symlink_to(elsewhere)
+
+    kept, warning = run_lanes.keep_proof_files(repo.root, lane, handoff, S, [QUEUE, "automation/handoffs/"], dict(os.environ))
+
+    assert kept == [] and list(elsewhere.iterdir()) == []
+    assert warning is not None and "is a symbolic link" in warning
+
+
+def test_keep_proof_files_reports_a_copy_it_cannot_make_instead_of_raising(tmp_path, state):
+    # A file sits where the kept directory would go: that proof isn't kept, and the caller still removes the worktree.
+    repo, lane, handoff = lane_with_a_proof(tmp_path)
+    (repo.root / "automation/handoffs").mkdir(parents=True)
+    (repo.root / "automation/handoffs/20261130T000000Z-proving.proofs").write_text("in the way\n", encoding="utf-8")
+
+    kept, warning = run_lanes.keep_proof_files(repo.root, lane, handoff, S, [QUEUE, "automation/handoffs/"], dict(os.environ))
+
+    assert kept == []
+    assert warning is not None and f"automation/proofs/{S}/plain.txt: it couldn't be copied" in warning
+
+
+@pytest.mark.parametrize("spelled", ["relative", "absolute"])
+def test_keep_proof_files_keeps_nothing_where_a_later_run_would_see_it_as_a_change(tmp_path, state, monkeypatch, spelled):
     # The handoff directory here is neither supervisor-owned nor ignored, only the handoffs in it, so files kept
-    # beside a handoff would make the next run refuse the repository's worktree. They go, with a warning.
+    # beside a handoff would make the next run refuse the repository's worktree. They go, with a warning. A
+    # --handoff-dir spelled as an absolute path into the repository is the repository's all the same.
     repo = proving_slice_repo(tmp_path, ignore="*.marker\nautomation/proofs/\nnotes/handoffs/*.json\n")
-    outcome = run_lanes_over(repo, ["--keep-proof-files", "--handoff-dir", "notes/handoffs"], monkeypatch)
+    handoff_dir = "notes/handoffs" if spelled == "relative" else str(repo.root / "notes/handoffs")
+    outcome = run_lanes_over(repo, ["--keep-proof-files", "--handoff-dir", handoff_dir], monkeypatch)
 
     assert repo.statuses() == {S: "done"}, outcome.stderr
     (report,) = outcome.reports

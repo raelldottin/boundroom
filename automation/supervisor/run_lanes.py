@@ -1563,14 +1563,18 @@ class Lane(_Runner, run_next.Workspace):
                 assert record.judgement is not None  # settle judged it
                 if self.controller.keep_proof_files:
                     # Before the worktree goes: the final check has read the files, and the handoff just copied names each.
-                    self.kept_proofs, warning = keep_proof_files(
-                        self.repo_root,
-                        workspace.path,
-                        handoff_path,
-                        self.slice_id,
-                        self.queue_policy.get("supervisor_owned_paths", []),
-                        self.environ,
-                    )
+                    # Keeping them never keeps the worktree: a failure here is a warning, and the worktree still goes.
+                    try:
+                        self.kept_proofs, warning = keep_proof_files(
+                            self.repo_root,
+                            workspace.path,
+                            handoff_path,
+                            self.slice_id,
+                            self.queue_policy.get("supervisor_owned_paths", []),
+                            self.environ,
+                        )
+                    except Exception as error:  # noqa: BLE001 - reported; the landed slice's cleanup goes on
+                        self.kept_proofs, warning = [], f"the proof files of slice {self.slice_id} weren't kept: {error}"
                     if warning:
                         print(f"warning: {warning}", file=sys.stderr)
                 lane_workspace.retain_or_remove(
@@ -2163,16 +2167,21 @@ def keep_proof_files(
     source_root = lane.resolve() / proofs
     try:
         target_handoff = repo_root / handoff_path.relative_to(lane)
-        inside = True
     except ValueError:
-        target_handoff, inside = handoff_path, False  # a --handoff-dir outside the repository
-    destination = target_handoff.with_name(f"{target_handoff.stem}.proofs")
+        target_handoff = handoff_path  # a --handoff-dir given as an absolute path, which may still be in the repository
+    root, raw_dir = repo_root.resolve(), target_handoff.parent
+    handoff_dir = raw_dir.resolve()
+    # Inside or outside the repository by where the directory really is, not by how the path was spelled.
+    inside = handoff_dir.is_relative_to(root)
+    destination = handoff_dir / f"{target_handoff.stem}.proofs"
     targets = {name: destination / Path(name).relative_to(proofs) for name in names}
     refused: dict[str, str] = {}
     if (lane / proofs).resolve() != source_root:
         refused = {name: "automation/proofs is reached through a symbolic link" for name in names}
+    elif raw_dir.is_relative_to(repo_root) and handoff_dir != root / raw_dir.relative_to(repo_root):
+        refused = {name: "the handoff directory is reached through a symbolic link" for name in names}
     elif inside:
-        relative = {name: target.relative_to(repo_root).as_posix() for name, target in targets.items()}
+        relative = {name: target.relative_to(root).as_posix() for name, target in targets.items()}
         unowned = set(policy.out_of_scope_paths(list(relative.values()), [], list(supervisor_owned_paths)))
         ignored = _ignored(repo_root, [path for path in relative.values() if path in unowned], environ)
         refused = {
@@ -2180,10 +2189,6 @@ def keep_proof_files(
             for name, path in relative.items()
             if path in unowned and path not in ignored
         }
-        if destination.parent.exists() and destination.parent.resolve() != repo_root.resolve() / destination.parent.relative_to(
-            repo_root
-        ):
-            refused = {name: "the handoff directory is reached through a symbolic link" for name in names}
     kept: list[str] = []
     for name in names:
         if name in refused:
@@ -2192,18 +2197,23 @@ def keep_proof_files(
         if source.is_symlink() or not source.is_file() or not source.resolve().is_relative_to(source_root):
             refused[name] = "it isn't a regular file inside the slice's proofs directory"
             continue
-        if target.exists() or target.is_symlink():
+        # destination is a resolved path, so a directory on the way that is a link would send the copy elsewhere.
+        linked = next((path for path in (target.parent, *target.parent.parents) if path.is_symlink()), None)
+        if linked is not None:
+            refused[name] = f"{linked} is a symbolic link"
+            continue
+        if target.exists():
             refused[name] = f"{target} is already there"
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.parent.resolve() != destination.resolve() / target.parent.relative_to(destination):
-            refused[name] = f"{target.parent} is reached through a symbolic link"
-            continue
-        problem = _copy_regular(source, target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            problem = _copy_regular(source, target)
+        except OSError as error:  # a file where a directory should be, a full disk: this file isn't kept
+            problem = f"it couldn't be copied: {error}"
         if problem:
             refused[name] = problem
             continue
-        kept.append(target.relative_to(repo_root).as_posix() if inside else str(target))
+        kept.append(target.relative_to(root).as_posix() if inside else str(target))
     if not refused:
         return kept, None
     reasons = "; ".join(f"{name}: {reason}" for name, reason in refused.items())
@@ -2229,8 +2239,12 @@ def _copy_regular(source: Path, target: Path) -> Optional[str]:
             writing = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
         except OSError as error:
             return f"{target} can't be created: {error.strerror}"
-        with os.fdopen(writing, "wb") as out, os.fdopen(os.dup(reading), "rb") as data:
-            shutil.copyfileobj(data, out)
+        try:
+            with os.fdopen(writing, "wb") as out, os.fdopen(os.dup(reading), "rb") as data:
+                shutil.copyfileobj(data, out)
+        except OSError:
+            target.unlink(missing_ok=True)  # no half-copied file left behind, unlisted
+            raise
     finally:
         os.close(reading)
     return None
