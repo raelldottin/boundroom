@@ -641,6 +641,102 @@ producing an A–D experiment labelled A–E.
 Updating the pin is a deliberate act: change the revision and hash together in the lock
 file, in a commit that says why. Results produced under different pins are not comparable.
 
+### Lanes F and G: delegation (opt-in)
+
+Two more lanes measure splitting a slice into child lanes, as SPEC-014's "The benchmark lanes"
+specifies (`docs/architecture/supervised-lanes.md` in Boundroom). They run only when named, so a
+run that names no lanes still runs A–E and writes exactly what it wrote before:
+
+```shell
+uv run python -m automation.benchmark lanes --run-dir out --repeats 2 --lanes B F G \
+  --agent-env NVIDIA_API_KEY --agent-env NVIDIA_BASE_URL
+```
+
+| Lane | Treatment |
+|---|---|
+| **F** | One planning session writes a lane plan; its children run in parallel. |
+| **G** | The same, with the children run one after another. |
+
+Both start like a delegating slice under `run_lanes`. The planning session gets lane B's prompt
+for the instance, the same slice with a `delegation` (4 children at most, 4 at a time), plus the
+`lane_plan.planning_brief` section and a short benchmark section that says splitting is the
+treatment. It hands over its plan in its handoff's `lane_plan`, and writes nothing else that
+counts: whatever it leaves in the workspace is put back, as an RPI plan phase's is. The plan is
+checked by the live plan checks (`lane_plan.check_plan`), with `.rpi/` as the one owned path, and
+one more rule: no `revise_after`, because the benchmark runs no revision. Lane B's queue owns
+`automation/`, but that is Boundroom's tree, not the program's, so a child may claim it. Children
+start by `lane_plan.next_step`, so they are admitted by the pure `lane_admission` rule live lanes
+start by: dependencies done, no overlapping paths, holding. Each child gets the prompt `run_lanes`
+renders for a child lane.
+
+Compare `F - B` and `G - B` against the control, and `F - G` for the effect of running the
+children at once rather than in turn. F and G are never chained onto `E - D`.
+
+**A model, not `run_lanes`.** F and G reuse the live controller's pure decisions, but they are
+the benchmark's own model of child lanes. They don't import or run `run_lanes`, hold no run lock
+and set no nested-run variable, so a benchmark run stays apart from live control-plane
+integrations. Supervisor-controlled delegation itself is available only through `run_lanes`.
+Benchmark cells still run one at a time.
+
+**Workspaces.** Each child runs in its own workspace under the cell's directory,
+`<lane>/r<repeat>/<instance>/lanes/<child_id>/workspace`, a copy of the cell's workspace as it
+stood when the child started.
+
+**Gates.** A child is judged on how its session ended (`agent_timeout`, `agent_exit_nonzero`),
+whether every path it changed is inside its `allowed_paths` (`child_out_of_scope`), whether it
+left only single-name regular files (`child_refused_entry`), whether it changed no more files
+than its `max_files_changed` (`child_file_budget`), and whether its changes still land
+(`lane_integration_conflict`). As live, a file the workspace's `.gitignore` ignores is no change
+and doesn't land, so a build's output counts against a child unless it is ignored or inside the
+child's paths. A child that passes lands in the cell's workspace and its own workspace is
+removed. A child that fails fails the cell's delegation, as it fails the parent live: no new child
+starts, children already running finish and are judged, and its workspace is kept and named in
+`run.json`. As in lane B, handoffs aren't judged and validations aren't replayed: ProgramBench
+grades what landed.
+
+**Time.** F and G have lane B's wall-clock ceiling, `--timeout`. Planning gets the RPI plan phase's
+share of it (600 of 3300 seconds). A child starting now gets what is left, divided by the rounds of
+children still to start under the lane's own number of slots, and never more than the delegation's
+`child_timeout_seconds`. So F's parallel children can each have the whole remainder, and F can
+spend more session time than B within the same wall clock; G's children share it out one after
+another, and each gets a turn. That difference is reported, not controlled.
+
+**Measured.** ProgramBench correctness stays the primary metric. Each F or G cell's
+`strategy.delegation` in `run.json` records:
+
+- the outcome (`done`, `lane_plan_invalid`, `child_failed` or `stalled`), its reason, and the child that failed;
+- whether the plan was valid, every rule it broke, and the plan itself;
+- each child's verdict, budget and time;
+- the children an overlap held back while a slot was free, and how many children ran at once;
+- the true wall time (`wall_seconds`), the total session time (`session_seconds`, the sum that
+  `wall_clock_seconds` holds for every lane), and the session time granted.
+
+`lane-comparison.json` adds a `delegation` summary per lane, with the plan-valid rate and the
+overlap hold rate, and a `true_wall_seconds` difference to each F or G comparison;
+`lane-comparison.md` adds a "Delegation" section. F and G's measured wall time includes the
+harness's own work between sessions (workspace copies, snapshots, landing), while lane B's is its
+one session's time, so `true_wall_seconds` is a little against F and G.
+
+An invalid plan is an outcome of the treatment, not a crash and not an unrun cell: the cell submits
+what its workspace holds and stays in the comparison. ProgramBench builds a program from scratch,
+so a planner has to guess paths before the code exists, and a low plan-valid rate is a finding. A
+failure of the harness's own, such as a child workspace that couldn't be made (`supervisor_error`)
+or children nothing could start (`stalled`), makes the cell treatment-invalid
+(`harness_error`), so it leaves the deltas.
+
+**Known limits.**
+
+- **`--cleanroom`.** The sandbox witness watches one workspace per cell, and each parallel child
+  would need its own witness that tells its containers from a sibling's. `lanes` refuses
+  `--cleanroom` with F or G, and a cleanroom cell of either records `cleanroom_unsupported` as
+  treatment-invalid without starting a session. The hosted workflow always runs `--cleanroom`, so
+  a hosted F or G run, and a result comparable with hosted B runs, needs that witness first.
+- **Session diagnoses for F.** F's parallel children share the cell's `agent-sessions/`
+  directory, and the session diagnosis bounds each session's evidence by the next session's start,
+  so `session_diagnoses` can mix up F's children. G's are as reliable as any lane's.
+
+Every F or G run is spending, like any other run, and needs a person's approval.
+
 ### Running it
 
 ```shell

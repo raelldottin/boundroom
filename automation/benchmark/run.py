@@ -32,7 +32,7 @@ from .adapter import AgentAdapter, SupervisorAgentAdapter
 from .evalrunner import MAX_DOCKER_CPUS, EvalRunner, ProgramBenchEvalRunner
 from .instances import resolve_instances, task_spec
 from .scoring import EffectivenessReport, score_run_dir, write_report
-from .strategies import ALL_LANES
+from .strategies import ALL_LANES, DELEGATION_LANES
 from .tracing import benchmark_settings
 
 REPORT_FILENAME = "effectiveness-report.json"
@@ -168,7 +168,15 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_lane_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--lanes", nargs="+", default=list(ALL_LANES), help=f"Lanes to run (default: {' '.join(ALL_LANES)}).")
+    parser.add_argument(
+        "--lanes",
+        nargs="+",
+        default=list(ALL_LANES),
+        help=(
+            f"Lanes to run (default: {' '.join(ALL_LANES)}). {' and '.join(DELEGATION_LANES)} run only when named: "
+            "a planning session's lane plan, its children in parallel (F) or one after another (G)."
+        ),
+    )
     parser.add_argument("--repeats", type=int, default=1, help="Attempts per lane/instance. Use >=2; one run is noisy.")
 
 
@@ -211,6 +219,12 @@ def _add_judge_args(parser: argparse.ArgumentParser) -> None:
 
 def lanes_usage_error(args: argparse.Namespace) -> Optional[str]:
     """The first reason ``lanes`` can't run with these arguments, or None."""
+    delegating = [lane for lane in DELEGATION_LANES if lane in args.lanes]
+    if delegating and args.cleanroom:
+        return (
+            f"lane {' and '.join(delegating)} can't be used with --cleanroom yet: the sandbox witness watches one "
+            "workspace per cell, and each parallel child lane would need its own"
+        )
     if args.judge and args.cleanroom:
         return (
             "--judge can't be used with --cleanroom yet: the lanes' tools run in ProgramBench's image, "

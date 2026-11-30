@@ -41,8 +41,10 @@ from .jspace import JSpaceUnavailable
 from .judge import STOP, StopGate, summarize_rounds
 from .run import REPORT_FILENAME, score_and_write
 from .scoring import EffectivenessReport
+from .delegation import CLEANROOM_UNSUPPORTED
 from .strategies import (
     ALL_LANES,
+    DELEGATION_LANES,
     PHASE_CENSORED,
     PHASE_TREATMENT_INVALID,
     TREATMENT_INVALID,
@@ -411,7 +413,7 @@ def summarize_lane(run_dir: Path, lane: str, repeats: int, reports: Sequence[Eff
         record.get("treatment_validity", TREATMENT_VALID) == TREATMENT_INVALID for record in provenance
     )
 
-    return {
+    summary = {
         "lane": lane,
         "repeats": len(reports),
         "attempts": len(provenance) - len(skipped),
@@ -461,6 +463,55 @@ def summarize_lane(run_dir: Path, lane: str, repeats: int, reports: Sequence[Eff
             "mean_pass_fraction_stdev": round(_stdev(pass_fractions), 4),
         },
     }
+    # Only a lane whose cells delegated (F, G) has this key, so A-E summaries stay as they were.
+    delegations = [strategy["delegation"] for strategy in strategies if strategy.get("delegation")]
+    if delegations:
+        summary["delegation"] = summarize_delegation(delegations)
+    return summary
+
+
+def _rate(part: int, whole: int) -> Optional[float]:
+    return round(part / whole, 4) if whole else None
+
+
+def summarize_delegation(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Lanes F and G across their cells: how often the plan was valid, overlaps, and true wall time against session time.
+
+    ``wall_seconds`` adds up each cell's measured wall time; ``session_seconds`` adds up its sessions'
+    times, which parallel children push above the wall time. ``wall_ceiling_seconds`` is lane B's
+    ceiling, cell by cell, and ``session_budget_seconds`` the session time the cells were granted.
+    The plan-valid rate is over the cells that ran a planning session: a cleanroom cell never did.
+    A field a record lacks counts as nothing, so a partial run.json still compares.
+    """
+
+    def total(key: str) -> float:
+        return sum(record.get(key) or 0 for record in records)
+
+    planned_cells = [record for record in records if record.get("outcome") != CLEANROOM_UNSUPPORTED]
+    valid = sum(1 for record in planned_cells if record.get("plan_valid"))
+    planned = int(total("children_planned"))
+    held = sum(len(record.get("children_held_by_overlap") or ()) for record in records)
+    outcomes: dict[str, int] = {}
+    for record in records:
+        outcome = str(record.get("outcome"))
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    return {
+        "cells": len(records),
+        "plans_valid": valid,
+        "plan_valid_rate": _rate(valid, len(planned_cells)),
+        "outcomes": dict(sorted(outcomes.items())),
+        "children_planned": planned,
+        "children_run": int(total("children_run")),
+        "children_done": int(total("children_done")),
+        "children_held_by_overlap": held,
+        "overlap_hold_rate": _rate(held, planned),
+        "max_concurrent_children": max((record.get("max_concurrent_children") or 0 for record in records), default=0),
+        "wall_seconds": round(total("wall_seconds"), 3),
+        "mean_wall_seconds": round(_mean(record.get("wall_seconds") or 0 for record in records), 3),
+        "session_seconds": round(total("session_seconds"), 3),
+        "wall_ceiling_seconds": int(total("wall_ceiling_seconds")),
+        "session_budget_seconds": int(total("session_budget_seconds")),
+    }
 
 
 def _macro(summary: dict[str, Any]) -> float:
@@ -482,45 +533,70 @@ def _exclusion_reason(before: dict[str, Any], after: dict[str, Any]) -> Optional
     return None
 
 
+# Lanes F and G against the control, then against each other: F - G is running the children at
+# once rather than in turn, with the same kind of plan. Never against C-E, which split differently.
+DELEGATION_COMPARISONS = (("B", "F"), ("B", "G"), ("G", "F"))
+DELEGATION_TREATMENTS = {
+    ("B", "F"): "lane plan, children in parallel",
+    ("B", "G"): "lane plan, children in series",
+    ("G", "F"): "children in parallel rather than in series",
+}
+
+
+def _true_wall(summary: dict[str, Any]) -> float:
+    """A lane's measured wall time: F and G record their own; for a lane whose sessions run one at a time it is their sum."""
+    delegation = summary.get("delegation")
+    return delegation["wall_seconds"] if delegation else summary["efficiency"]["wall_clock_seconds"]
+
+
 def lane_deltas(summaries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Marginal contribution of each treatment: B-A, C-B, D-C, E-D.
+    """Marginal contribution of each treatment: B-A, C-B, D-C, E-D, then F-B, G-B and F-G when F or G ran.
 
     Only adjacent lanes are compared, because that adjacency is what isolates a single
-    treatment. Comparing E to A would measure four changes at once.
+    treatment. Comparing E to A would measure four changes at once. F and G are compared with
+    lane B, their control, and with each other.
     """
     by_lane = {summary["lane"]: summary for summary in summaries}
     ordered = [lane for lane in ALL_LANES if lane in by_lane]
+    pairs = [(previous, current, LANE_TREATMENTS.get(current, "")) for previous, current in zip(ordered, ordered[1:])]
+    pairs += [
+        (previous, current, DELEGATION_TREATMENTS[(previous, current)])
+        for previous, current in DELEGATION_COMPARISONS
+        if previous in by_lane and current in by_lane
+    ]
     deltas = []
-    for previous, current in zip(ordered, ordered[1:]):
+    for previous, current, treatment in pairs:
         before, after = by_lane[previous], by_lane[current]
         reason = _exclusion_reason(before, after)
         if reason:
             deltas.append(
                 {
                     "comparison": f"{current} - {previous}",
-                    "treatment": LANE_TREATMENTS.get(current, ""),
+                    "treatment": treatment,
                     "status": "unavailable",
                     "reason": reason,
                 }
             )
             continue
-        deltas.append(
-            {
-                "comparison": f"{current} - {previous}",
-                "treatment": LANE_TREATMENTS.get(current, ""),
-                "status": VALID,
-                "resolve_rate": round(after["primary"]["resolve_rate"] - before["primary"]["resolve_rate"], 4),
-                "near_resolve_rate": round(after["primary"]["near_resolve_rate"] - before["primary"]["near_resolve_rate"], 4),
-                "mean_pass_fraction": round(after["primary"]["mean_pass_fraction"] - before["primary"]["mean_pass_fraction"], 4),
-                # The same delta under equal branch weights. It does not overrule the pooled
-                # figure; it says whether the pooled figure survives a change of weighting.
-                "branch_macro_pass_fraction": round(_macro(after) - _macro(before), 4),
-                "agent_invocations": after["efficiency"]["agent_invocations"] - before["efficiency"]["agent_invocations"],
-                "wall_clock_seconds": round(
-                    after["efficiency"]["wall_clock_seconds"] - before["efficiency"]["wall_clock_seconds"], 3
-                ),
-            }
-        )
+        delta = {
+            "comparison": f"{current} - {previous}",
+            "treatment": treatment,
+            "status": VALID,
+            "resolve_rate": round(after["primary"]["resolve_rate"] - before["primary"]["resolve_rate"], 4),
+            "near_resolve_rate": round(after["primary"]["near_resolve_rate"] - before["primary"]["near_resolve_rate"], 4),
+            "mean_pass_fraction": round(after["primary"]["mean_pass_fraction"] - before["primary"]["mean_pass_fraction"], 4),
+            # The same delta under equal branch weights. It does not overrule the pooled
+            # figure; it says whether the pooled figure survives a change of weighting.
+            "branch_macro_pass_fraction": round(_macro(after) - _macro(before), 4),
+            "agent_invocations": after["efficiency"]["agent_invocations"] - before["efficiency"]["agent_invocations"],
+            "wall_clock_seconds": round(
+                after["efficiency"]["wall_clock_seconds"] - before["efficiency"]["wall_clock_seconds"], 3
+            ),
+        }
+        if current in DELEGATION_LANES:
+            # wall_clock_seconds sums session times; a lane with parallel children needs its measured wall time beside it.
+            delta["true_wall_seconds"] = round(_true_wall(after) - _true_wall(before), 3)
+        deltas.append(delta)
     return deltas
 
 
@@ -530,6 +606,9 @@ LANE_TREATMENTS = {
     "C": "Research -> Plan -> Implement",
     "D": "RPI + intentional compaction",
     "E": "RPI + compaction + J-Space",
+    # Opt-in (DELEGATION_LANES): compared with B and with each other, never in the A-E chain.
+    "F": "lane plan, children as parallel supervised lanes",
+    "G": "lane plan, children one after another",
 }
 
 
@@ -673,6 +752,8 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
         lines += ["", "Comparisons excluded:", ""]
         lines += [f"- {delta['comparison']}: {delta['status']} - reason: {delta['reason']}" for delta in excluded]
 
+    lines += _delegation_markdown(comparison)
+
     failures = [
         (summary["lane"], summary["process"]["phase_failures"], summary["process"]["nonzero_returncodes"])
         for summary in comparison["lanes"]
@@ -721,6 +802,48 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
 
     lines += ["", comparison["note"], ""]
     return "\n".join(lines)
+
+
+def _rate_text(rate: Optional[float]) -> str:
+    return "-" if rate is None else f"{rate:.1%}"
+
+
+def _delegation_markdown(comparison: dict[str, Any]) -> list[str]:
+    """The section on lanes F and G, or nothing when neither ran."""
+    rows = [(summary["lane"], summary["delegation"]) for summary in comparison["lanes"] if summary.get("delegation")]
+    if not rows:
+        return []
+    lines = [
+        "",
+        "## Delegation (lanes F and G)",
+        "",
+        "| lane | plans valid | plan-valid rate | children planned | run | done | held by overlap "
+        "| most at once | wall s | session s | wall ceiling s | session granted s |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    lines += [
+        f"| {lane} | {record['plans_valid']}/{record['cells']} | {_rate_text(record['plan_valid_rate'])} "
+        f"| {record['children_planned']} | {record['children_run']} | {record['children_done']} "
+        f"| {record['children_held_by_overlap']} | {record['max_concurrent_children']} "
+        f"| {record['wall_seconds']:.0f} | {record['session_seconds']:.0f} "
+        f"| {record['wall_ceiling_seconds']} | {record['session_budget_seconds']} |"
+        for lane, record in rows
+    ]
+    true_wall = [delta for delta in comparison["deltas"] if "true_wall_seconds" in delta]
+    lines += [
+        "",
+        "`wall s` is each cell's measured wall time, added up; `session s` adds up its sessions' times, as",
+        "`wall s` in the tables above does for every lane. Parallel children push session time above wall",
+        "time. F and G's measured wall time includes the harness's own work between sessions (workspace",
+        "copies, snapshots, landing); lane B's is its one session's time. F and G have lane B's wall-clock",
+        "ceiling and may be granted more session time: that is",
+        "reported, not controlled. An invalid plan is an outcome of the treatment, so its cell stays in the",
+        "comparison: a low plan-valid rate is a finding.",
+    ]
+    if true_wall:
+        lines += ["", "| comparison | measured wall s |", "|---|---:|"]
+        lines += [f"| {delta['comparison']} | {delta['true_wall_seconds']:+.0f} |" for delta in true_wall]
+    return lines
 
 
 def write_comparison(comparison: dict[str, Any], run_dir: Path) -> Path:

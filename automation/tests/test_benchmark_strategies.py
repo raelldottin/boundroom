@@ -382,7 +382,7 @@ class StrategyNamingTests(unittest.TestCase):
     def test_an_unknown_lane_names_every_lane_there_is(self) -> None:
         with self.assertRaises(ValueError) as raised:
             build_strategy("Z")
-        self.assertEqual("Unknown lane 'Z'; expected one of A, B, C, D, E", str(raised.exception))
+        self.assertEqual("Unknown lane 'Z'; expected one of A, B, C, D, E, F, G", str(raised.exception))
 
 
 class BudgetProfileTests(ClockedCase):
