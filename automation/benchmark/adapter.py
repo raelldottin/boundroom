@@ -36,10 +36,11 @@ from automation.context import build_context
 from .cleanroom import WORKSPACE_DIR, CleanroomError, CleanroomReceipt
 from .cleanroom import prepare as prepare_cleanroom
 from .diagnosis import controls_stems, snapshot_activity
-from .witness import SandboxWitness
+from .witness import SESSIONS_DIR_ENV, SandboxWitness, SessionWitnesses
 from .instances import TaskSpec
 from .strategies import (
     AGENT_TIMEOUT_RETURNCODE,
+    DELEGATION_LANES,
     EXCLUDED_FROM_SUBMISSION,
     RPI_DIR,
     ExecutionContext,
@@ -222,7 +223,7 @@ def _subprocess_runner(command: str, workspace: Path, env: Mapping[str, str], ti
     """
     # Its own process group, so the timeout can collect the whole session: the agent spawns
     # tool subprocesses, and one left behind would spend the next cell's wall clock too.
-    sessions_dir = Path(env["BOUNDROOM_HERMES_USAGE_DIR"]) if env.get("BOUNDROOM_HERMES_USAGE_DIR") else None
+    sessions_dir = Path(env[SESSIONS_DIR_ENV]) if env.get(SESSIONS_DIR_ENV) else None
     announced = controls_stems(sessions_dir) if sessions_dir is not None else frozenset()
     with subprocess.Popen(command, cwd=workspace, shell=True, env=dict(env), start_new_session=True) as agent:
         try:
@@ -705,7 +706,7 @@ class SupervisorAgentAdapter:
         # --run-dir is usually relative: a relative path here wrote the reports into the
         # workspace, which archived them into the submission and left run.json with none.
         sessions_dir = (out_tar.parent / AGENT_SESSIONS_DIR).resolve()
-        environment["BOUNDROOM_HERMES_USAGE_DIR"] = str(sessions_dir)
+        environment[SESSIONS_DIR_ENV] = str(sessions_dir)
 
         receipt = None
         if self._cleanroom:
@@ -721,10 +722,17 @@ class SupervisorAgentAdapter:
         # actually given, from outside, while the session still holds it. Reuse of a
         # container from an earlier process is the failure it exists for: nothing in the
         # receipt, the config or the session's own output would show it.
+        #
+        # Lanes F and G hand each session a workspace of its own and run children side by side,
+        # so each of their sessions gets a witness of its own, held to the workspace it was given
+        # (RA-LANE-013). Every other lane keeps one witness across its phases, as before.
         runner = self._runner
-        witness = None
+        witness: Optional[SandboxWitness | SessionWitnesses] = None
         if self._cleanroom and receipt is not None:
-            witness = SandboxWitness(sessions_dir, workspace, receipt.image, receipt.image_id)
+            if self._strategy.name in DELEGATION_LANES:
+                witness = SessionWitnesses(sessions_dir, receipt.image, receipt.image_id)
+            else:
+                witness = SandboxWitness(sessions_dir, workspace, receipt.image, receipt.image_id)
             runner = witness.wrap(self._runner)
 
         strategy_result = self._strategy.execute(

@@ -183,7 +183,8 @@ Benchmark lane B, one bounded slice, stays the control.
 - **Compute.** F and G get the same wall-clock ceiling as B, and more session time. That is reported, not controlled. A comparison that controls it, B given the same total session time as F, can be added if the first result is worth chasing.
 - **Concurrency confound.** Benchmark cells stay one at a time, so provider load can't pass for a lane effect. F's parallel children bring that confound back inside F, which is one more reason G exists.
 - Every F or G run is spending, so each needs a person's approval.
-- **Sandbox (owner decision, 2026-11-30).** The first real F or G run waits until each child session runs under its own sandbox watcher (RA-LANE-013). Without one, F and G cells can't be compared with hosted lane B runs, which run in the cleanroom. Until then, `lanes` refuses `--cleanroom` with F or G.
+- **Sandbox (owner decision, 2026-11-30).** The first real F or G run waits until each child session runs under its own sandbox watcher (RA-LANE-013). Without one, F and G cells can't be compared with hosted lane B runs, which run in the cleanroom.
+- **As built (RA-LANE-013).** `lanes` accepts `--cleanroom` with F and G. The cell's preflight and sandbox probe are lane B's, every F and G prompt gets lane B's workspace sentence, and the planning session writes its handoff in the workspace's `.rpi/`, the only place its tools reach. Then every session, the planning session and each child, runs under a witness of its own (`witness.SessionWitnesses`), held to the workspace that session was handed. A child's containers mount its own workspace, which is how its witness tells them from a sibling's: a container on a running sibling's workspace, or one a sibling's witness already recorded, never counts for or against it, and anything else is its own to judge. Any violation fails the cell as in lane B, named for its session. Each child's session reports, its witness receipt among them, go to its own `lanes/<child_id>/agent-sessions/`, so parallel children's diagnoses no longer mix. The [benchmark guide](../workflows/effectiveness-benchmark.md#lanes-f-and-g-delegation-opt-in) has the known limits.
 - **G's time split (owner decision, 2026-11-30).** It stays, because the run needs it. A child starting now gets what is left of the cell's ceiling divided by the rounds of children still to start, worked out again at each start and capped at the delegation's `child_timeout_seconds`. Time a child doesn't use passes to the children after it. Without the division, the first child could take the whole ceiling and leave the rest no time, so the cell could never finish its plan.
 
 ## Delivery slices
@@ -202,7 +203,7 @@ Benchmark lane B, one bounded slice, stays the control.
 | RA-LANE-010 | Benchmark lanes F and G | 003, 007 |
 | RA-LANE-011 | *Owner gate:* a canary with `max_lanes` of 2 in a disposable repository, then a consumer's own pull request raising its ceiling | 006, 009 |
 | RA-LANE-012 | *Owner gate:* the first F and G benchmark run | 010, 013 |
-| RA-LANE-013 | Each F and G child session under its own sandbox watcher, so `lanes` accepts `--cleanroom` with F and G | 010 |
+| RA-LANE-013 | Each F and G child session under its own sandbox watcher, so `lanes` accepts `--cleanroom` with F and G (as built: "The benchmark lanes") | 010 |
 
 Merging RA-LANE-002 to 010 changes nothing in any repository until its queue raises `max_lanes` or adds `delegation`. When RA-LANE-007 lands, SPEC-001 section D, the roadmap and AGENTS.md change "supervisor-controlled delegation is proposed and not implemented" to say what is implemented.
 

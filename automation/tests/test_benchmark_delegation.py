@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import unittest
 from concurrent.futures import Executor, Future
@@ -43,6 +44,7 @@ from automation.benchmark.strategies import (
     agent_workspace_for,
     build_strategy,
 )
+from automation.benchmark.witness import SESSIONS_DIR_ENV
 from automation.supervisor import lane_plan
 from automation.supervisor.run_next import render_prompt
 from automation.tests.test_benchmark_lanes import REPO_ROOT, TASK, TempDirCase, _helper_dir, temporary_files_in
@@ -631,37 +633,107 @@ class ReviewFixScenarioTests(TempDirCase):
 
 
 class CleanroomTests(TempDirCase):
-    def test_a_cleanroom_cell_records_unsupported_without_starting_a_session(self) -> None:
-        agent = PlanningAgent()
+    """A cleanroom cell end to end is in test_benchmark_delegation_cleanroom; this is what the lane itself sees."""
+
+    def cleanroom_context(self, agent: PlanningAgent) -> ExecutionContext:
         root = self.directory()
         (root / "workspace").mkdir()
-        ctx = ExecutionContext(
+        return ExecutionContext(
             repo_root=REPO_ROOT,
             task=TASK,
             workspace=root / "workspace",
-            control_dir=root,
+            control_dir=root / "control",
             command_template=_default_command_template(REPO_ROOT),
             env={},
             timeout_seconds=1800,
             runner=agent,
             agent_workspace=agent_workspace_for(cleanroom=True),
         )
-        result = build_strategy("F").execute(ctx)
-        self.assertEqual([], agent.sessions)
-        self.assertEqual(TREATMENT_INVALID, result.treatment_validity)
-        self.assertEqual(delegation.CLEANROOM_UNSUPPORTED, (result.delegation or {}).get("outcome"))
-        self.assertEqual(delegation.CLEANROOM_UNSUPPORTED, result.to_dict()["treatment_invalid_reason"])
 
-    def test_the_lanes_command_refuses_f_or_g_with_cleanroom(self) -> None:
-        parser = run_module.build_parser()
-        args = parser.parse_args(["lanes", "--run-dir", "x", "--lanes", "B", "G", "F", "--cleanroom"])
-        self.assertEqual(
-            "lane F and G can't be used with --cleanroom yet: the sandbox witness watches one workspace per cell, "
-            "and each parallel child lane would need its own",
-            run_module.lanes_usage_error(args),
+    def test_in_a_cleanroom_the_planner_s_handoff_is_read_from_the_workspace_never_the_host(self) -> None:
+        # The agent's tools reach only /workspace: a handoff at the host's control path is one the
+        # agent couldn't have written there, so it is never read as the plan.
+        agent = PlanningAgent()
+        result = build_strategy("F").execute(self.cleanroom_context(agent))
+        self.assertEqual(["plan"], agent.phases())
+        self.assertEqual(delegation.PLAN_INVALID, (result.delegation or {}).get("outcome"))
+        self.assertIn("`/workspace/.rpi/plan-handoff.json`", agent.session("plan")["prompt"])
+
+    def test_in_a_cleanroom_a_handoff_left_in_the_workspace_before_the_planner_is_not_its_plan(self) -> None:
+        agent = PlanningAgent()
+        ctx = self.cleanroom_context(agent)
+        (ctx.workspace / ".rpi").mkdir()
+        (ctx.workspace / ".rpi" / "plan-handoff.json").write_text(
+            json.dumps({"status": "done", "lane_plan": TWO_INDEPENDENT}), encoding="utf-8"
         )
+        result = build_strategy("G").execute(ctx)
+        self.assertEqual(["plan"], agent.phases())
+        self.assertEqual(delegation.PLAN_INVALID, (result.delegation or {}).get("outcome"))
+
+    def test_in_a_cleanroom_the_harness_never_follows_a_link_to_read_or_remove_the_planner_s_handoff(self) -> None:
+        # The planner's container writes .rpi/; a link there points wherever the agent liked on the host.
+        plan = json.dumps({"status": "done", "lane_plan": TWO_INDEPENDENT})
+        for linked in (".rpi", ".rpi/plan-handoff.json"):
+            with self.subTest(linked=linked):
+                ctx = self.cleanroom_context(PlanningAgent())
+                outside = self.directory()
+                (outside / "plan-handoff.json").write_text(plan, encoding="utf-8")
+                if linked == ".rpi":
+                    (ctx.workspace / ".rpi").symlink_to(outside, target_is_directory=True)
+                else:
+                    (ctx.workspace / ".rpi").mkdir()
+                    (ctx.workspace / linked).symlink_to(outside / "plan-handoff.json")
+                _, written = delegation.planner_handoff_paths(ctx)
+
+                self.assertIsNone(delegation.collect_planner_handoff(ctx, written))
+                self.assertEqual(plan, (outside / "plan-handoff.json").read_text(encoding="utf-8"))
+                self.assertFalse((ctx.control_dir / "plan" / "handoff.json").exists())
+
+    def test_in_a_cleanroom_the_planner_s_handoff_is_kept_as_evidence_and_removed_from_the_workspace(self) -> None:
+        ctx = self.cleanroom_context(PlanningAgent())
+        (ctx.workspace / ".rpi").mkdir()
+        (ctx.workspace / ".rpi" / "plan-handoff.json").write_text(
+            json.dumps({"status": "done", "lane_plan": CHAIN}), encoding="utf-8"
+        )
+        _, written = delegation.planner_handoff_paths(ctx)
+
+        self.assertEqual({"status": "done", "lane_plan": CHAIN}, delegation.collect_planner_handoff(ctx, written))
+        self.assertFalse(written.exists())
+        self.assertEqual(CHAIN, json.loads((ctx.control_dir / "plan" / "handoff.json").read_text(encoding="utf-8"))["lane_plan"])
+
+    def test_the_lanes_command_still_refuses_the_judge_with_cleanroom(self) -> None:
+        parser = run_module.build_parser()
+        args = parser.parse_args(["lanes", "--run-dir", "x", "--lanes", "F", "--cleanroom", "--judge", "--eval"])
+        self.assertIn("--judge can't be used with --cleanroom yet", run_module.lanes_usage_error(args) or "")
         self.assertIsNone(run_module.lanes_usage_error(parser.parse_args(["lanes", "--run-dir", "x", "--lanes", "F", "G"])))
         self.assertIsNone(run_module.lanes_usage_error(parser.parse_args(["lanes", "--run-dir", "x", "--cleanroom"])))
+
+
+class ChildEnvironmentTests(unittest.TestCase):
+    def test_a_child_reports_into_its_own_directory_only_when_the_cell_asked_for_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "lanes" / "a"
+            cell = {"HOME": "/h", SESSIONS_DIR_ENV: "/run/F/r1/inst/agent-sessions"}
+            self.assertEqual(
+                {"HOME": "/h", SESSIONS_DIR_ENV: str((root / "agent-sessions").resolve())},
+                delegation.child_environment(cell, root),
+            )
+            self.assertEqual({"HOME": "/h"}, delegation.child_environment({"HOME": "/h"}, root))
+            self.assertEqual("/run/F/r1/inst/agent-sessions", cell[SESSIONS_DIR_ENV], "the cell's own environment is left alone")
+
+    def test_child_reports_directories_are_found_in_child_order_and_only_real_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cell = Path(temp_dir)
+            self.assertEqual([], delegation.child_sessions_dirs(cell))
+            for child in ("b", "a"):
+                (cell / LANES_DIR / child / "agent-sessions").mkdir(parents=True)
+            (cell / LANES_DIR / "c").mkdir()
+            (cell / LANES_DIR / "d").mkdir()
+            (cell / LANES_DIR / "d" / "agent-sessions").symlink_to(cell / LANES_DIR / "a" / "agent-sessions")
+            self.assertEqual(
+                [cell / LANES_DIR / "a" / "agent-sessions", cell / LANES_DIR / "b" / "agent-sessions"],
+                delegation.child_sessions_dirs(cell),
+            )
 
 
 class OptInTests(unittest.TestCase):

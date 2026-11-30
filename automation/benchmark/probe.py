@@ -75,7 +75,7 @@ from .strategies import (
     research_prompt,
     run_phase,
 )
-from .witness import SandboxWitness
+from .witness import SESSIONS_DIR_ENV, SandboxWitness
 
 STREAM_JSON_SUFFIX = ".stream.jsonl"
 USAGE_SUFFIX = ".usage.json"
@@ -423,7 +423,7 @@ def run_probe(
     environment = audited_inherited_environment()
     if env:
         environment.update(env)
-    environment["BOUNDROOM_HERMES_USAGE_DIR"] = str(sessions_dir)
+    environment[SESSIONS_DIR_ENV] = str(sessions_dir)
     environment["BOUNDROOM_HERMES_TRANSPORT"] = transport
     if max_turns is not None:
         environment["BOUNDROOM_HERMES_MAX_TURNS"] = str(max_turns)
