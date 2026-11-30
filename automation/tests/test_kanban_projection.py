@@ -838,3 +838,18 @@ def test_the_module_runs_as_a_command(tmp_path):
 
     assert result.returncode == 1
     assert "error: missing board database" in result.stderr
+
+
+@pytest.mark.parametrize("where", ["approved task", "policy"])
+def test_an_overlay_path_outside_the_repository_is_refused(tmp_path, where):
+    # Owner decision on #323: scope is repository-relative, so an absolute entry is never in a slice's scope.
+    overlay = json.loads(OVERLAY.read_text(encoding="utf-8"))
+    if where == "policy":
+        overlay["policy"]["supervisor_owned_paths"].append("/etc/")
+    else:
+        next(iter(overlay["approved"].values()))["allowed_paths"].append("/etc/")
+    path = tmp_path / "overlay.json"
+    path.write_text(json.dumps(overlay), encoding="utf-8")
+
+    with pytest.raises(kp.ProjectionError, match="an entry outside the repository can never be in a slice's scope: '/etc/'"):
+        kp.load_overlay(path)

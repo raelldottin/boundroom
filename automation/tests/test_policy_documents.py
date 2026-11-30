@@ -216,6 +216,32 @@ class LoadQueueAndHandoffTest(DocumentTestCase):
         document["policy"]["supervisor_owned_paths"] = ["a/*", "a/**", "./a/", "a/**/*"]  # each owns a, not everything
         self.assertEqual(document, policy.load_queue(self.write("q.json", document)))
 
+    def test_an_entry_outside_the_repository_is_refused_naming_it(self) -> None:
+        # Owner decision on #323: scope is repository-relative and every lane runs in a worktree at another absolute
+        # path, so an absolute entry, a home-anchored one or one that climbs out of the repository is never in scope.
+        outside = ["/", "/x", "/etc/passwd", " /abs/dir/ ", "~", "~/.ssh", "..", "../sibling", "a/../../x", "./../x"]
+        for entry in outside:
+            for where in ("supervisor_owned_paths", "allowed_paths"):
+                document = valid_queue()
+                if where == "allowed_paths":
+                    document["slices"][0]["allowed_paths"] = ["docs", entry]
+                    location = "$.slices[0].allowed_paths: "
+                else:
+                    document["policy"]["supervisor_owned_paths"] = ["automation/queue/slices.json", entry]
+                    location = "$.policy.supervisor_owned_paths: "
+                with self.subTest(entry=entry, where=where):
+                    with self.assertRaises(ValueError) as raised:
+                        policy.load_queue(self.write("q.json", document))
+                    message = str(raised.exception)
+                    self.assertIn(location, message)
+                    self.assertIn(f"{entry!r}", message)
+                    self.assertIn("outside the repository", message)
+        # Paths that stay inside it, including a name that only starts with a dot or a tilde, still load.
+        inside = ["docs", "a/../docs", "./docs/", ".github/", "x~/", "a/~/b", "..docs", "docs/.."]
+        document = valid_queue(allowed_paths=inside)
+        document["policy"]["supervisor_owned_paths"] = ["automation/queue/slices.json", "a/../b/", "x~"]
+        self.assertEqual(document, policy.load_queue(self.write("q.json", document)))
+
     def test_an_invalid_handoff_lists_every_error(self) -> None:
         document = valid_handoff(status="partial")
         del document["summary"]
