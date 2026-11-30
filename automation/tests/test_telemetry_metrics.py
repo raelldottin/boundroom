@@ -28,9 +28,9 @@ agent = local.agent
 no_hermes = local.no_hermes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-UCUM_UNITS = {"1", "s"}
-# Where code names an instrument: telemetry.metric / tracing.metric calls, and record_run.
-METRIC_CALL = re.compile(r"\bmetric\(\s*(?:[a-z_]+,\s*)?\"(boundroom\.[a-z_.]+)\"")
+UCUM_UNITS = {"1", "s", "{lane}"}
+# Where code names an instrument: telemetry.metric / tracing.metric calls, telemetry.observe, and record_run.
+METRIC_CALL = re.compile(r"\b(?:metric|observe)\(\s*(?:[a-z_]+,\s*)?\"(boundroom\.[a-z_.]+)\"")
 
 
 def file_handle(tmp_path: Path, run_id: str = "run-1") -> telemetry.Telemetry:
@@ -51,7 +51,7 @@ class TestCatalogue:
         assert len(names) == len(set(names))
         for instrument in telemetry_metrics.CATALOGUE:
             assert instrument.name.startswith("boundroom.")
-            assert instrument.kind in ("counter", "histogram")
+            assert instrument.kind in ("counter", "histogram", "gauge", "observable_gauge")
             assert instrument.unit in UCUM_UNITS
             assert instrument.description.strip()
             assert instrument.attributes, "every instrument has at least one bounded attribute"
@@ -90,6 +90,9 @@ class TestCatalogue:
             ("boundroom.agent_session.duration", "histogram", "s", ("entry", "outcome", "runner")),
             ("boundroom.validation.replays", "counter", "1", ("entry", "success")),
             ("boundroom.sync.changes", "counter", "1", ("kind",)),
+            ("boundroom.lanes.active", "observable_gauge", "{lane}", ("kind",)),
+            ("boundroom.lanes.peak", "gauge", "{lane}", ("kind",)),
+            ("boundroom.lanes.admission", "counter", "1", ("result",)),
         ]
 
     @pytest.mark.parametrize(

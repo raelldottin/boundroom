@@ -161,6 +161,12 @@ first = (record["allowed_paths"] or ["docs/"])[0]
 own = (first if first.endswith("/") else "docs/") + slice_id + ".md"
 touched = [own]
 status = "done"
+if behaviour.startswith("work-kill9:"):  # commits its file, leaves a draft uncommitted, then kills the supervisor
+    commit([own])
+    Path(own + ".draft").write_text("uncommitted draft\n")
+    os.kill(int(Path(behaviour.split(":", 1)[1]).read_text()), signal.SIGKILL)
+    time.sleep(300)
+    sys.exit("the scripted agent was not stopped")
 if behaviour == "plan":
     touched = []
 elif behaviour in ("done", "commit-handoff", "edit-handoff", "failed", "blocked", "nohandoff"):

@@ -106,6 +106,18 @@ def test_the_report_on_the_example_queue(repo):
             {"slice_id": "today-continue-copy-proofread", "waiting_on": ["today-continue-ui-regression-coverage"]}
         ],
         "refusals": [],
+        # With no XDG_STATE_HOME or HOME, the lane root can't be placed, and the block says why.
+        "lanes": {
+            "lane_root": None,
+            "error": "cannot place the lane root: set XDG_STATE_HOME or HOME to an absolute path",
+            "run": None,
+            "in_flight": {"slice": 0, "child": 0},
+            "running": [],
+            "unreconciled": [],
+            "unreadable_records": [],
+            "held": [],
+            "next_step": "none",
+        },
         "telemetry": TELEMETRY_OFF,
         "provenance": {
             "repo_root": str(repo),

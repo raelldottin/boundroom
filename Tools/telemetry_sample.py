@@ -54,6 +54,33 @@ class Run:
     sessions: list[tuple[str, str, float]] = field(default_factory=list)  # (runner, outcome, seconds)
     replays: list[bool] = field(default_factory=list)
     changes: dict[str, int] = field(default_factory=dict)  # kind -> files
+    peaks: dict[str, int] = field(default_factory=dict)  # kind -> most lanes in flight at once
+    # kind -> lanes in flight as one live export read them while the run lived. Each run in the
+    # sample is one sample per series, so it holds that one reading, not the run's final 0.
+    active: dict[str, int] = field(default_factory=dict)
+    admissions: dict[str, int] = field(default_factory=dict)  # result -> eligible slices at admissions
+
+
+def laned(
+    peaks: dict[str, int],
+    active: dict[str, int],
+    admissions: dict[str, int],
+    sessions: list[tuple[str, str, float]],
+    decisions: list[tuple[str, str]],
+    outcome: str = "ok",
+) -> Run:
+    """A run_lanes run: run_next's metrics for each lane's slice and each child's session, and the lane metrics."""
+    return Run(
+        "run_lanes",
+        outcome,
+        max(seconds for _, _, seconds in sessions) + 14,
+        decisions=decisions,
+        sessions=sessions,
+        replays=[True] * len(decisions),
+        peaks=peaks,
+        active=active,
+        admissions=admissions,
+    )
 
 
 def supervised(runner: str, session: str, seconds: float, decision: str, queue_status: str, replays: list[bool]) -> Run:
@@ -88,6 +115,29 @@ RUNS: tuple[Run, ...] = (
     Run("sync", "refused", 1),
     supervised("hermes", "ok", 980, "continue", "done", [True]),
     supervised("claude", "ok", 377, "stop_for_review", "done", [True, True]),
+    laned(
+        {"slice": 2},
+        {"slice": 2, "child": 0},
+        {"admitted": 2},
+        [("claude", "ok", 402), ("claude", "ok", 515)],
+        [("continue", "done"), ("continue", "done")],
+    ),
+    laned(
+        {"slice": 2},
+        {"slice": 1, "child": 0},  # read after the first lane ended: the peak was earlier
+        {"admitted": 3, "overlap": 2, "held": 1, "ceiling": 1},
+        [("codex", "ok", 288), ("claude", "ok", 610), ("claude", "nonzero", 74)],
+        [("continue", "done"), ("continue", "done"), ("failed", "failed")],
+        outcome="failed",  # the failed slice's exit code is the run's
+    ),
+    # A delegating slice: its planning session, then a plan of three children, two at once.
+    laned(
+        {"slice": 1, "child": 2},
+        {"slice": 1, "child": 2},
+        {"admitted": 1},
+        [("claude", "ok", 240), ("claude", "ok", 655), ("claude", "ok", 702), ("claude", "ok", 418)],
+        [("stop_for_review", "done")],
+    ),
 )
 
 
@@ -105,6 +155,12 @@ def record(run: Run, run_id: str, out: Path) -> Any:
         handle.metric("boundroom.slice.decisions", decision=decision, queue_status=queue_status)
     for kind, files in run.changes.items():
         handle.metric("boundroom.sync.changes", files, kind=kind)
+    for kind, count in run.peaks.items():
+        handle.metric("boundroom.lanes.peak", count, kind=kind)
+    if run.active:
+        handle.observe("boundroom.lanes.active", lambda: [(count, {"kind": kind}) for kind, count in run.active.items()])
+    for result, count in run.admissions.items():
+        handle.metric("boundroom.lanes.admission", count, result=result)
     handle.record_run(run.entry, run.outcome, run.seconds)
     data = handle._metric_reader.get_metrics_data()  # what the run's flush would export
     handle.flush()
@@ -121,6 +177,8 @@ def series_names(instrument: telemetry_metrics.Instrument) -> tuple[str, ...]:
     family = prometheus_name(instrument)
     if instrument.kind == "counter":
         return (family + "_total",)
+    if instrument.kind in ("gauge", "observable_gauge"):
+        return (family,)  # its unit, {lane}, is an annotation, which adds nothing
     return (family + "_bucket", family + "_count", family + "_sum")
 
 
@@ -153,7 +211,7 @@ def render(runs: Sequence[Run] = RUNS) -> str:
                 instrument = telemetry_metrics.BY_NAME[name]
                 base = {**{key: str(value) for key, value in point.attributes.items()}, "job": JOB, "instance": instance}
                 lines = families[name]
-                if instrument.kind == "counter":
+                if instrument.kind in telemetry_metrics.SINGLE_VALUE_KINDS:
                     lines.append(f"{series_names(instrument)[0]}{labels(base)} {number(point.value)} {timestamp}")
                     continue
                 bucket, count, total = series_names(instrument)
@@ -170,7 +228,7 @@ def render(runs: Sequence[Run] = RUNS) -> str:
     text = []
     for instrument in telemetry_metrics.CATALOGUE:
         family = prometheus_name(instrument)
-        text.append(f"# TYPE {family} {instrument.kind}")
+        text.append(f"# TYPE {family} {'gauge' if instrument.kind == 'observable_gauge' else instrument.kind}")
         if instrument.unit == "s":
             text.append(f"# UNIT {family} seconds")
         text.append(f"# HELP {family} {instrument.description}")

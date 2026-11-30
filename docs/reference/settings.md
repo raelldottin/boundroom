@@ -39,6 +39,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `include_blocked` | advanced | `false` | `--include-blocked` |  |  | Report blocked and deferred slices when none is eligible. |
 | `dry_run` | advanced | `false` | `--dry-run` |  |  | Decide without launching an agent or changing the queue. |
 | `reconcile` | advanced | `false` | `--reconcile` |  |  | Resolve the slices an interrupted run_lanes left in progress, from its attempt records, and run nothing. |
+| `recover` | advanced | `false` | `--recover` |  |  | Recover what a killed run_lanes left: keep each lane's work at a checkpoint ref, put slices that never landed back in the queue, remove the lanes' worktrees, and run nothing. |
 
 ## Policy
 

@@ -329,13 +329,13 @@ def _run(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, str
     content = telemetry_settings_resolved.capture == "content"
     for message in tracer.messages:
         print(message, file=sys.stderr)
+    workspace = Workspace(repo_root) if workspace is None else workspace
+    entry = workspace.entry_point  # run_next, or run_lanes for its lane controller
     with contextlib.ExitStack() as stack:
         # The flush is bounded and an exporter failure never changes the verdict or the exit code.
         stack.callback(tracer.flush)
         root = stack.enter_context(
-            tracer.span(
-                "boundroom.run", entry="run_next", run_id=tracer.run_id, queue_kind="board" if args.kanban_board else "json"
-            )
+            tracer.span("boundroom.run", entry=entry, run_id=tracer.run_id, queue_kind="board" if args.kanban_board else "json")
         )
         telemetry_report["trace_id"] = telemetry.trace_id(root)
 
@@ -357,11 +357,11 @@ def _run(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, str
                 profile=profile,
                 profile_record=profile_record,
                 report_file=report_file,
-                workspace=Workspace(repo_root) if workspace is None else workspace,
+                workspace=workspace,
             )
             outcome = telemetry_metrics.run_outcome(code)
         finally:
-            tracer.record_run("run_next", outcome, time.monotonic() - started)
+            tracer.record_run(entry, outcome, time.monotonic() - started)
         tracer.annotate(root, exit_code=code)
         if code != 0:
             tracer.fail(root, "exit_nonzero")
@@ -1094,7 +1094,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             run.tracer.metric(
                 "boundroom.agent_session.duration",
                 time.monotonic() - session_started,
-                entry="run_next",
+                entry=workspace.entry_point,
                 outcome=session_outcome,
                 runner=run.requested_runner,
             )
@@ -1147,7 +1147,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             run.tracer.mark(
                 "boundroom.validation.replay", command=replay.command, base_sha=base_commit_sha, success=replay.success
             )
-            run.tracer.metric("boundroom.validation.replays", entry="run_next", success=replay.success)
+            run.tracer.metric("boundroom.validation.replays", entry=workspace.entry_point, success=replay.success)
         handoff_relative = repo_relative(handoff_path, work_root)
         handoff_commit_parent = policy.git_handoff_commit_parent(work_root, base_commit_sha, handoff_relative)
         proof_facts = (

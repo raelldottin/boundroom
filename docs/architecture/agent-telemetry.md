@@ -99,6 +99,29 @@ boundroom.run                      entry, run_id, repo, base commit, boundroom v
 
 A refusal, such as an out-of-scope path or a missing handoff, is an event on the span where it happened, carrying the same reason the decision report gives. `evaluate_handoff.py` emits the same `handoff.evaluate`, `validation.replay` and `decision` spans under its own `boundroom.run`.
 
+### Lanes (`run_lanes`)
+
+SPEC-014's lane controller (RA-LANE-009) adds two spans between the run and run_next's spans for a slice:
+
+```text
+boundroom.run                      entry=run_lanes, run_id, queue kind, exit code
+└── boundroom.lanes.run            ceiling, exit code
+    └── boundroom.lane             one per lane: slice id, lane kind, attempt id, outcome, integration, reason code
+        ├── boundroom.select … boundroom.board.record   run_next's spans for the lane's slice, unchanged
+        └── boundroom.lane         one per child lane of a delegating slice: child id, attempt id, parent attempt id, …
+            └── boundroom.agent_session                  the child's runner session, recorded as run_next records a slice's
+        └── boundroom.agent_session                       a delegating parent's revision session, purpose=revision
+        └── boundroom.agent_session                       its manual-proof session, purpose=proof
+```
+
+- **Parenting.** Every lane's steps run in a context of their own. A lane's span is started in that context with its parent passed explicitly: the run's `boundroom.lanes.run` for a slice's lane, the parent's lane span for a child lane. So lanes that run at once never parent each other's spans, whichever order the controller drives them in.
+- **Attributes.** `slice_id`; `lane_kind`, `slice` or `child`; `attempt_id`; for a child, `child_id` and `parent_attempt_id`; and, as the lane ends, `outcome`, `integration` (`fast_forward`, `merge` or `none`), `integration_outcome` (`landed` or `refused`, once integration finished) and `reason_code` when the lane failed or a child stopped. `outcome` is the queue status the lane's slice was recorded with (a child's verdict for a child lane), `refused` for a slice the run refused before claiming it, `interrupted` for a lane an interrupt or an error stopped, or `unrecorded`.
+- **Nothing private.** A lane's attributes are ids, fixed words and reason codes, never a reason's text, a path, a prompt or an objective. A lane's worktree is under the user's state directory, and run_next's reasons quote the worktree a slice ran in, so `run_lanes` hides its lane root: in every string attribute of the run it reads `<lane-root>`.
+- **A ceiling of one** records the same spans: `run_lanes` always runs a slice in a lane. SPEC-014's parity with `run_next` (invariant 6) covers queue writes, reports and exit codes, not telemetry. A dry run runs no lane and records run_next's spans only.
+- **`run_next` is unchanged.** Its spans, attributes and metrics are what they were, `entry=run_next` included. Under `run_lanes`, the spans and metrics run_next records for a slice say `entry=run_lanes`.
+- **Child, revision and manual-proof sessions** get what run_next gives a slice's session: the span with `boundroom.runner.requested` and `boundroom.runner.profile`, the trace context for the runner (`TRACEPARENT`, under the runner settings above), and a `boundroom.agent_session.duration` point.
+- **Interrupts.** An interrupt ends every lane span still open as `interrupted` before the run's spans end and flush. The session span inside such a lane ends only when its steps are closed, after the flush, so it isn't exported, as before lanes had spans.
+
 ### Sync lane
 
 `boundroom.run` with `entry=sync`, plus `boundroom.sync.verify` (pin, expected remote, result), `boundroom.sync.plan` (file count, drift count) and `boundroom.sync.write`. These spans come from the sync tool's Python core. The shell wrapper only passes settings.
@@ -135,6 +158,7 @@ A span whose step failed or was blocked gets the OpenTelemetry status ERROR. Its
 | `boundroom.decision` | the verdict is `failed`, `stop_failed`, `stop_blocked` or `reject` | the verdict, or for run_next's own stops `agent_exit_nonzero`, `agent_timeout`, `handoff_missing`, `handoff_invalid`, `handoff_slice_mismatch`, `git_error` or `supervisor_error` |
 | `boundroom.agent_session` | the runner exits non-zero | `agent_exit_nonzero`, or `agent_timeout` for exit 124 |
 | `boundroom.run` | the process exits non-zero, including the sync tool's `--check` finding drift | `exit_nonzero`; `refused` for a sync refusal |
+| `boundroom.lane` | the lane's slice, or the child, failed, or an interrupt or an error stopped the lane | the failure's reason code, such as `agent_exit_nonzero` or `lane_integration_conflict`; `interrupted` |
 | `boundroom.sync.*` | the step was refused | `refused` |
 | any span | an exception escapes it | `exception:<ClassName>` |
 
@@ -182,22 +206,29 @@ Metrics are recorded only when telemetry is on, through the same off-by-default 
 | `boundroom.agent_session.duration` | histogram | `s` | `entry`, `outcome`, `runner` | Wall-clock time of one agent session, as the supervisor timed it. |
 | `boundroom.validation.replays` | counter | `1` | `entry`, `success` | One per validation command the supervisor replayed. |
 | `boundroom.sync.changes` | counter | `1` | `kind` | Files the sync tool wrote into a consumer, or removed from it. |
+| `boundroom.lanes.active` | observable gauge | `{lane}` | `kind` | The lanes `run_lanes` has in flight now, read each time metrics are collected (RA-LANE-009). |
+| `boundroom.lanes.peak` | gauge | `{lane}` | `kind` | The most lanes `run_lanes` had in flight at once during the run. |
+| `boundroom.lanes.admission` | counter | `1` | `result` | One per admitted slice as its lane starts, and one per slice held at each `run_lanes` admission, by why. |
 
 Each attribute has a fixed vocabulary:
 
-- `entry`: `run_next`, `evaluate_handoff`, `sync`, `benchmark`.
+- `entry`: `run_next`, `evaluate_handoff`, `sync`, `benchmark`, `run_lanes`.
 - `outcome` on runs: `ok` (exit 0), `failed` (any other exit code), `refused` (a sync refusal), `error` (an exception escaped). It describes the process, not the slice: run_next exits 0 after a `stop_failed` verdict, which `boundroom.slice.decisions` records.
 - `outcome` on sessions: `ok`, `nonzero`, `timeout` (exit 124, or the supervisor's own session timeout), `error`.
 - `decision`: `continue`, `stop`, `stop_for_review`, `stop_blocked`, `stop_failed`, `failed`, `accept`, `reject`.
 - `queue_status`: `queued`, `in_progress`, `blocked`, `deferred`, `done`, `failed`.
 - `runner`: `auto`, `claude`, `codex`, `hermes`. It is the runner asked for; `auto` stays `auto`.
-- `success`: `true`, `false`. `kind`: `synced`, `removed`.
+- `success`: `true`, `false`. `kind` on sync changes: `synced`, `removed`.
+- `kind` on lanes: `slice` (a slice's own lane) or `child` (a child lane of a delegating slice).
+- `result`: `admitted`, counted as each admitted slice's lane starts (a slice admitted beside one whose lane stops the run never starts), or the hold's reason from `lane_admission`: `overlap`, `held`, `exclusive`, `ceiling`, `budget`. Admission runs each time a lane or a child lane ends, so a slice held across several admissions is counted at each.
+
+**Lanes now, and the peak.** `boundroom.lanes.active` is how many lanes run at the moment it is read; `boundroom.lanes.peak` is the most that ran at once during the run. They differ whenever lanes start and finish at different times. A gauge read only at the final flush, when no lane runs, would always read 0, so `run_lanes` exports both while the run lives (below). `active` is an observable gauge: `Telemetry.observe` registers a function that reads the controller's count of lanes in flight each time metrics are collected. `peak` is raised each time the lanes in flight of a kind pass the run's peak. Their unit is the UCUM annotation `{lane}` rather than `1`, because a Prometheus backend names a gauge of unit `1` with a `_ratio` suffix.
 
 A value outside its vocabulary is recorded as `other`, and a key outside the list is dropped, so the number of series stays bounded. No id, path, slice name, command or free text is a metric attribute; those belong on spans. A test fails when code records an instrument the catalogue lacks, or the catalogue lists one nothing records.
 
-**Where metrics go.** They are held in an in-memory reader and collected once, when the run flushes. Nothing is exported on a timer.
+**Where metrics go.** They are held in an in-memory reader and collected once, when the run flushes. The one exception is `run_lanes`'s live export of its two lane gauges (`Telemetry.start_live`): in `otlp` mode a background thread sends just those two to `/v1/metrics` every 15 seconds and whenever a lane starts or ends, with the run's headers, and the flush stops it first; in `file` mode their points are appended at each lane start or end, each line with `"live": true`. Every other entry point, `run_next` included, exports nothing on a timer.
 
-- `file`: one JSON object per data point in `<run_id>.metrics.jsonl`, beside the spans file. A counter gives `value`. A histogram gives `histogram` with `count`, `sum`, `min` and `max`. Each line also has `name`, `kind`, `unit`, `attributes`, `time_unix_nano`, `run_id`, `trace_id` and `resource`.
+- `file`: one JSON object per data point in `<run_id>.metrics.jsonl`, beside the spans file. A counter or a gauge, observable or not, gives `value`. A histogram gives `histogram` with `count`, `sum`, `min` and `max`. Each line also has `name`, `kind`, `unit`, `attributes`, `time_unix_nano`, `run_id`, `trace_id` and `resource`.
 - `otlp`: OTLP/HTTP to the endpoint's `/v1/metrics`, with the same headers as traces. A bare endpoint gets `/v1/metrics`. One ending in `/v1/traces` gets `/v1/metrics` in its place. Any other path names a traces URL whose metrics URL Boundroom can't know, so metrics aren't sent, and stderr says so. `run_id` and `trace_id` aren't data-point attributes here, because they would make every run its own series.
 
 Every histogram is a duration and is exported with explicit bucket bounds, in seconds: `1, 2, 5, 10, 30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200` (`DURATION_BUCKETS_SECONDS`). That replaces Logfire's default view, an exponential histogram, which a Prometheus-compatible backend can store only as a native histogram. An [example dashboard](https://github.com/raelldottin/boundroom/blob/main/automation/examples/telemetry/README.md) reads the catalogue from such a backend (SPEC-009 RA-ENT-010).

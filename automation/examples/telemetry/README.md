@@ -8,6 +8,7 @@
 - **Slices:** the supervisor's verdicts, and the queue status it wrote with each.
 - **Agent sessions:** sessions by runner and outcome, session duration by runner, and the average session.
 - **Validation and sync:** validation replays by result, files the sync tool wrote or removed, and syncs it refused.
+- **Lanes:** lanes running over time, by kind, from the live export `run_lanes` sends while a run lives; the most lanes a run had in flight at once, by kind; and the admission decisions: slices admitted, and slices held and why. The running count and the peak differ whenever lanes start and finish at different times, and the running count reads 0 at each run's end. Each run reports its own peak, so that panel takes the highest (`max`), not the sum. In the sample, each `run_lanes` run's running count is one live export's reading.
 
 A run's outcome describes the process. A slice that ends `stop_failed` still exits 0, so look for it under **Slices**.
 
@@ -21,6 +22,7 @@ The dashboard's queries assume the standard OpenTelemetry to Prometheus names, w
 | --- | --- |
 | `boundroom.runs` (counter) | `boundroom_runs_total` |
 | `boundroom.run.duration` (histogram, seconds) | `boundroom_run_duration_seconds_bucket`, `_count`, `_sum` |
+| `boundroom.lanes.active`, `boundroom.lanes.peak` (gauges, `{lane}`) | `boundroom_lanes_active`, `boundroom_lanes_peak`: a unit in braces adds no suffix |
 | `service.name` | `job` (the dashboard's Job variable, `boundroom` unless you set another) |
 | `service.instance.id` | `instance` |
 
@@ -32,7 +34,7 @@ If your backend keeps the dotted names, adjust the queries.
 
 ## Trying it with the sample data
 
-`sample-metrics.om` holds 20 synthetic runs on 2026-11-16 (UTC), one every 20 minutes. They are recorded through Boundroom's own telemetry and named as Prometheus stores them. Load it into a Prometheus you run:
+`sample-metrics.om` holds 23 synthetic runs on 2026-11-16 (UTC), one every 20 minutes. They are recorded through Boundroom's own telemetry and named as Prometheus stores them. Load it into a Prometheus you run:
 
 ```bash
 promtool tsdb create-blocks-from openmetrics automation/examples/telemetry/sample-metrics.om ./boundroom-sample-data
