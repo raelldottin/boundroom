@@ -30,10 +30,10 @@ from pydantic import Field
 from automation.schemas.models import (
     Contract,
     NonEmptyStr,
-    NonEmptyStrList,
     Omittable,
     ProofLevel,
     QueuePolicy,
+    RepoPaths,
     SliceQueue,
     StrList,
 )
@@ -86,7 +86,7 @@ class KanbanSlicePolicy(Contract):
     """The policy fields Kanban has no source for, owned by Boundroom per task."""
 
     domain: NonEmptyStr
-    allowed_paths: NonEmptyStrList
+    allowed_paths: RepoPaths
     required_validations: StrList
     max_files_changed: Annotated[int, Field(ge=1)]
     notes: str = ""

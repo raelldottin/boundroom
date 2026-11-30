@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from automation.supervisor import run_lanes
+from automation.supervisor import run_lanes, run_next, runner_profile
 from automation.tests.run_lanes_fixtures import (
     QUEUE,
     Repo,
@@ -197,6 +199,124 @@ def test_neither_a_child_lane_s_runner_nor_a_revision_session_can_push(tmp_path,
         assert "## No push" in (repo.snapshots / f"{key}.prompt").read_text(encoding="utf-8")
     assert remote_refs(remote) == []
     assert repo.statuses() == {P: "done"}
+
+
+# --- 2b. the push guard needs Git 2.46 (owner decision on #323, 2026-11-30) --------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "refused"),
+    [
+        ("git version 2.46.0", False),
+        ("git version 2.54.0 (Apple Git-157)\n", False),
+        ("git version 2.46.0.windows.1", False),
+        ("git version 2.100.1", False),  # compared as numbers, not text
+        ("git version 3.0", False),
+        ("git version 2.45.2", True),
+        ("git version 2.39.5 (Apple Git-154)", True),
+        ("git version 1.99.9", True),
+        ("", True),  # an unknown version fails closed
+        ("not git at all", True),
+    ],
+)
+def test_the_push_guard_refuses_a_git_older_than_2_46_or_one_it_cannot_read(output, refused):
+    refusal = runner_profile.push_guard_refusal(output)
+    if not refused:
+        assert refusal is None
+        return
+    assert refusal is not None
+    assert "needs Git 2.46 or later" in refusal
+    assert "package manager" in refusal and "mise" in refusal
+
+
+def old_git(tmp_path: Path, monkeypatch, version: str = "2.45.2", *, after: int = 0) -> None:
+    """Put a ``git`` first on PATH that reports *version*, after *after* answers of 2.54.0, and runs the real Git otherwise."""
+    real = shutil.which("git")
+    assert real is not None
+    directory = tmp_path / "old-git"
+    directory.mkdir()
+    script = directory / "git"
+    count = shlex.quote(str(directory / "count"))
+    script.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
+        f"  echo x >> {count}\n"
+        f'  if [ "$(wc -l < {count})" -le {after} ]; then echo "git version 2.54.0"; else echo "git version {version}"; fi\n'
+        f'  exit 0\nfi\nexec {shlex.quote(real)} "$@"\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
+def test_run_lanes_refuses_to_start_a_runner_on_git_older_than_2_46(tmp_path, state, monkeypatch, dry_run):
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={})
+    old_git(tmp_path, monkeypatch)
+    before, head = repo.queue.read_text(encoding="utf-8"), repo.head()
+    outcome = run_lanes_over(repo, ["--dry-run"] if dry_run else [], monkeypatch)
+
+    assert outcome.exit_code == 78, outcome.stderr
+    assert outcome.stderr.startswith("stop: a lane's push guard needs Git 2.46 or later, and this Git is 2.45.2")
+    assert "mise" in outcome.stderr
+    assert (outcome.reports, outcome.snapshots) == ([], {})  # nothing claimed, and no runner started
+    assert (outcome.queue_text, outcome.head) == (before, head)
+
+
+def test_run_next_s_runner_still_starts_on_git_older_than_2_46(tmp_path, state, monkeypatch):
+    # run_next's runner may push by design, so the push guard, and the Git it needs, isn't run_next's.
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={})
+    old_git(tmp_path, monkeypatch)
+    outcome = run_next_over(repo, [], monkeypatch)
+
+    assert outcome.exit_code == 0, outcome.stderr
+    assert repo.statuses() == {A: "done"}
+
+
+def test_a_git_that_turns_old_after_the_start_check_fails_the_slice_and_starts_no_runner(tmp_path, state, monkeypatch):
+    # The start check sees 2.54.0; the lane runner's own check then sees 2.45.2. The slice fails under the supervisor,
+    # recorded in the queue and its attempt record, instead of the run stopping with the slice left in progress.
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={})
+    old_git(tmp_path, monkeypatch, after=1)
+    outcome = run_lanes_over(repo, [], monkeypatch)
+
+    assert outcome.exit_code == 2, outcome.stderr
+    assert repo.statuses() == {A: "failed"}
+    (report,) = outcome.reports
+    assert report["reason"].startswith("Supervisor error while running slice: a lane's push guard needs Git 2.46 or later")
+    assert report["lane"]["worktree_kept"] is True
+    assert outcome.snapshots == {}  # no runner started
+
+
+def test_no_lane_runner_starts_on_git_older_than_2_46_whoever_starts_it(tmp_path, state, monkeypatch):
+    # The check at the run's start is the one a person sees; this one, where every lane runner's environment is
+    # built, holds for any caller that skipped it, before any command is handed out to run.
+    repo = repo_with(tmp_path, slice_record(A, 10, allowed_paths=["docs/a/"]), behaviours={})
+    old_git(tmp_path, monkeypatch)
+    steps = run_next.agent_steps(
+        repo_root=repo.root,
+        queue_data={"policy": {"handoff_timeout_seconds": 60, "supervisor_owned_paths": [QUEUE]}},
+        slice_record=slice_record(A, 10),
+        prompt_text="prompt",
+        context_bundle={},
+        handoff_path=repo.root / "automation/handoffs/a.json",
+        command_template="true",
+        environ=dict(os.environ),
+        lane=True,
+    )
+    with pytest.raises(runner_profile.ProfileRefused, match="needs Git 2.46 or later"):
+        next(steps)
+    plain = run_next.agent_steps(
+        repo_root=repo.root,
+        queue_data={"policy": {"handoff_timeout_seconds": 60, "supervisor_owned_paths": [QUEUE]}},
+        slice_record=slice_record(A, 10),
+        prompt_text="prompt",
+        context_bundle={},
+        handoff_path=repo.root / "automation/handoffs/a.json",
+        command_template="true",
+        environ=dict(os.environ),
+    )
+    assert next(plain).command == "true"  # run_next's runner, lane=False, starts as before
+    plain.close()
 
 
 # --- 3. a supervisor-owned path is out of scope -----------------------------------------------------

@@ -14,6 +14,7 @@ the harness, which stays dict-based.
 from __future__ import annotations
 
 import os
+import posixpath
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
@@ -142,6 +143,32 @@ def owned_entry_prefix(entry: str) -> str:
     return PurePosixPath(prefix.strip()).as_posix() if prefix not in ("", "*", "**") else "."
 
 
+def outside_repository(entry: str) -> bool:
+    """Whether a path entry names a place outside the repository: absolute, home-anchored, or climbing out with ``..``.
+
+    Scope is repository-relative: Git reports changed paths relative to the worktree, and every lane
+    runs in a worktree of its own at another absolute path. So such an entry can never be inside a
+    slice's scope, while the runner profile would hand it to Claude Code, which reads ``/x`` and ``//x``
+    and ``~/x`` as places outside the repository (owner decision on #323).
+    """
+    stripped = entry.strip()
+    if stripped.startswith("/") or stripped == "~" or stripped.startswith("~/"):
+        return True
+    resolved = posixpath.normpath(PurePosixPath(stripped).as_posix()) if stripped else stripped
+    return resolved == ".." or resolved.startswith("../")
+
+
+def _inside_repository(entries: list[str]) -> list[str]:
+    """Refuse a path entry outside the repository (``outside_repository``), naming each one."""
+    outside = [entry for entry in entries if outside_repository(entry)]
+    if outside:
+        raise ValueError(
+            f"an entry outside the repository can never be in a slice's scope: {', '.join(repr(entry) for entry in outside)}; "
+            "write it relative to the repository's root"
+        )
+    return entries
+
+
 def _no_whole_repository(entries: list[str]) -> list[str]:
     """Refuse an owned entry that names the whole repository, such as ``.``, ``./`` or ``/**``.
 
@@ -156,9 +183,12 @@ def _no_whole_repository(entries: list[str]) -> list[str]:
     return entries
 
 
+# Repository-relative paths, such as a slice's allowed paths. An entry outside the repository is refused
+# (``_inside_repository``), a rule the generated JSON Schema doesn't express.
+RepoPaths = Annotated[NonEmptyStrList, AfterValidator(_inside_repository)]
 # The paths no slice may change. An entry naming the whole repository is refused (``_no_whole_repository``),
-# a rule the generated JSON Schema doesn't express.
-OwnedPaths = Annotated[NonEmptyStrList, AfterValidator(_no_whole_repository)]
+# and so is one outside it, rules the generated JSON Schema doesn't express.
+OwnedPaths = Annotated[NonEmptyStrList, AfterValidator(_no_whole_repository), AfterValidator(_inside_repository)]
 
 
 class QueuePolicy(Contract):
@@ -193,7 +223,7 @@ class SliceRecord(Contract):
     status: SliceStatus
     priority: Annotated[int, Field(ge=0)]
     domain: NonEmptyStr
-    allowed_paths: NonEmptyStrList
+    allowed_paths: RepoPaths
     required_validations: StrList
     depends_on: StrList
     max_files_changed: Annotated[int, Field(ge=1)]

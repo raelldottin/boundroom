@@ -74,6 +74,7 @@ import os
 import queue
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -135,6 +136,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Recover what a killed run left: keep each lane's work at refs/boundroom/checkpoints/<run_id>/<slice_id>, "
         "put each slice that never landed back in the queue, remove the lanes' worktrees, then stop; run_lanes then "
         "continues. With --dry-run, print what it would do and change nothing.",
+    )
+    parser.add_argument(
+        "--keep-proof-files",
+        action="store_true",
+        help="Keep the proof files a landed lane made and didn't commit, beside its handoff, as <handoff>.proofs/, "
+        "instead of removing them with its worktree. Kept only where no later run sees them as a change: under a "
+        "supervisor-owned path, or where Git ignores them.",
     )
     return parser
 
@@ -498,6 +506,7 @@ class LaneRun(run_next.Workspace):
         lane_root: Path,
         integration_ref: str,
         ceiling: int,
+        keep_proof_files: bool = False,
     ) -> None:
         super().__init__(repo_root)
         self.environ = environ
@@ -505,6 +514,8 @@ class LaneRun(run_next.Workspace):
         self.lane_root = lane_root
         self.integration_ref = integration_ref
         self.ceiling = ceiling
+        # Keep a landed lane's proof files beside its handoff, rather than removing them with its worktree.
+        self.keep_proof_files = keep_proof_files
         # The lanes in flight, in the order they started: from admission until their steps end.
         self.lanes: list[Lane] = []
         self.finished: queue.Queue[Finished] = queue.Queue()
@@ -628,9 +639,11 @@ class LaneRun(run_next.Workspace):
     def _admit_and_run(self, run: run_next.Run) -> int:
         stops: list[int] = []
         while True:
-            if not stops and self.store.changes_since(0):
-                # No slice starts from a queue someone else changed during the run (owner decision on #323).
-                print(run_next.QUEUE_CHANGED, file=sys.stderr)
+            reset = None if stops else run_next.queue_reset(self.store)
+            if reset:
+                # No slice starts from a queue someone else changed during the run to alter what it starts
+                # (owner decisions on #323); a change that alters nothing it could start lets admission go on.
+                print(reset, file=sys.stderr)
                 stops.append(0)
             if not stops:
                 queue_data = self.store.load()
@@ -1159,6 +1172,7 @@ class Lane(_Runner, run_next.Workspace):
         self.handoff_path: Optional[Path] = None
         self.delegation: Optional[Delegating] = None
         self.checkpoint: Optional[lane_recovery.Checkpoint] = None
+        self.kept_proofs: Optional[list[str]] = None  # the proof files --keep-proof-files kept, once the slice landed
         self.measured_paths: Optional[frozenset[str]] = None  # what the slice left changed, before the replay
         # Telemetry (RA-LANE-009): the lane's span, and how it ended once its record is let go.
         self.span: Optional[telemetry.OpenSpan] = None
@@ -1547,6 +1561,22 @@ class Lane(_Runner, run_next.Workspace):
             carry_handoff(self.repo_root, workspace.path, handoff_path, self.environ, drop_untracked=queue_status == "done")
             if queue_status == "done":
                 assert record.judgement is not None  # settle judged it
+                if self.controller.keep_proof_files:
+                    # Before the worktree goes: the final check has read the files, and the handoff just copied names each.
+                    # Keeping them never keeps the worktree: a failure here is a warning, and the worktree still goes.
+                    try:
+                        self.kept_proofs, warning = keep_proof_files(
+                            self.repo_root,
+                            workspace.path,
+                            handoff_path,
+                            self.slice_id,
+                            self.queue_policy.get("supervisor_owned_paths", []),
+                            self.environ,
+                        )
+                    except Exception as error:  # noqa: BLE001 - reported; the landed slice's cleanup goes on
+                        self.kept_proofs, warning = [], f"the proof files of slice {self.slice_id} weren't kept: {error}"
+                    if warning:
+                        print(f"warning: {warning}", file=sys.stderr)
                 lane_workspace.retain_or_remove(
                     self.repo_root, workspace, self.environ, done_and_integrated=True, recorded_head=record.judgement.head
                 )
@@ -1627,6 +1657,8 @@ class Lane(_Runner, run_next.Workspace):
                 "worktree_kept": kept,
                 "merge_commit": self.merge_commit,
                 "checkpoint": None if self.checkpoint is None else self.checkpoint.to_json(),
+                # Only with --keep-proof-files, for a slice that landed (owner decision on #323, 2026-11-30).
+                **({} if self.kept_proofs is None else {"kept_proof_files": self.kept_proofs}),
             }
         self.last_record = self.record
         self.record, self.process = None, None
@@ -2101,6 +2133,139 @@ def carry_handoff(repo_root: Path, lane: Path, handoff_path: Path, environ: Mapp
         handoff_path.unlink()
 
 
+def keep_proof_files(
+    repo_root: Path,
+    lane: Path,
+    handoff_path: Path,
+    slice_id: str,
+    supervisor_owned_paths: Sequence[str],
+    environ: Mapping[str, str],
+) -> tuple[list[str], Optional[str]]:
+    """Copy the proof files a landed lane made and didn't commit to ``<handoff>.proofs/``, beside its handoff.
+
+    ``--keep-proof-files`` (owner decision on #323, 2026-11-30). Without it, these files go when the
+    lane's worktree is removed, once they are no longer needed: the final check has read them and the
+    copied handoff records each proof's path and sha256. Committed proof files land with the slice's
+    commits either way, so only files Git doesn't track under ``automation/proofs/<slice id>/`` are
+    copied, regular files only, never through a symbolic link.
+
+    A file is kept beside a handoff in the repository only where no later run sees it as a change:
+    under a supervisor-owned path, which the start check and the scope check allow, or where Git
+    ignores it. Beside a handoff outside the repository (a ``--handoff-dir`` elsewhere), every file is
+    kept. Nothing is written inside the lane's worktree, and an existing file is never overwritten.
+
+    Returns the kept files, repository-relative, or absolute outside the repository, and a warning
+    naming any file that wasn't kept.
+    """
+    proofs = f"automation/proofs/{slice_id}"
+    listed = _git(lane, environ, "ls-files", "-z", "--others", "--", f"{proofs}/")
+    if listed.returncode != 0:
+        return [], f"the proof files of slice {slice_id} weren't kept: Git couldn't list them: {listed.stderr.strip()}"
+    names = sorted(name for name in listed.stdout.split("\0") if name)
+    if not names:
+        return [], None
+    source_root = lane.resolve() / proofs
+    try:
+        target_handoff = repo_root / handoff_path.relative_to(lane)
+    except ValueError:
+        target_handoff = handoff_path  # a --handoff-dir given as an absolute path, which may still be in the repository
+    root, raw_dir = repo_root.resolve(), target_handoff.parent
+    handoff_dir = raw_dir.resolve()
+    # Inside or outside the repository by where the directory really is, not by how the path was spelled.
+    inside = handoff_dir.is_relative_to(root)
+    destination = handoff_dir / f"{target_handoff.stem}.proofs"
+    targets = {name: destination / Path(name).relative_to(proofs) for name in names}
+    refused: dict[str, str] = {}
+    if (lane / proofs).resolve() != source_root:
+        refused = {name: "automation/proofs is reached through a symbolic link" for name in names}
+    elif raw_dir.is_relative_to(repo_root) and handoff_dir != root / raw_dir.relative_to(repo_root):
+        refused = {name: "the handoff directory is reached through a symbolic link" for name in names}
+    elif inside:
+        relative = {name: target.relative_to(root).as_posix() for name, target in targets.items()}
+        unowned = set(policy.out_of_scope_paths(list(relative.values()), [], list(supervisor_owned_paths)))
+        ignored = _ignored(repo_root, [path for path in relative.values() if path in unowned], environ)
+        refused = {
+            name: f"{path} would be a change a later run sees: it is neither supervisor-owned nor ignored by Git"
+            for name, path in relative.items()
+            if path in unowned and path not in ignored
+        }
+    kept: list[str] = []
+    for name in names:
+        if name in refused:
+            continue
+        source, target = lane / name, targets[name]
+        if source.is_symlink() or not source.is_file() or not source.resolve().is_relative_to(source_root):
+            refused[name] = "it isn't a regular file inside the slice's proofs directory"
+            continue
+        # destination is a resolved path, so a directory on the way that is a link would send the copy elsewhere.
+        linked = next((path for path in (target.parent, *target.parent.parents) if path.is_symlink()), None)
+        if linked is not None:
+            refused[name] = f"{linked} is a symbolic link"
+            continue
+        if target.exists():
+            refused[name] = f"{target} is already there"
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            problem = _copy_regular(source, target)
+        except OSError as error:  # a file where a directory should be, a full disk: this file isn't kept
+            problem = f"it couldn't be copied: {error}"
+        if problem:
+            refused[name] = problem
+            continue
+        kept.append(target.relative_to(root).as_posix() if inside else str(target))
+    if not refused:
+        return kept, None
+    reasons = "; ".join(f"{name}: {reason}" for name, reason in refused.items())
+    verb = "weren't kept" if not kept else "weren't all kept"
+    return kept, f"the proof files of slice {slice_id} {verb}, and went with the lane's worktree: {reasons}"
+
+
+def _copy_regular(source: Path, target: Path) -> Optional[str]:
+    """Copy *source* to a new *target*, following no symbolic link at either end; why not, or None once copied.
+
+    The source is opened without following a link and must be a regular file, so a link swapped in
+    after the checks above is refused rather than read; the target is created new, never overwritten.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        reading = os.open(source, os.O_RDONLY | nofollow)
+    except OSError as error:
+        return f"it can't be opened as a regular file: {error.strerror}"
+    try:
+        if not stat.S_ISREG(os.fstat(reading).st_mode):
+            return "it isn't a regular file"
+        try:
+            writing = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
+        except OSError as error:
+            return f"{target} can't be created: {error.strerror}"
+        try:
+            with os.fdopen(writing, "wb") as out, os.fdopen(os.dup(reading), "rb") as data:
+                shutil.copyfileobj(data, out)
+        except OSError:
+            target.unlink(missing_ok=True)  # no half-copied file left behind, unlisted
+            raise
+    finally:
+        os.close(reading)
+    return None
+
+
+def _ignored(repo_root: Path, paths: Sequence[str], environ: Mapping[str, str]) -> set[str]:
+    """Which of *paths* Git ignores in the repository's worktree, from one ``git check-ignore`` call."""
+    if not paths:
+        return set()
+    done = subprocess.run(
+        ["git", "check-ignore", "-z", "--stdin"],
+        cwd=repo_root,
+        env=dict(environ),
+        input="\0".join(paths) + "\0",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {path for path in done.stdout.split("\0") if path} if done.returncode in (0, 1) else set()
+
+
 # ---------------------------------------------------------------------------------------------------
 # The command
 # ---------------------------------------------------------------------------------------------------
@@ -2174,6 +2339,9 @@ def _start(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, s
     if integration_ref is None:
         print("stop: HEAD is detached. Lanes land on a branch: check out the branch they should land on.", file=sys.stderr)
         return REFUSED
+    # Before anything is claimed, and in a dry run too, so it shows what a run would do: every runner this run
+    # starts gets the push guard, which needs Git 2.46 (owner decision on #323). main reports it, exit 78.
+    runner_profile.require_push_guard_git(environ)
     if args.dry_run:
         # The run's slice limit, as run_next's _supervise computes it.
         budget = (
@@ -2186,7 +2354,13 @@ def _start(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, s
         for line in admission_lines(queue_data, ceiling.lanes, budget):
             print(line, file=sys.stderr)
     lanes = LaneRun(
-        repo_root, environ, queue_path=queue_path, lane_root=lane_root, integration_ref=integration_ref, ceiling=ceiling.lanes
+        repo_root,
+        environ,
+        queue_path=queue_path,
+        lane_root=lane_root,
+        integration_ref=integration_ref,
+        ceiling=ceiling.lanes,
+        keep_proof_files=bool(settings.resolve("keep_proof_files", sources).value),
     )
     with lane_recovery.interrupt_handling(lanes.running, lanes.interrupted):
         return run_next._run(args, repo_root=repo_root, environ=environ, workspace=lanes)

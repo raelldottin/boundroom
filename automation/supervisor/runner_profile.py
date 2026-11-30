@@ -20,6 +20,7 @@ import fcntl
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import tempfile
@@ -468,6 +469,48 @@ def lane_environment(environ: Mapping[str, str], remotes: Remotes = Remotes()) -
     inherited = env.get("GIT_CONFIG_PARAMETERS", "").strip()
     env["GIT_CONFIG_PARAMETERS"] = f"{inherited} {added}" if inherited else added
     return env
+
+
+# The first Git whose empty ``remote.<name>.pushurl`` clears the push URLs the configuration files give
+# (``lane_git_config``). An older one adds an empty entry instead, so a push URL that begins a fetch URL
+# stays open to a lane's runner (owner decision on #323, 2026-11-30).
+PUSH_GUARD_GIT = (2, 46)
+_GIT_VERSION = re.compile(r"\bgit version ((\d+)\.(\d+)\S*)")
+
+
+def push_guard_refusal(version_output: str) -> Optional[str]:
+    """Why a lane's runner may not start with the Git that printed *version_output* (``git --version``), or None.
+
+    The push guard needs ``PUSH_GUARD_GIT``. A Git whose version can't be read is refused too: the
+    guard fails closed. Boundroom installs nothing; the person installs a newer Git.
+    """
+    match = _GIT_VERSION.search(version_output)
+    if match and (int(match.group(2)), int(match.group(3))) >= PUSH_GUARD_GIT:
+        return None
+    this = f"this Git is {match.group(1)}" if match else "this Git's version can't be read"
+    shown = version_output.strip().splitlines()[0] if version_output.strip() else "git --version printed nothing"
+    return (
+        f"a lane's push guard needs Git {PUSH_GUARD_GIT[0]}.{PUSH_GUARD_GIT[1]} or later, and {this} (`{shown}`). "
+        "On an older Git, a remote whose push URL begins its fetch URL could still be pushed to from a lane's runner. "
+        "Install a newer Git, for example with your system's package manager or with mise "
+        "(https://mise.jdx.dev/getting-started.html), put it first on PATH, and run again."
+    )
+
+
+def git_version_output(environ: Mapping[str, str]) -> str:
+    """What ``git --version`` prints with *environ*, the Git a runner with that environment runs; "" when it can't run."""
+    try:
+        done = subprocess.run(["git", "--version"], env=dict(environ), capture_output=True, text=True, check=False)
+    except OSError:
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def require_push_guard_git(environ: Mapping[str, str]) -> None:
+    """Refuse (``ProfileRefused``) when the Git a lane runner with *environ* runs is too old for its push guard."""
+    refusal = push_guard_refusal(git_version_output(environ))
+    if refusal:
+        raise ProfileRefused(refusal)
 
 
 def configured_remotes(worktree: Path, environ: Mapping[str, str]) -> Remotes:

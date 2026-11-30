@@ -399,6 +399,15 @@ SETTINGS: tuple[Setting, ...] = (
         default=False,
         flags=(_flag("run_lanes", "--recover"),),
     ),
+    Setting(
+        "keep_proof_files",
+        "work source",
+        "advanced",
+        "Keep the proof files a landed lane made and didn't commit, beside its handoff, instead of removing them with "
+        "its worktree once the final check has read them; kept only where no later run sees them as a change.",
+        default=False,
+        flags=(_flag("run_lanes", "--keep-proof-files"),),
+    ),
     # --- memory ---------------------------------------------------------------------------------
     Setting(
         "memory_config",

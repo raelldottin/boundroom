@@ -110,6 +110,8 @@ class JsonQueue:
         self.lane_slice_ids = lane_slice_ids
         self.seen: Optional[bytes] = None  # the file as this store last wrote it, or last found it changed
         self.changes: list[policy.QueueChange] = []  # every change someone else made to it, in order
+        self.reviewed = 0  # how many of them ``resets`` has reviewed
+        self.reset_by: list[str] = []  # what those changes did that resets the run, in order
 
     def load(self) -> dict:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
@@ -139,6 +141,16 @@ class JsonQueue:
         """The changes someone else made to the queue file since *mark*, the latest included."""
         self._notice()
         return self.changes[mark:]
+
+    def resets(self) -> tuple[str, ...]:
+        """What the changes someone else made to the queue file this run did that resets the run (``policy.run_resets``).
+
+        Changes are only ever appended, so each is reviewed once, however often the run asks.
+        """
+        changes = self.changes_since(self.reviewed)
+        self.reviewed += len(changes)
+        self.reset_by += policy.run_resets(changes)
+        return tuple(dict.fromkeys(self.reset_by))
 
     def own_paths(self) -> list[Path]:
         """The files this store writes: the queue file, once it has written it."""
@@ -215,6 +227,10 @@ class KanbanQueue:
     def changes_since(self, mark: int) -> list[policy.QueueChange]:
         """The board records each change itself, under its claims; there is no file for someone else to edit."""
         return []
+
+    def resets(self) -> tuple[str, ...]:
+        """Nothing resets a run from outside: the board has no file for someone else to edit."""
+        return ()
 
     def own_paths(self) -> list[Path]:
         """The board isn't in the repository, so nothing this store writes is."""
@@ -873,20 +889,32 @@ def _supervise(
 
 
 QUEUE_CHANGED = (
-    "stop: the queue file was changed outside the supervisor during this run, so no other slice starts un"
-    "til a person has looked at the change; run again once it is reviewed."
+    "stop: the queue file was changed outside the supervisor during this run in a way that changes what it could "
+    "start next, so no other slice starts in it; look at the change, then run again: the next run reads the edited queue."
 )
+
+
+def queue_reset(store: JsonQueue | KanbanQueue) -> Optional[str]:
+    """The line that stops a run once someone else's change to the queue file during it changes what it could start, or None.
+
+    A change that doesn't, such as a note on a done slice, lets the run go on (``policy.run_resets``,
+    owner decision on #323, 2026-11-30).
+    """
+    resets = store.resets()
+    return f"{QUEUE_CHANGED} What changed: {'; '.join(resets)}." if resets else None
 
 
 def supervise_in_order(run: Run, workspace: Workspace) -> int:
     """Select and run slices one after another until one stops the run, or none is eligible.
 
-    No slice starts once someone else has changed the queue file during the run: the next slice
-    would be chosen from a queue a runner may have changed (SPEC-014, owner decision on #323).
+    No slice starts once someone else's change to the queue file during the run changes what the
+    run could start: the next slice would be chosen from a queue a runner may have steered (SPEC-014,
+    owner decisions on #323). Any other change is noted, and the run goes on.
     """
     while True:
-        if run.store.changes_since(0):
-            print(QUEUE_CHANGED, file=sys.stderr)
+        reset = queue_reset(run.store)
+        if reset:
+            print(reset, file=sys.stderr)
             return 0
         queue_data = run.store.load()
         selection = workspace.select(queue_data, run.args.include_blocked)
@@ -1279,6 +1307,8 @@ def agent_steps(
         # None, the process's own environment, unless something was added or another one injected.
         env = {**base, **extra_env} if extra_env else (None if base is os.environ else dict(base))
         if lane:
+            # run_lanes refuses an older Git before it claims anything; this holds for any caller that didn't.
+            runner_profile.require_push_guard_git(env or base)
             remotes = runner_profile.configured_remotes(repo_root, env or base)
             env = runner_profile.lane_environment(env or base, remotes)
         if profile is None:

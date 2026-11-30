@@ -702,11 +702,14 @@ class QueueEdits:
     """What changed in the queue file while a slice ran, other than by the supervisor's own writes.
 
     ``protected`` are changes the slice's verdict depends on, which fail it; ``notes`` are the
-    others, which the decision report records and which stop an autonomous run for review.
+    others, which the decision report records. ``resets`` are the changes, noted or protected, that
+    change what the run could start next (``run_resets``): they stop the run, and the next run reads
+    the edited queue. A note that resets nothing lets the run go on (owner decision on #323).
     """
 
     notes: tuple[str, ...] = ()
     protected: tuple[str, ...] = ()
+    resets: tuple[str, ...] = ()
 
     def report(self) -> dict[str, list[str]]:
         return {"notes": list(self.notes), "protected": list(self.protected)}
@@ -729,7 +732,8 @@ def review_queue_edits(changes: Sequence[QueueChange], slice_id: str) -> QueueEd
 
     Any other change, to another slice's entry or a slice added or removed, is a note. A note can't
     change this slice's verdict, which is judged against the policy and the entry as the claim wrote
-    them; ``stop_for_queue_edits`` keeps it from steering the rest of the run.
+    them. ``resets`` are the changes that would steer the rest of the run (``run_resets``), which
+    ``stop_for_queue_edits`` stops.
     """
     notes: list[str] = []
     protected: list[str] = []
@@ -764,7 +768,89 @@ def review_queue_edits(changes: Sequence[QueueChange], slice_id: str) -> QueueEd
         kept = [slice_id for slice_id in entries_before if slice_id in entries_after]
         if kept != [slice_id for slice_id in entries_after if slice_id in entries_before]:
             notes.append("the slices' order changed")
-    return QueueEdits(tuple(dict.fromkeys(notes)), tuple(dict.fromkeys(protected)))
+    return QueueEdits(tuple(dict.fromkeys(notes)), tuple(dict.fromkeys(protected)), run_resets(changes))
+
+
+# The statuses of the slices a run may still start: queued ones, and in-progress ones, which a lane holds
+# or which stop the run (an in-progress slice the queue gains is one more lane in flight to admission).
+_RUN_STATUSES = frozenset({"queued", "in_progress"})
+
+
+def run_resets(changes: Sequence[QueueChange]) -> tuple[str, ...]:
+    """The changes someone else made to the queue file that change what the run could start next, each listed once.
+
+    A run selects and admits slices from the queue as it reads it, so it must not go on from a queue
+    a runner could have changed to steer it: a runner can make any edit a person can, and no worker
+    may chain work (AGENTS.md). Such a change resets the run: nothing more starts in it, and the next
+    run reads the edited queue fresh. Owner decision on #323 (2026-11-30). A change resets the run when it:
+
+    - changes, adds or removes a slice the run could still select or that holds a lane: one that is
+      queued or in progress before or after the change, the running slice included;
+    - changes, adds or removes a slice that such a slice depends on, by its entry before or after the change;
+    - changes the queue's ``version`` or ``policy``;
+    - adds or removes any slice, or changes the slices' order: order breaks ties between slices of
+      one priority, and a slice's place decides which earlier handoff the next prompt quotes;
+    - leaves no valid queue: not JSON, or not valid against the schema or the integrity rules, which
+      the run's next read would refuse.
+
+    Any other change, such as a note on a done slice no queued one depends on, can't change which slice
+    starts next or how it is judged, so the run goes on past it.
+    """
+    resets: list[str] = []
+    for before, after in changes:
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            resets.append("the queue file wasn't a valid JSON queue")
+            continue
+        resets += [f"the queue's {key}" for key in ("version", "policy") if before.get(key) != after.get(key)]
+        entries_before, entries_after = _entries(before), _entries(after)
+        live = {
+            slice_id
+            for entries in (entries_before, entries_after)
+            for slice_id, item in entries.items()
+            if item.get("status") in _RUN_STATUSES
+        }
+        needed = live | {
+            dependency
+            for entries in (entries_before, entries_after)
+            for slice_id in live
+            for dependency in _dependencies(entries.get(slice_id))
+        }
+        for slice_id in sorted(needed):
+            was, now = entries_before.get(slice_id), entries_after.get(slice_id)
+            if was != now:
+                resets.append(f"slice {slice_id} {'added' if was is None else 'removed' if now is None else 'changed'}")
+        # Any slice added or removed: the next slice's prompt quotes the handoff of the slice before it in the queue
+        # (build_context.find_previous_handoff), so even a done slice's place in the queue steers what a runner reads.
+        for slice_id in sorted((set(entries_before) ^ set(entries_after)) - needed):
+            resets.append(f"slice {slice_id} {'added' if slice_id in entries_after else 'removed'}")
+        kept = [slice_id for slice_id in _slice_ids(before) if slice_id in entries_after]
+        if kept != [slice_id for slice_id in _slice_ids(after) if slice_id in entries_before]:
+            resets.append("the slices' order changed")
+        if not _valid_queue(after):
+            resets.append("the queue file isn't a valid queue")
+    return tuple(dict.fromkeys(resets))
+
+
+def _dependencies(entry: Optional[Mapping[str, Any]]) -> list[str]:
+    depends_on = (entry or {}).get("depends_on", [])
+    return [item for item in depends_on if isinstance(item, str)] if isinstance(depends_on, list) else []
+
+
+def _slice_ids(queue: Mapping[str, Any]) -> list[Any]:
+    slices = queue.get("slices")
+    return [item.get("slice_id") for item in slices if isinstance(item, Mapping)] if isinstance(slices, list) else []
+
+
+def _valid_queue(queue: Mapping[str, Any]) -> bool:
+    """Whether *queue* passes the schema and the integrity rules, with any number of slices in progress.
+
+    How many may be in progress depends on the lanes in flight, which this pure check can't see; a
+    change to an in-progress slice resets the run anyway.
+    """
+    if not validate_document(queue, SliceQueue).is_valid:
+        return False
+    in_progress = [item["slice_id"] for item in queue["slices"] if item["status"] == "in_progress"]
+    return not validate_queue_integrity(dict(queue), lane_slice_ids=in_progress)
 
 
 def restore_protected(current: Optional[Mapping[str, Any]], baseline: Mapping[str, Any], slice_id: str) -> dict[str, Any]:
@@ -807,12 +893,14 @@ def _entries(queue: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
 
 
 def stop_for_queue_edits(decision: CompletionDecision, edits: QueueEdits, slice_id: str) -> CompletionDecision:
-    """*decision*, but stopping for review where it would go on, when the queue changed while the slice ran.
+    """*decision*, but stopping for review where it would go on, when a change while the slice ran resets the run.
 
-    The next slice would be chosen from a queue someone else changed during this run, which a runner
-    could have done, so a person looks first. The verdict itself is unchanged.
+    The next slice would be chosen from a queue someone else changed to alter what the run starts,
+    which a runner could have done, so a person looks first and the next run reads the edited queue
+    (``run_resets``). A note that resets nothing leaves *decision* as it is, so the run goes on (owner
+    decision on #323, 2026-11-30). The verdict itself is unchanged either way.
     """
-    if not edits.notes or not decision.should_continue:
+    if not edits.resets or not decision.should_continue:
         return decision
     return replace(
         decision,
@@ -821,8 +909,9 @@ def stop_for_queue_edits(decision: CompletionDecision, edits: QueueEdits, slice_
         next_slice_id=None,
         stop_reason=(
             f"The queue file was changed outside the supervisor while slice {slice_id} ran ("
-            + "; ".join(edits.notes)
-            + "); stop for human review before the run goes on."
+            + "; ".join(edits.resets)
+            + "), which changes what this run could start next; stop for human review before the run goes on, "
+            "and the next run reads the edited queue."
         ),
     )
 
