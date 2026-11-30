@@ -23,7 +23,7 @@ The **Kanban / Hindsight / Swarm Wiki top layer is P0**. Complete its explicit a
 | P0.5 | Fleet rollout and open-source acceptance | Canary each opted-in consumer/project/profile; migrate without losing ByteRover history or cross-bank isolation; license and local-stack audit | Exact pins, owner-approved project licenses, SBOM/third-party notices, closed-egress self-hosted proof, rollback rehearsal |
 | P1 | Resume supervisor roadmap | Consumer adoption/smoke proof; harden provenance, queue projections, handoff and validation contracts; CI/security/coverage and performance evidence | Tests on real pinned consumer snapshots; clean stops |
 | P2 | Effectiveness research (parallel, exempt from P0 ordering) | Continue model-pinned calibration and plan/startup visibility under explicit owner authorization; preserve provider/phase isolation | Verified actual per-phase artifacts and timings, no provider substitutions; explicit run authorization |
-| P3 | Optional ontology | Only after stable board/memory/wiki + supervisor adoption: typed Project/Component/Capability/Risk/Policy/EvidenceType IDs and deterministic resolver, later optional JSON-LD/OWL/SHACL | Consumer-owned extensions; no ontology database in supervisor |
+| P3 | Optional ontology | Only after stable board/memory/wiki + supervisor adoption: typed Project/Component/Capability/Risk/Policy/EvidenceType IDs and deterministic resolver, later optional JSON-LD/OWL/SHACL. [SPEC-015](architecture/information-hierarchy.md) (proposed) would bring the projection and check parts forward: a vocabulary, a control-plane model and resolver, named rules, read-only projections and provenance, and consumer Component IDs in lane plans | Consumer-owned extensions; no ontology database in supervisor |
 
 P0.1–P0.3 can be designed/tested independently; **P0.4 depends on all three**. P0.5 requires P0.4. The P1 and P3 order describes feature expansion rather than forbidding urgent bounded bug/security fixes; P2 runs in parallel under the benchmark exemption above.
 
@@ -73,7 +73,7 @@ Full-stack open source means **OSI-approved source licenses** for all required s
 - **Effectiveness calibration:** continues in parallel under the benchmark exemption. Retain pinned NVIDIA `z-ai/glm-5.3-flash` (glm-5.3 reached end of life on 2026-10-28), instances, workflow input configuration and experimental isolation unless a **separate** change/dispatch is authorized. For current run status and diagnostics, see [the effectiveness benchmark workflow](workflows/effectiveness-benchmark.md); do not treat a workflow check as proof that a lane completed.
 - **Provider availability:** preflight/cap failures due to NVIDIA 404/403 or stalls are infrastructure failures, not zero effectiveness scores; do not silently swap provider or model.
 - **Consumer adoption:** continue exact-pin, manifest-owned snapshot distribution, domain-owned queues/credentials, independent proof ladder and consumer smoke testing.
-- **Ontology:** defer until the Kanban/memory/wiki factory and supervisor interfaces are stable; it must not become a competing task store.
+- **Ontology:** defer until the Kanban/memory/wiki factory and supervisor interfaces are stable; it must not become a competing task store. [SPEC-015](architecture/information-hierarchy.md), proposed and not implemented, asks the owner to bring forward its projection and check parts, which add no store of record and no authority (its decision 1). The domain ontology stays here.
 
 ## Stop and review rules
 
