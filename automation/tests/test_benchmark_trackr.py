@@ -835,7 +835,9 @@ def _alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    # The real ps by its path: fake_ps puts a double that knows no process first on PATH, so
+    # "ps" called every process gone and these assertions could not fail.
+    state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return bool(state) and not state.startswith("Z")
 
 

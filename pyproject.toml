@@ -21,6 +21,8 @@ dev = [
     "ty==0.0.107",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
+    # Runs the suite in parallel (Makefile, coverage.yml); owner-approved 2026-11-29.
+    "pytest-xdist==3.8.0",
     "coverage==7.17.0",
     "mkdocs-material==9.8.2",
     "pip-audit==2.10.1",

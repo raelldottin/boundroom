@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -146,6 +147,19 @@ class StubWitness:
 
     def wrap(self, runner):
         return runner
+
+
+def _alive(pid: int) -> bool:
+    """Whether the process runs: a zombie no one has reaped yet (no init in a container) has ended."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # The real ps by its path: fake_ps puts a double that knows no process first on PATH.
+    state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
 
 def stub_witnesses(*stubs: StubWitness):
@@ -536,7 +550,7 @@ class AgentBudgetTests(unittest.TestCase):
     def test_a_session_that_ignores_the_signal_still_cannot_outlive_its_budget(self) -> None:
         with tempfile.TemporaryDirectory() as workspace:
             started = time.monotonic()
-            with unittest.mock.patch.object(benchmark_adapter, "AGENT_TERMINATION_GRACE_SECONDS", 1):
+            with unittest.mock.patch.object(benchmark_adapter, "AGENT_TERMINATION_GRACE_SECONDS", 0.2):
                 returncode = benchmark_adapter._subprocess_runner("trap '' TERM; sleep 30", Path(workspace), os.environ, 1)
             elapsed = time.monotonic() - started
         self.assertEqual(benchmark_adapter.AGENT_TIMEOUT_RETURNCODE, returncode)
@@ -549,11 +563,16 @@ class AgentBudgetTests(unittest.TestCase):
     def test_the_timeout_collects_what_the_session_spawned(self) -> None:
         """An abandoned tool subprocess would spend the next cell's wall clock as well."""
         with tempfile.TemporaryDirectory() as workspace:
-            marker = Path(workspace) / "outlived-the-kill"
-            command = f"( sleep 2; touch {marker} ) & sleep 30"
+            pid_file = Path(workspace) / "spawned.pid"
+            # The session spawns a tool subprocess that would run for 30s, and says which it is.
+            command = f"sleep 30 & echo $! > {pid_file}.tmp; mv {pid_file}.tmp {pid_file}; wait"
             benchmark_adapter._subprocess_runner(command, Path(workspace), os.environ, 1)
-            time.sleep(3)
-            self.assertFalse(marker.exists(), "a subprocess of the agent survived the budget")
+            spawned = int(pid_file.read_text(encoding="utf-8"))
+        # Its orphan is reaped as soon as it dies; wait for that, not for a fixed time.
+        deadline = time.monotonic() + 10
+        while _alive(spawned) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(_alive(spawned), "a subprocess of the agent survived the budget")
 
 
 class AgentSessionReportTests(unittest.TestCase):

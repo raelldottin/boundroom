@@ -5,6 +5,10 @@
 # gate passed, so adding a check here needs no change on the consumer side.
 
 UV ?= uv
+# pytest-xdist workers for the test step: "auto" is one per CPU. PYTEST_WORKERS=0 (or empty) runs
+# serially in one process, without xdist's -n. Tools/mutate runs pytest itself and stays serial.
+PYTEST_WORKERS ?= auto
+PYTEST_PARALLEL = $(if $(filter-out 0,$(PYTEST_WORKERS)),-n $(PYTEST_WORKERS))
 
 .PHONY: reusable-check demo-reject mutation
 
@@ -14,7 +18,7 @@ reusable-check:
 	$(UV) run ty check automation Tools
 	$(UV) run python -m automation.schemas.generate --check
 	$(UV) run python automation/supervisor/settings_view.py --docs --check
-	$(UV) run python -m pytest automation/tests -q
+	$(UV) run python -m pytest automation/tests -q $(PYTEST_PARALLEL)
 
 # A self-contained demo, no agent or API key: the supervisor rejects a handoff whose claims the
 # git diff contradicts. It works in a temporary repository and leaves this checkout untouched.
