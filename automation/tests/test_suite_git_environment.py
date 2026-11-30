@@ -27,3 +27,13 @@ def test_a_commit_starts_no_background_maintenance(tmp_path, env):
     trace = traced_commit(tmp_path / "repo", **env)
     assert "maintenance run" not in trace
     assert "gc --auto" not in trace
+
+
+def test_the_lanes_fixture_keeps_git_quiet(tmp_path, monkeypatch):
+    # isolate_environment removes every inherited GIT_ variable, the suite's quiet-git settings included.
+    from automation.tests.run_lanes_fixtures import isolate_environment
+
+    isolate_environment(monkeypatch, tmp_path / "state")
+    trace = traced_commit(tmp_path / "repo")
+    assert "maintenance run" not in trace
+    assert "gc --auto" not in trace

@@ -310,6 +310,21 @@ def wait_for(path: Path) -> None:
         time.sleep(0.02)
 
 
+def wait_for_runners(state: Path, *slice_ids: str) -> None:
+    """A barrier on the controller recording each slice's runner, which it does just after the runner starts.
+
+    The runner's own ``.session`` file can appear first, so a snapshot taken then could see the
+    controller's record write and blame the status for it.
+    """
+    deadline = time.monotonic() + 120
+    while True:
+        records = [r for r in lane_recovery.read_records(lane_root(state)) if isinstance(r, lane_recovery.AttemptRecord)]
+        if {r.slice_id for r in records if r.runner is not None} >= set(slice_ids):
+            return
+        assert time.monotonic() < deadline, f"the controller never recorded the runners of {slice_ids}"
+        time.sleep(0.02)
+
+
 def lanes_repo(tmp_path: Path, behaviours: dict[str, str]) -> Repo:
     document = queue_document(
         [
@@ -342,6 +357,7 @@ def test_during_a_run_the_status_lists_its_lanes_and_the_held_slice_and_writes_n
         try:
             wait_for(repo.snapshots / f"{A}.session")
             wait_for(repo.snapshots / f"{B}.session")
+            wait_for_runners(state, A, B)
             before = snapshot(state, repo.root)
             status = collect(repo)
             code = operator_status.main(["--queue", QUEUE], repo_root=repo.root, environ=dict(os.environ), operator_file=None)
