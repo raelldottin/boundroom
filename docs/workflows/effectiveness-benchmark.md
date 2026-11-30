@@ -731,6 +731,8 @@ or children nothing could start (`stalled`), makes the cell treatment-invalid
   `--cleanroom` with F or G, and a cleanroom cell of either records `cleanroom_unsupported` as
   treatment-invalid without starting a session. The hosted workflow always runs `--cleanroom`, so
   a hosted F or G run, and a result comparable with hosted B runs, needs that witness first.
+  The owner decided on 2026-11-30 that the first real F or G run waits for it (RA-LANE-013 in
+  [SPEC-014](https://github.com/raelldottin/boundroom/blob/main/docs/architecture/supervised-lanes.md#delivery-slices)).
 - **Session diagnoses for F.** F's parallel children share the cell's `agent-sessions/`
   directory, and the session diagnosis bounds each session's evidence by the next session's start,
   so `session_diagnoses` can mix up F's children. G's are as reliable as any lane's.
