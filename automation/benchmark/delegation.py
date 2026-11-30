@@ -959,6 +959,7 @@ class DelegationStrategy:
         """Judge a child that ended, land it if it passed, and record it."""
         child = launch.child
         changes: dict[str, Optional[str]] = {}
+        code, reason = "", ""
         try:
             phase: Optional[PhaseResult] = future.result()
         except CleanroomError:

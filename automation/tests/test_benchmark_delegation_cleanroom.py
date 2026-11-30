@@ -89,6 +89,9 @@ class CleanroomHermes:
         self.containers: dict[str, list[str]] = {}
         self._lock = threading.Lock()
         self._launched = 0
+        # Sessions in flight at once, counted over the whole session rather than the agent's short write.
+        self._in_flight = 0
+        self.most_in_flight = 0
 
     def __call__(self, command: str, workspace: Path, env: Mapping[str, str], timeout: int) -> int:
         if "--sandbox-probe" in command:
@@ -102,6 +105,17 @@ class CleanroomHermes:
         with self._lock:
             self._launched += 1
             stem = f"20261130T1200{self._launched:02d}Z-{4000 + self._launched}"
+            self._in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self._in_flight)
+        try:
+            return self._session(command, workspace, env, timeout, slice_id, phase, stem)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
+    def _session(
+        self, command: str, workspace: Path, env: Mapping[str, str], timeout: int, slice_id: str, phase: str, stem: str
+    ) -> int:
         reports = Path(env[SESSIONS_DIR_ENV])
         reports.mkdir(parents=True, exist_ok=True)
         (reports / f"{stem}.controls.json").write_text(
@@ -180,7 +194,7 @@ class CleanroomCellTests(TempDirCase):
 
                 self.assertEqual(["plan", "child-a", "child-b"], sorted(agent.phases(), key=["plan", "child-a", "child-b"].index))
                 self.assertEqual(delegation.DONE, report(result)["outcome"])
-                self.assertEqual(at_once, agent.most_in_flight)
+                self.assertEqual(at_once, hermes.most_in_flight)
                 self.assertEqual(
                     {"src/a/a.c": "int a;\n", "src/b/b.c": "int b;\n"},
                     {name: text for name, text in submitted(cell_dir / "submission.tar.gz").items() if name.startswith("src/")},
