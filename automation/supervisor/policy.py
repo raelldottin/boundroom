@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ValidationError
 
+from automation.schemas import models
 from automation.schemas.models import Handoff, SliceQueue
 
 
@@ -284,13 +286,15 @@ def load_json(path: Path) -> Any:
         raise ConfigError(f"invalid JSON in {path}: {error}") from error
 
 
-def write_json(path: Path, payload: Any) -> None:
+def write_json(path: Path, payload: Any) -> bytes:
+    """Write *payload* to *path* atomically, and return the bytes written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
+    data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+        handle.write(data)
         temp_path = Path(handle.name)
     temp_path.replace(path)
+    return data
 
 
 def validate_document(document: Any, model: type[BaseModel]) -> ValidationResult:
@@ -335,8 +339,10 @@ def _format_error(error: Mapping[str, Any]) -> str:
 def load_queue(queue_path: Path, *, lane_slice_ids: Collection[str] = ()) -> dict[str, Any]:
     """The queue at *queue_path*, valid against its schema and the integrity rules.
 
-    *lane_slice_ids* are the slices of lane attempts that may be ``in_progress`` beside each other
-    (``validate_queue_integrity``). Only ``run_lanes`` passes any.
+    *lane_slice_ids* are the slices of open lane attempts, which may be ``in_progress`` beside each
+    other (``validate_queue_integrity``, SPEC-014). A caller that reads the queue while lanes may run
+    passes them, from the attempt records under the lane root (``lane_recovery.open_slice_ids``);
+    without them, at most one slice may be ``in_progress``.
     """
     if not queue_path.exists():
         raise ConfigError(
@@ -344,7 +350,11 @@ def load_queue(queue_path: Path, *, lane_slice_ids: Collection[str] = ()) -> dic
             "hint: copy automation/examples/example-slices.json to that path "
             "and edit it for this repository's slices."
         )
-    queue_data = load_json(queue_path)
+    return check_queue(load_json(queue_path), lane_slice_ids=lane_slice_ids)
+
+
+def check_queue(queue_data: Any, *, lane_slice_ids: Collection[str] = ()) -> dict[str, Any]:
+    """*queue_data* if it is valid against the queue schema and the integrity rules, else ``ValueError`` (``load_queue``)."""
     validation = validate_document(queue_data, SliceQueue)
     if not validation.is_valid:
         raise ValueError("Invalid queue file:\n- " + "\n- ".join(validation.errors))
@@ -468,11 +478,17 @@ def set_slice_status(queue_data: dict[str, Any], slice_id: str, status: str) -> 
     raise KeyError(f"Unknown slice_id: {slice_id}")
 
 
+def _git_paths(output: str) -> list[str]:
+    """The paths of a ``-z`` listing: NUL-separated and never quoted, whatever their characters."""
+    return [normalize_repo_path(path) for path in output.split("\0") if path.strip()]
+
+
 def git_dirty_paths(repo_root: Path) -> list[str]:
+    """Paths changed in the worktree or the index, or untracked and not ignored. Both sides of a rename are listed."""
     commands = [
-        ["git", "diff", "--name-only", "--relative"],
-        ["git", "diff", "--name-only", "--relative", "--cached"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "diff", "--name-only", "--relative", "--no-renames", "-z"],
+        ["git", "diff", "--name-only", "--relative", "--no-renames", "-z", "--cached"],
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
     ]
     dirty_paths: list[str] = []
 
@@ -492,7 +508,7 @@ def git_dirty_paths(repo_root: Path) -> list[str]:
                 ) from error
             stderr_text = (error.stderr or "").strip() or "(empty)"
             raise ConfigError(f"git command failed in {repo_root}: {' '.join(command)}\nstderr: {stderr_text}") from error
-        dirty_paths.extend(normalize_repo_path(line) for line in result.stdout.splitlines() if line)
+        dirty_paths.extend(_git_paths(result.stdout))
 
     return sorted(set(dirty_paths))
 
@@ -526,14 +542,14 @@ def git_handoff_commit_parent(repo_root: Path, base_sha: str, handoff: Optional[
         stderr=subprocess.DEVNULL,
     )
     changed = subprocess.run(
-        ["git", "diff", "--name-only", "--relative", "--no-renames", parent_sha, head],
+        ["git", "diff", "--name-only", "--relative", "--no-renames", "-z", parent_sha, head],
         cwd=repo_root,
         capture_output=True,
         text=True,
     )
     if descends.returncode != 0 or changed.returncode != 0:
         return None
-    paths = {normalize_repo_path(line) for line in changed.stdout.splitlines() if line.strip()}
+    paths = set(_git_paths(changed.stdout))
     return parent_sha if paths == {normalize_repo_path(handoff)} else None
 
 
@@ -552,7 +568,7 @@ def git_committed_paths(repo_root: Path, base_sha: str) -> list[str]:
         raise ConfigError(f"HEAD no longer descends from the commit the slice started at ({base_sha}): {detail}")
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", "--relative", "--no-renames", base_sha, "HEAD"],
+            ["git", "diff", "--name-only", "--relative", "--no-renames", "-z", base_sha, "HEAD"],
             cwd=repo_root,
             check=True,
             capture_output=True,
@@ -560,7 +576,7 @@ def git_committed_paths(repo_root: Path, base_sha: str) -> list[str]:
         )
     except subprocess.CalledProcessError as error:
         raise ConfigError(f"cannot list the slice's commits since {base_sha}: {(error.stderr or '').strip()}") from error
-    return sorted({normalize_repo_path(line) for line in result.stdout.splitlines() if line.strip()})
+    return sorted(set(_git_paths(result.stdout)))
 
 
 def normalize_repo_path(path: str) -> str:
@@ -594,40 +610,221 @@ def out_of_scope_paths(
 
 
 def owned_entry_prefix(entry: str) -> str:
-    """A supervisor-owned entry as the prefix ``path_matches_prefix`` matches (``a/``, ``a/**`` and ``a`` alike)."""
-    prefix = normalize_repo_path(entry)
-    while prefix.endswith("/**"):
-        prefix = prefix[:-3]
-    return normalize_repo_path(prefix) if prefix else "."
+    """A supervisor-owned entry as the prefix ``path_matches_prefix`` matches (``a/``, ``a/**``, ``a/*`` and ``a`` alike).
 
-
-def stray_owned_paths(
-    changed_paths: list[str], allowed_paths: list[str], supervisor_owned_paths: list[str], handoff: Optional[str]
-) -> list[str]:
-    """Paths a run changed under a supervisor-owned entry that holds its handoff, other than the handoff
-    and the slice's own allowed paths.
-
-    A runner may write its own handoff inside such an entry (the example queue owns
-    ``automation/handoffs/``), so a scope check that skips owned paths would also let it write
-    anything else there, such as another slice's handoff. Paths that a narrower owned entry, one
-    without the handoff, covers stay the supervisor's own writes and aren't reported.
+    ``a/*`` owns all of ``a`` here, more than its glob says, so a scope check never owns less than
+    the runner profile's ``Edit(a/*)`` deny rule does. The queue schema refuses an entry that comes
+    out as ``.``, the whole repository (``automation.schemas.models.owned_entry_prefix``, this rule).
     """
-    if not handoff:
-        return []
-    handoff_path = normalize_repo_path(handoff)
-    prefixes = [owned_entry_prefix(entry) for entry in supervisor_owned_paths]
-    holding = [prefix for prefix in prefixes if path_matches_prefix(handoff_path, prefix)]
-    others = [prefix for prefix in prefixes if not path_matches_prefix(handoff_path, prefix)]
-    stray: set[str] = set()
+    return models.owned_entry_prefix(entry)
+
+
+def _resolved_repo_path(path: str) -> str:
+    """*path* as ``normalize_repo_path`` gives it, with ``..`` steps resolved, so ``docs/../a`` is ``a``."""
+    normalized = normalize_repo_path(path)
+    return posixpath.normpath(normalized) if normalized else normalized
+
+
+def _under_owned(path: str, owned_prefixes: Collection[str]) -> bool:
+    """Whether *path* is a supervisor-owned path, ignoring case: a case-insensitive file system writes there either way."""
+    folded = path.casefold()
+    return any(prefix == "." or folded == prefix or folded.startswith(f"{prefix}/") for prefix in owned_prefixes)
+
+
+def scope_violations(
+    changed_paths: Collection[str],
+    allowed_paths: Collection[str],
+    supervisor_owned_paths: Collection[str],
+    handoff: Optional[str],
+    supervisor_writes: Collection[str] = (),
+) -> list[str]:
+    """The paths a run changed that it may not: outside its allowed paths, or supervisor-owned.
+
+    A supervisor-owned path is a file no slice may change (the settings reference), so a path under
+    one is out of scope even inside the slice's allowed paths, and wherever it is: under the entry
+    that holds the handoff or any other. There are two exceptions. The run's own *handoff* may be
+    written wherever it is. *supervisor_writes* are the paths the supervisor itself wrote in this
+    worktree during the run and found as it wrote them: ``run_next``'s queue file, which a claim
+    rewrites. The supervisor never commits, so a caller passes them for uncommitted paths only.
+
+    Ownership ignores case and ``..`` steps, so ``Automation/Queue/x`` and ``docs/../automation/queue/x``
+    are still the supervisor's, and a path that leaves the repository is out of scope. Git never
+    reports such paths; a handoff's own lists may.
+    """
+    own_handoff = normalize_repo_path(handoff) if handoff else None
+    written = {normalize_repo_path(path).casefold() for path in supervisor_writes}
+    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
+    violations: set[str] = set()
     for path in changed_paths:
         normalized = normalize_repo_path(path)
-        if normalized == handoff_path or any(path_matches_prefix(normalized, prefix) for prefix in others):
+        if normalized == own_handoff:
             continue
-        if any(path_matches_prefix(normalized, prefix) for prefix in allowed_paths):
+        resolved = _resolved_repo_path(normalized)
+        if _under_owned(resolved, owned) or resolved != normalized and _under_owned(normalized, owned):
+            if normalized.casefold() not in written:
+                violations.add(normalized)
             continue
-        if any(path_matches_prefix(normalized, prefix) for prefix in holding):
-            stray.add(normalized)
-    return sorted(stray)
+        outside = resolved == ".." or resolved.startswith(("../", "/"))
+        if outside or not any(path_matches_prefix(resolved, prefix) for prefix in allowed_paths):
+            violations.add(normalized)
+    return sorted(violations)
+
+
+def owned_digests(root: Path, paths: Collection[str], supervisor_owned_paths: Collection[str]) -> dict[str, Optional[str]]:
+    """The SHA-256 of each of *paths* under a supervisor-owned path, in the worktree at *root*; None for one that isn't a file.
+
+    ``introduced_paths`` compares names, so an owned path already dirty before a run, such as a
+    queue file an earlier slice's verdict left uncommitted, would hide a runner's edit to it. The
+    supervisor takes these digests before the runner starts and again after, and judges a path
+    whose digest changed as changed by the run.
+    """
+    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
+    digests: dict[str, Optional[str]] = {}
+    for path in paths:
+        normalized = normalize_repo_path(path)
+        if not _under_owned(_resolved_repo_path(normalized), owned):
+            continue
+        target = root / normalized
+        try:
+            digests[normalized] = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else None
+        except OSError:
+            digests[normalized] = None
+    return digests
+
+
+def changed_owned_paths(before: Mapping[str, Optional[str]], after: Mapping[str, Optional[str]]) -> list[str]:
+    """The paths whose ``owned_digests`` differ between *before* and *after*."""
+    return sorted(path for path, digest in before.items() if after.get(path) != digest)
+
+
+@dataclass(frozen=True)
+class QueueEdits:
+    """What changed in the queue file while a slice ran, other than by the supervisor's own writes.
+
+    ``protected`` are changes the slice's verdict depends on, which fail it; ``notes`` are the
+    others, which the decision report records and which stop an autonomous run for review.
+    """
+
+    notes: tuple[str, ...] = ()
+    protected: tuple[str, ...] = ()
+
+    def report(self) -> dict[str, list[str]]:
+        return {"notes": list(self.notes), "protected": list(self.protected)}
+
+
+QueueChange = tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]]]
+
+
+def review_queue_edits(changes: Sequence[QueueChange], slice_id: str) -> QueueEdits:
+    """Sort the changes someone else made to the queue file while *slice_id* ran into protected ones and notes.
+
+    Each change is the queue as the supervisor last saw it and the queue as it then found it; None is
+    a file that wasn't valid JSON. Protected, because the slice's verdict or this run depends on them:
+
+    - the queue's ``version`` and ``policy``, which hold the owned paths, the agent command and the
+      run's limits;
+    - the running slice's own entry, which must stay exactly what the claim wrote: its contract and its status;
+    - the status of each slice it depends on;
+    - a file that isn't a valid JSON queue.
+
+    Any other change, to another slice's entry or a slice added or removed, is a note. A note can't
+    change this slice's verdict, which is judged against the policy and the entry as the claim wrote
+    them; ``stop_for_queue_edits`` keeps it from steering the rest of the run.
+    """
+    notes: list[str] = []
+    protected: list[str] = []
+    for before, after in changes:
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            protected.append("the queue file wasn't a valid JSON queue")
+            continue
+        for key in ("version", "policy"):
+            if before.get(key) != after.get(key):
+                protected.append(f"the queue's {key}")
+        entries_before = _entries(before)
+        entries_after = _entries(after)
+        running = entries_before.get(slice_id)
+        if running is not None and entries_after.get(slice_id) != running:
+            protected.append(f"slice {slice_id}'s entry, which the claim wrote")
+        for dependency in (running or {}).get("depends_on", []):
+            was, now = entries_before.get(dependency, {}), entries_after.get(dependency, {})
+            if was.get("status") != now.get("status"):
+                protected.append(f"the status of slice {dependency}, which slice {slice_id} depends on")
+        others = (set(entries_before) | set(entries_after)) - {slice_id}
+        added = sorted(other for other in others if other not in entries_before)
+        removed = sorted(other for other in others if other not in entries_after)
+        changed = sorted(
+            other
+            for other in others
+            if other in entries_before and other in entries_after and entries_before[other] != entries_after[other]
+        )
+        notes += [f"slice {other} added" for other in added]
+        notes += [f"slice {other} removed" for other in removed]
+        notes += [f"slice {other} changed" for other in changed]
+        # The queue's order breaks ties between slices of one priority, so a new order is a change too.
+        kept = [slice_id for slice_id in entries_before if slice_id in entries_after]
+        if kept != [slice_id for slice_id in entries_after if slice_id in entries_before]:
+            notes.append("the slices' order changed")
+    return QueueEdits(tuple(dict.fromkeys(notes)), tuple(dict.fromkeys(protected)))
+
+
+def restore_protected(current: Optional[Mapping[str, Any]], baseline: Mapping[str, Any], slice_id: str) -> dict[str, Any]:
+    """*current* with what ``review_queue_edits`` protects for *slice_id* put back as it was in *baseline*.
+
+    A protected change fails the slice, and isn't left for the next run to read: the version, the
+    policy, the slice's own entry and its dependencies' statuses come back from *baseline*, the queue
+    as the claim left it. Every other change in *current* is kept. A *current* that isn't a JSON
+    object is replaced by *baseline*.
+    """
+    if not isinstance(current, Mapping):
+        return dict(baseline)
+    restored: dict[str, Any] = {**current, "version": baseline.get("version"), "policy": baseline.get("policy")}
+    before = _entries(baseline)
+    running = before.get(slice_id)
+    dependencies = set((running or {}).get("depends_on", []))
+    slices: list[Any] = []
+    for item in current.get("slices", []) if isinstance(current.get("slices"), list) else []:
+        item_id = item.get("slice_id") if isinstance(item, Mapping) else None
+        if item_id == slice_id and running is not None:
+            continue  # put back below, where it was
+        if item_id in dependencies and item_id in before:
+            item = {**item, "status": before[item_id].get("status")}
+        slices.append(item)
+    if running is not None:
+        order = [entry.get("slice_id") for entry in baseline.get("slices", []) if isinstance(entry, Mapping)]
+        position = sum(
+            1 for item in slices if isinstance(item, Mapping) and item.get("slice_id") in order[: order.index(slice_id)]
+        )
+        slices.insert(position, dict(running))
+    restored["slices"] = slices
+    return restored
+
+
+def _entries(queue: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    slices = queue.get("slices")
+    if not isinstance(slices, list):
+        return {}
+    return {item["slice_id"]: item for item in slices if isinstance(item, Mapping) and isinstance(item.get("slice_id"), str)}
+
+
+def stop_for_queue_edits(decision: CompletionDecision, edits: QueueEdits, slice_id: str) -> CompletionDecision:
+    """*decision*, but stopping for review where it would go on, when the queue changed while the slice ran.
+
+    The next slice would be chosen from a queue someone else changed during this run, which a runner
+    could have done, so a person looks first. The verdict itself is unchanged.
+    """
+    if not edits.notes or not decision.should_continue:
+        return decision
+    return replace(
+        decision,
+        decision="stop_for_review",
+        should_continue=False,
+        next_slice_id=None,
+        stop_reason=(
+            f"The queue file was changed outside the supervisor while slice {slice_id} ran ("
+            + "; ".join(edits.notes)
+            + "); stop for human review before the run goes on."
+        ),
+    )
 
 
 def introduced_paths(before_paths: list[str], after_paths: list[str]) -> list[str]:
@@ -1010,20 +1207,24 @@ def evaluate_completion(
     handoff_commit_parent: Optional[str] = None,
     *,
     proof_facts: Optional[ProofFacts] = None,
+    supervisor_writes: Collection[str] = (),
 ) -> CompletionDecision:
     """Judge a finished run: the first gate that fails decides, and a run that passes them all
     goes to the queue rules (``next_slice_eligibility``).
 
     *proof_facts* are the proof files ``observe_proof_files`` saw. With them this is a pure
     function of its arguments; without them, the proof gate looks under the current directory.
+    *supervisor_writes* are the supervisor-owned paths the supervisor itself wrote in this worktree
+    during the run, and found as it wrote them (``scope_violations``); none by default.
     """
     validation_replays = validation_replays or []
     supervisor_owned_paths = queue_data["policy"]["supervisor_owned_paths"]
+    allowed_paths = slice_record["allowed_paths"]
     # What the run changed, as the supervisor sees it: paths it left dirty, plus paths its commits
     # changed (``git_committed_paths``), which the working tree no longer shows.
-    introduced_dirty_paths = sorted(
-        set(introduced_paths(dirty_paths_before_run, dirty_paths_after_run)) | set(normalize_paths(committed_paths or []))
-    )
+    left_dirty = introduced_paths(dirty_paths_before_run, dirty_paths_after_run)
+    committed = normalize_paths(committed_paths or [])
+    introduced_dirty_paths = sorted(set(left_dirty) | set(committed))
     validation_failures = sorted(
         set(
             required_validation_failures(
@@ -1032,24 +1233,26 @@ def evaluate_completion(
             + validation_replay_failures(validation_replays)
         )
     )
+    # A supervisor-owned path is out of scope wherever it is, apart from the handoff, and apart from
+    # what the supervisor wrote itself, which it never commits.
     unexpected_dirty_paths = sorted(
-        set(out_of_scope_paths(introduced_dirty_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
-        | set(stray_owned_paths(introduced_dirty_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
+        set(scope_violations(left_dirty, allowed_paths, supervisor_owned_paths, handoff_path, supervisor_writes))
+        | set(scope_violations(committed, allowed_paths, supervisor_owned_paths, handoff_path))
     )
     files_touched = normalize_paths(handoff["files_touched"])
-    files_touched_outside_scope = out_of_scope_paths(
-        files_touched, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path
+    files_touched_outside_scope = scope_violations(
+        files_touched, allowed_paths, supervisor_owned_paths, handoff_path, supervisor_writes
     )
     # Claiming the slice rewrote the queue, so a runner that reports everything `git status` shows
     # outside its scope also reports the supervisor's own writes. Judge the report by the same scope
-    # rule as files_touched, and keep a reported owned path only where a runner may not write it.
+    # rule as files_touched.
+    # A runner may also honestly report an owned path that was dirty before it started and that it
+    # didn't change: the caller removes from *dirty_paths_before_run* the owned paths that changed.
     reported_paths = normalize_paths(handoff["dirty_paths_outside_scope"])
-    reported_out_of_scope = sorted(
-        set(out_of_scope_paths(reported_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
-        | set(stray_owned_paths(reported_paths, slice_record["allowed_paths"], supervisor_owned_paths, handoff_path))
-    )
+    already_dirty = [*supervisor_writes, *normalize_paths(dirty_paths_before_run)]
+    reported_out_of_scope = scope_violations(reported_paths, allowed_paths, supervisor_owned_paths, handoff_path, already_dirty)
     changed_file_count = max(
-        count_paths_within_scope(introduced_dirty_paths, slice_record["allowed_paths"], supervisor_owned_paths),
+        count_paths_within_scope(introduced_dirty_paths, allowed_paths, supervisor_owned_paths),
         len(set(files_touched)),
     )
 

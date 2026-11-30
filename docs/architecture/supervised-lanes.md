@@ -93,6 +93,7 @@ The three new reasons are additions to the failure reasons in [the exit code ref
 
 `run_next` refuses to start while any slice is `in_progress`, and a person resets it by hand. With several lanes, one interrupted run can leave several slices `in_progress`, several worktrees, and a slice whose code landed before its status was written. So RA-SYM-003 (durable attempts and reconciliation) is a prerequisite, and lane state is recoverable from Git:
 
+- A lane whose slice doesn't land keeps its commits at `refs/boundroom/checkpoints/<run_id>/<slice_id>` before anything can lose them, recorded in its attempt record's `checkpoint` (owner decision on #323). Removing its worktree and branch then loses no work.
 - Each lane's attempt record holds its slice, base, recorded head and worktree, and is written before the runner starts. RA-LANE-004 keeps it at `<lane root>/.attempts/<attempt id>.json` and also records there the supervisor's verdict on the head it judged and the start and end of integration.
 - `run_lanes --reconcile` reads those records. A slice is marked `done` only when its record shows the supervisor's own `done` verdict on a judged head and that exact head is already an ancestor of the integration branch: the integration landed, and only the status write was lost. A record that shows an integration refused, or a merge that never finished, isn't `done`. Every other `in_progress` lane is marked `failed` with `supervisor_error`, and its worktree is kept. A head the supervisor didn't judge is never `done`, as the Symphony decision requires of an unknown earlier outcome.
 - The queue's integrity check allows only one `in_progress` slice today. Reconcile already decides for several, and RA-LANE-006 relaxes that check before a second lane runs.
@@ -143,7 +144,7 @@ The controller checks the plan before any child runs. A plan that breaks a rule 
 - The plan has at most `max_children` children, and their `max_files_changed` add up to no more than the parent's.
 - Dependencies name known children and form no cycle.
 
-Children inherit the parent's `required_proof_level`. Manual proofs belong to the parent's final check only.
+Children inherit the parent's `required_proof_level`. Manual proofs belong to the parent's final check only, and children make none. A parent that requires them gets one more runner session for itself once every child has landed, at that final head, in its lane worktree with the lane's no-push profile, to make them; its handoff's proofs go to the final check, and what it commits is judged with the children's work. It is charged to the run's budget with the children (owner decision on #323).
 
 A child's `objective` is text a model wrote, and it becomes another model's prompt. It is rendered as quoted data under the parent's own reviewed title and objective, with the line that the parent's scope and rules win over anything it says. It grants nothing: the child's permissions come only from the checked plan.
 

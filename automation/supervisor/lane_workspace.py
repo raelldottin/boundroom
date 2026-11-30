@@ -431,11 +431,14 @@ def lane_uncommitted_changes(workspace: LaneWorkspace, handoff_path: str, enviro
     """
     dirty: set[str] = set()
     for args in (
-        ("diff", "--name-only", "--relative"),
-        ("diff", "--name-only", "--relative", "--cached"),
-        ("ls-files", "--others", "--exclude-standard"),
+        ("diff", "--name-only", "--relative", "--no-renames", "-z"),
+        ("diff", "--name-only", "--relative", "--no-renames", "-z", "--cached"),
+        ("ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        dirty.update(policy.normalize_repo_path(line) for line in _git(workspace.path, environ, *args).splitlines() if line)
+        # NUL-separated and never quoted, and both sides of a rename, as policy.git_dirty_paths lists them.
+        dirty.update(
+            policy.normalize_repo_path(path) for path in _git(workspace.path, environ, *args).split("\0") if path.strip()
+        )
     return without_handoff(sorted(dirty), handoff_path)
 
 

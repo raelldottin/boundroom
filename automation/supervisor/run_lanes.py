@@ -207,18 +207,19 @@ def admission_lines(queue_data: dict, ceiling: int, budget: int) -> list[str]:
         lines.append(f"lanes: held {hold.slice_id} ({hold.reason}{by})")
     timeout = queue_data["policy"]["handoff_timeout_seconds"]
     worst = sum(
-        session_time(timeout, lane_plan.Delegation.of(policy.find_slice(queue_data, slice_id) or {}))
-        for slice_id in admission.start
+        session_time(timeout, lane_plan.Delegation.of(found), bool(found.get("manual_proof")))
+        for found in (policy.find_slice(queue_data, slice_id) or {} for slice_id in admission.start)
     )
     lines.append(f"lanes: worst-case session time {worst}s")
     return lines
 
 
-def session_time(timeout: int, delegation: Optional[lane_plan.Delegation]) -> int:
-    """A slice's worst-case session time: its runner's timeout, and for a slice that delegates, every child and one revision."""
+def session_time(timeout: int, delegation: Optional[lane_plan.Delegation], proofs: bool = False) -> int:
+    """A slice's worst-case session time: its runner's timeout, and for a slice that delegates, every child, one
+    revision and, when it requires manual proofs, the session that makes them."""
     if delegation is None:
         return timeout
-    return timeout + delegation.max_children * delegation.child_timeout_seconds + timeout
+    return timeout + delegation.max_children * delegation.child_timeout_seconds + timeout + (timeout if proofs else 0)
 
 
 def lane_budget(limit: int, started: int) -> int:
@@ -469,6 +470,7 @@ class LaneRun(run_next.Workspace):
     """The lane controller (SPEC-014): admits slices and runs each in a ``Lane``, up to the ceiling."""
 
     entry_point: settings.EntryPoint = "run_lanes"
+    in_lane = True
 
     def __init__(
         self,
@@ -494,6 +496,7 @@ class LaneRun(run_next.Workspace):
         self.store = run_next.JsonQueue(queue_path, self.lane_slice_ids)
         # Lanes started this run, against its autonomous budget: a plan's children count from the plan's acceptance.
         self.started = 0
+        self.policy: Optional[dict] = None  # the queue's policy as the run started: every lane is judged by it
         self.run: Optional[run_next.Run] = None
 
     def lane_slice_ids(self) -> frozenset[str]:
@@ -526,8 +529,14 @@ class LaneRun(run_next.Workspace):
     def _admit_and_run(self, run: run_next.Run) -> int:
         stops: list[int] = []
         while True:
+            if not stops and self.store.changes_since(0):
+                # No slice starts from a queue someone else changed during the run (owner decision on #323).
+                print(run_next.QUEUE_CHANGED, file=sys.stderr)
+                stops.append(0)
             if not stops:
                 queue_data = self.store.load()
+                if self.policy is None:
+                    self.policy = queue_data["policy"]
                 budget = lane_budget(run.limit, self.started)
                 admission = lane_admission.admit(
                     queue_data,
@@ -568,6 +577,9 @@ class LaneRun(run_next.Workspace):
         if lane.delegation is not None and lane.delegation.revision is not None:  # the parent's revision session ended
             self._advance_revision(lane, resume(lane.delegation.revision, outcome))
             return None
+        if lane.delegation is not None and lane.delegation.proof is not None:  # the parent's manual-proof session ended
+            self._advance_proof(lane, resume(lane.delegation.proof, outcome))
+            return None
         if isinstance(outcome, int) and outcome == 0 and self._begin_delegation(lane):
             return None  # its children run before its steps are sent the exit code
         assert lane.steps is not None  # a lane only waits once its steps have started
@@ -597,6 +609,8 @@ class LaneRun(run_next.Workspace):
         assert self.run is not None and lane.workspace is not None
         delegating = Delegating(exit_code=0, sessions=[handoff])
         lane.delegation = delegating
+        # A slice that requires manual proofs gets a session for them once its children land (SPEC-014).
+        needs_proofs = bool(lane.slice_record.get("manual_proof"))
         try:
             left = lane.uncommitted()
             if left:
@@ -612,6 +626,7 @@ class LaneRun(run_next.Workspace):
                 queue_slice_ids=[item["slice_id"] for item in self.store.load()["slices"]],
                 symlinked_paths=symlinked_plan_paths(lane.workspace.path, handoff["lane_plan"]),
                 session_files=lane.planning_files(handoff),
+                proof_session=needs_proofs,
             )
         except Exception as error:  # noqa: BLE001 - fails this slice, not every lane of the run
             delegating.outcome = delegation_error(lane.slice_id, "checking its lane plan", error)
@@ -622,8 +637,9 @@ class LaneRun(run_next.Workspace):
             return True
         delegation = lane_plan.Delegation.of(lane.slice_record)
         assert delegation is not None  # check_plan refuses a slice without one
-        self.started += len(checked.children)
-        delegating.state = lane_plan.begin(delegation, checked)
+        # The plan's children, and the manual-proof session, are charged to the run's budget now.
+        self.started += len(checked.children) + (1 if needs_proofs else 0)
+        delegating.state = lane_plan.begin(delegation, checked, needs_proofs=needs_proofs)
         return True
 
     def _drive_all(self) -> list[int]:
@@ -649,11 +665,24 @@ class LaneRun(run_next.Workspace):
                         break  # a child that failed as it started stops new children, its batch's too
             elif isinstance(step, lane_plan.StartRevision):
                 self._start_revision(lane)
+            elif isinstance(step, lane_plan.StartProofSession):
+                self._start_proof(lane)
             elif isinstance(step, lane_plan.Wait):
                 return None
+            elif isinstance(step, lane_plan.AllDone) and (lost := lane.lost_children()):
+                delegating.outcome = run_next.Failure(
+                    f"Supervisor error judging slice {lane.slice_id}: the commits of child lanes {', '.join(lost)} are no "
+                    "longer on its lane branch, which a session of its own must have rewritten. Its worktree is kept.",
+                    "supervisor_error",
+                    REFUSED,
+                )
             elif isinstance(step, lane_plan.AllDone):
                 delegating.outcome = lane_plan.final_handoff(
-                    lane.slice_record, delegating.sessions, delegating.state, lane_recovery.timestamp(_now())
+                    lane.slice_record,
+                    delegating.sessions,
+                    delegating.state,
+                    lane_recovery.timestamp(_now()),
+                    proof_handoff=delegating.proof_handoff,
                 )
             elif isinstance(step, lane_plan.ChildFailed):
                 failure = lane_plan.child_failure(lane.slice_id, step.verdict)
@@ -708,6 +737,59 @@ class LaneRun(run_next.Workspace):
             self._revision_ended(lane, ended.value)
             return
         lane.start_runner(request, self.finished)
+
+    def _start_proof(self, lane: Lane) -> None:
+        """Every child landed: run the parent's manual-proof session, in its worktree, at the final head."""
+        delegating = lane.delegation
+        assert delegating is not None and delegating.state is not None
+        delegating.state = lane_plan.proof_session_started(delegating.state)
+        try:
+            lane.keep_session_handoff()
+        except OSError as error:
+            delegating.outcome = delegation_error(lane.slice_id, "keeping the handoff its manual-proof session replaces", error)
+            return
+        delegating.proof_head = lane_workspace.lane_head(lane._workspace(), self.environ)
+        delegating.proof = lane.proof_steps()
+        self._advance_proof(lane, partial(next, delegating.proof))
+
+    def _advance_proof(self, lane: Lane, step: Callable[[], run_next.Launch]) -> None:
+        try:
+            request = lane.context.run(step)
+        except StopIteration as ended:
+            self._proof_ended(lane, ended.value)
+            return
+        lane.start_runner(request, self.finished)
+
+    def _proof_ended(self, lane: Lane, result: dict | run_next.Failure) -> None:
+        """Take the manual-proof session's handoff: its proofs go to the final check, or it ends the delegation."""
+        delegating = lane.delegation
+        assert delegating is not None and delegating.state is not None
+        delegating.proof = None
+        delegating.state = lane_plan.proof_session_ended(delegating.state)
+        if isinstance(result, run_next.Failure):
+            delegating.outcome = result
+            return
+        delegating.sessions.append(result)
+        moved = lane_workspace.lane_head(lane._workspace(), self.environ)
+        if "lane_plan" in result:
+            delegating.outcome = run_next.Failure(
+                f"The manual-proof session of slice {lane.slice_id} wrote a lane_plan in its handoff, and the slice can't "
+                "delegate again.",
+                lane_plan.PLAN_INVALID,
+                REFUSED,
+            )
+        elif moved != delegating.proof_head:
+            # It makes proofs of the work the children landed, not more work: the final check judges that head.
+            delegating.outcome = run_next.Failure(
+                f"The manual-proof session of slice {lane.slice_id} moved its lane branch from {delegating.proof_head} to "
+                f"{moved}. It makes proofs of the head its children landed and commits nothing. Its worktree is kept.",
+                "supervisor_error",
+                REFUSED,
+            )
+        elif result["status"] != "done":
+            delegating.outcome = result  # judged as the session reported it
+        else:
+            delegating.proof_handoff = result
 
     def _revision_ended(self, lane: Lane, result: dict | run_next.Failure) -> None:
         """Take the revised plan, check it by the first plan's rules, and let it replace the children not yet started."""
@@ -824,6 +906,15 @@ class LaneRun(run_next.Workspace):
                 )
         if not to_fail:
             return
+        for unit, record in in_flight:
+            if record in to_fail:
+                slice_id = unit.slice_id if isinstance(unit, ChildLane) else record.slice_id
+                try:
+                    checkpoint = lane_recovery.make_checkpoint(self.repo_root, record, slice_id, self.environ)
+                    if checkpoint is not None:
+                        lane_recovery.write_record(self.lane_root, lane_recovery.checkpointed(record, checkpoint))
+                except (OSError, lane_recovery.AttemptRecordError) as error:
+                    print(f"warning: couldn't keep slice {slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
         lane_recovery.record_interrupted_attempts(self.queue_path, self.lane_root, to_fail, _now())
         queue_data = lane_recovery.load_queue(self.queue_path, self.lane_root)
         for record in to_fail:
@@ -890,12 +981,16 @@ class Delegating:
     resumed: bool = False  # the parent's steps were sent the exit code
     children: list[ChildLane] = field(default_factory=list)
     revision: Optional[Generator[run_next.Launch, int, dict | run_next.Failure]] = None
+    proof: Optional[Generator[run_next.Launch, int, dict | run_next.Failure]] = None  # the manual-proof session
+    proof_handoff: Optional[dict] = None  # its handoff, once it ended done
+    proof_head: Optional[str] = None  # the lane head it started at, which it may not move
 
 
 class Lane(_Runner, run_next.Workspace):
     """One lane: one attempt at one slice, in its own worktree. ``run_next.slice_steps`` calls the hooks."""
 
     entry_point: settings.EntryPoint = "run_lanes"
+    in_lane = True  # it runs lane plans, and its runners can't push (SPEC-014)
 
     def __init__(self, controller: LaneRun, slice_record: Optional[dict] = None) -> None:
         super().__init__(controller.repo_root)
@@ -917,11 +1012,25 @@ class Lane(_Runner, run_next.Workspace):
         self.merge_commit: Optional[str] = None
         self.handoff_path: Optional[Path] = None
         self.delegation: Optional[Delegating] = None
+        self.checkpoint: Optional[lane_recovery.Checkpoint] = None
+        self.measured_paths: Optional[frozenset[str]] = None  # what the slice left changed, before the replay
 
     # --- delegation --------------------------------------------------------------------------------
 
     def children(self) -> list[ChildLane]:
         return [] if self.delegation is None else self.delegation.children
+
+    def lost_children(self) -> list[str]:
+        """The done children whose judged heads aren't on the lane branch any more, as a session of the parent's could leave it."""
+        assert self.delegation is not None and self.delegation.state is not None
+        head = lane_workspace.lane_head(self._workspace(), self.environ)
+        return [
+            verdict.child_id
+            for verdict in self.delegation.state.verdicts
+            if verdict.done
+            and verdict.head_sha
+            and not lane_workspace.is_ancestor(self.repo_root, verdict.head_sha, head, self.environ)
+        ]
 
     def child_ended(self, verdict: lane_plan.ChildVerdict) -> None:
         assert self.delegation is not None and self.delegation.state is not None
@@ -961,6 +1070,26 @@ class Lane(_Runner, run_next.Workspace):
 
     def revision_steps(self) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
         """The parent's one revision session: a fresh runner in its worktree that sees the children's verdicts so far."""
+        assert self.delegation is not None and self.delegation.state is not None
+        state = self.delegation.state
+        return self._session_steps(
+            "revision session", lambda handoff: lane_plan.revision_brief(self.slice_record, state, handoff)
+        )
+
+    def proof_steps(self) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
+        """The parent's manual-proof session: a fresh runner in its worktree, at the final head, after every child landed.
+
+        Its profile is the parent's lane profile, so it can't push either, and what it changes is
+        judged with the children's work by the final check: the same scope and file budget.
+        """
+        assert self.delegation is not None and self.delegation.state is not None
+        state = self.delegation.state
+        return self._session_steps(
+            "manual-proof session", lambda handoff: lane_plan.proof_brief(self.slice_record, state, handoff)
+        )
+
+    def _session_steps(self, what: str, brief: Callable[[str], str]) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
+        """One more runner session for the parent, in its worktree, with the parent's prompt and *brief* of its handoff path."""
         run, delegating, workspace, handoff_path = self.controller.run, self.delegation, self._workspace(), self.handoff_path
         assert run is not None and delegating is not None and delegating.state is not None and handoff_path is not None
         try:
@@ -974,10 +1103,10 @@ class Lane(_Runner, run_next.Workspace):
                 queue_data=self.controller.store.load(),
             )
             prompt = run_next.render_prompt(run.repo_root, self.slice_record, bundle, handoff_path).rstrip()
-            prompt += "\n\n" + lane_plan.revision_brief(self.slice_record, delegating.state, self._handoff_relative())
+            prompt += "\n\n" + brief(self._handoff_relative())
         except Exception as error:  # noqa: BLE001 - fails the parent, which the controller records
             return run_next.Failure(
-                f"Supervisor error preparing the revision session of slice {self.slice_id}: {error}", "supervisor_error", REFUSED
+                f"Supervisor error preparing the {what} of slice {self.slice_id}: {error}", "supervisor_error", REFUSED
             )
         try:
             exit_code = yield from run_next.agent_steps(
@@ -990,10 +1119,11 @@ class Lane(_Runner, run_next.Workspace):
                 command_template=run.agent_command_template,
                 profile=run.profile,
                 environ=run.environ,
+                lane=True,
             )
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return run_next.Failure(
-                f"Supervisor error while running the revision session of slice {self.slice_id}: {error}",
+                f"Supervisor error while running the {what} of slice {self.slice_id}: {error}",
                 "supervisor_error",
                 REFUSED,
             )
@@ -1007,7 +1137,7 @@ class Lane(_Runner, run_next.Workspace):
         assert isinstance(read, run_next.HandoffLoaded)
         left = self.uncommitted()
         if left:
-            return uncommitted_failure(f"The revision session of slice {self.slice_id}", left, workspace.path)
+            return uncommitted_failure(f"The {what} of slice {self.slice_id}", left, workspace.path)
         return read.data
 
     def prompt(self, prompt_text: str, slice_record: dict) -> str:
@@ -1037,6 +1167,8 @@ class Lane(_Runner, run_next.Workspace):
             self.context.run(self.steps.close)
         if self.delegation is not None and self.delegation.revision is not None:
             self.context.run(self.delegation.revision.close)
+        if self.delegation is not None and self.delegation.proof is not None:
+            self.context.run(self.delegation.proof.close)
         for child in self.children():
             if child.steps is not None:
                 child.context.run(child.steps.close)
@@ -1097,15 +1229,26 @@ class Lane(_Runner, run_next.Workspace):
             )
         return left
 
+    def measured(self, dirty_paths: list[str]) -> None:
+        self.measured_paths = frozenset(dirty_paths)
+
     def judging_queue(self, queue_data: dict) -> dict:
-        """The queue as the lanes that ended left it, with those still running seen as not yet started."""
+        """The queue as the lanes that ended left it, with those still running seen as not yet started.
+
+        The queue file is the repository's, outside every lane's worktree. A change someone else
+        made to it while this lane ran is reviewed by ``run_next.slice_steps`` against this slice
+        (``policy.review_queue_edits``), as for ``run_next``.
+        """
         others = {lane.slice_id for lane in self.controller.lanes if lane is not self}
-        return judging_view(self.controller.store.load(), others)
+        loaded = self.controller.store.load()
+        # Judged by the policy as the run started, never one someone changed while lanes ran.
+        return judging_view(loaded | {"policy": self.controller.policy or loaded["policy"]}, others)
 
     def settle(self, queue_status: str, head_sha: str, handoff_relative: str) -> Optional[run_next.Failure]:
         record, workspace = self._open_record(), self._workspace()
         if queue_status == "done":
-            left = uncommitted_paths(workspace, handoff_relative, self.environ)
+            # What the supervisor's own validation replay wrote, after the slice was measured, isn't the runner's.
+            left = replay_excluded(uncommitted_paths(workspace, handoff_relative, self.environ), self.measured_paths)
             if left:
                 return uncommitted_failure(f"Lane for slice {record.slice_id}", left, workspace.path)
         self._write(lane_recovery.judged(record, head_sha, queue_status, _now()))
@@ -1200,13 +1343,9 @@ class Lane(_Runner, run_next.Workspace):
     def _merge_in(
         self, scratch: Path, record: lane_recovery.AttemptRecord, onto: str, head_sha: str
     ) -> Optional[run_next.Failure]:
-        message = merge_message(record.slice_id, record.attempt_id)
-        merged = _git(scratch, self.environ, "merge", "--no-ff", "--no-edit", "-m", message, head_sha)
-        if merged.returncode != 0:
-            conflicted = _git(scratch, self.environ, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
-            return merge_failure(
-                record.slice_id, record.integration_ref, conflicted, merged.stderr or merged.stdout, record.worktree
-            )
+        conflict = merge_no_ff(scratch, head_sha, merge_message(record.slice_id, record.attempt_id), self.environ)
+        if conflict is not None:
+            return merge_failure(record.slice_id, record.integration_ref, conflict.paths, conflict.output, record.worktree)
         merge_sha = _git(scratch, self.environ, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
         workspace = lane_workspace.LaneWorkspace(record.slice_id, record.attempt_id, onto, scratch, "")
         try:
@@ -1239,6 +1378,8 @@ class Lane(_Runner, run_next.Workspace):
         try:
             if record is None or workspace is None:
                 return
+            if queue_status != "done":
+                record = self._checkpoint(record)
             self._write(lane_recovery.closed(record, queue_status, reason, _now()))
             for child in self.children():
                 child.close(queue_status, reason)
@@ -1261,6 +1402,8 @@ class Lane(_Runner, run_next.Workspace):
         """Copy the handoff and close the record as failed. The worktree is kept for a person."""
         record, workspace = self.record, self.workspace
         try:
+            if record is not None:
+                record = self._checkpoint(record)
             # When the queue refused the failure too, the slice stays in_progress and reconcile closes the record.
             if record is not None and record.is_open and write_error is None:
                 self._write(lane_recovery.closed(record, "failed", f"{failure.code}: {failure.reason}", _now()))
@@ -1300,6 +1443,18 @@ class Lane(_Runner, run_next.Workspace):
         self.record = record
         return record
 
+    def _checkpoint(self, record: lane_recovery.AttemptRecord) -> lane_recovery.AttemptRecord:
+        """Keep the lane's commits at its checkpoint ref before its slice is recorded as not landed. A failure is a warning."""
+        try:
+            checkpoint = lane_recovery.make_checkpoint(self.repo_root, record, record.slice_id, self.environ)
+        except (OSError, lane_recovery.AttemptRecordError) as error:
+            print(f"warning: couldn't keep slice {record.slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
+            return record
+        if checkpoint is None:
+            return record
+        self.checkpoint = checkpoint
+        return self._write(lane_recovery.checkpointed(record, checkpoint))
+
     def _finish(self, kept: bool) -> None:
         workspace = self.workspace
         if workspace is not None:
@@ -1309,6 +1464,7 @@ class Lane(_Runner, run_next.Workspace):
                 "branch": workspace.branch,
                 "worktree_kept": kept,
                 "merge_commit": self.merge_commit,
+                "checkpoint": None if self.checkpoint is None else self.checkpoint.to_json(),
             }
         self.record, self.process = None, None
 
@@ -1352,6 +1508,8 @@ class ChildLane(_Runner):
 
     def _verdict(self, queue_status: str, code: str = "", reason: str = "", exit_code: int = REFUSED, **facts: Any):
         record = self.record
+        if queue_status != "done" and record is not None:
+            record = self._checkpoint(record)
         return lane_plan.ChildVerdict(
             child_id=self.child.child_id,
             attempt_id=self.attempt_id,
@@ -1362,8 +1520,18 @@ class ChildLane(_Runner):
             base_sha=record.base_sha if record is not None else "",
             worktree=str(self.workspace.path) if self.workspace is not None else "",
             merge_commit=self.merge_commit,
+            checkpoint=None if record is None or record.checkpoint is None else record.checkpoint.to_json(),
             **facts,
         )
+
+    def _checkpoint(self, record: lane_recovery.AttemptRecord) -> lane_recovery.AttemptRecord:
+        """Keep the child's commits at its checkpoint ref, ``<parent>.<child id>``. A failure is a warning."""
+        try:
+            checkpoint = lane_recovery.make_checkpoint(self.controller.repo_root, record, self.slice_id, self.environ)
+        except (OSError, lane_recovery.AttemptRecordError) as error:
+            print(f"warning: couldn't keep child lane {self.slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
+            return record
+        return record if checkpoint is None else self._write(lane_recovery.checkpointed(record, checkpoint))
 
     def _failed(self, failure: run_next.Failure, handoff: Optional[dict] = None) -> lane_plan.ChildVerdict:
         # A handoff that names another slice, or can't be read as one, isn't kept where a later run of
@@ -1456,6 +1624,7 @@ class ChildLane(_Runner):
                 command_template=run.agent_command_template,
                 profile=run.profile,
                 environ=run.environ,
+                lane=True,
             )
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return self._failed(
@@ -1534,7 +1703,8 @@ class ChildLane(_Runner):
             return self._verdict(
                 decision.queue_status, decision.decision, decision.stop_reason or "", head_sha=head, handoff=handoff
             )
-        left = uncommitted_paths(workspace, relative, self.environ)
+        # What the validation replay wrote, after the child was measured, isn't the child's.
+        left = replay_excluded(uncommitted_paths(workspace, relative, self.environ), dirty_after)
         if left:
             return self._failed(uncommitted_failure(f"Child lane {self.slice_id}", left, workspace.path), handoff)
         self._write(lane_recovery.judged(record, head, "done", _now()))
@@ -1562,12 +1732,10 @@ class ChildLane(_Runner):
                 )
         elif not lane_workspace.is_ancestor(parent.path, head, onto, self.environ):
             message = child_merge_message(self.parent.slice_id, self.child.child_id, self.attempt_id)
-            merged = _git(parent.path, self.environ, "merge", "--no-ff", "--no-edit", "-m", message, head)
-            if merged.returncode != 0:
-                conflicted = _git(parent.path, self.environ, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
-                _git(parent.path, self.environ, "merge", "--abort")
+            conflict = merge_no_ff(parent.path, head, message, self.environ)
+            if conflict is not None:
                 failure = merge_failure(
-                    self.slice_id, f"refs/heads/{parent.branch}", conflicted, merged.stderr or merged.stdout, parent.path
+                    self.slice_id, f"refs/heads/{parent.branch}", conflict.paths, conflict.output, parent.path
                 )
             else:
                 self.merge_commit = lane_workspace.lane_head(parent, self.environ)
@@ -1633,6 +1801,29 @@ def _git(cwd: Path, environ: Mapping[str, str], *args: str) -> subprocess.Comple
     return subprocess.run(["git", *args], cwd=cwd, env=dict(environ), capture_output=True, text=True, check=False)
 
 
+@dataclass(frozen=True)
+class MergeConflict:
+    """A merge Git couldn't make: the paths left conflicted, if any, and what Git said."""
+
+    paths: list[str]
+    output: str
+
+
+def merge_no_ff(worktree: Path, head_sha: str, message: str, environ: Mapping[str, str]) -> Optional[MergeConflict]:
+    """Merge *head_sha* into *worktree*'s branch with a merge commit (``--no-ff``), or return why it couldn't.
+
+    A merge that fails is abandoned (``git merge --abort``), so the branch and the worktree are left
+    as they were. Lanes and children with disjoint paths, which is all admission starts together,
+    can't conflict: the scope gate keeps each one's changes inside its own paths and its handoff.
+    """
+    merged = _git(worktree, environ, "merge", "--no-ff", "--no-edit", "-m", message, head_sha)
+    if merged.returncode == 0:
+        return None
+    conflicted = _git(worktree, environ, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+    _git(worktree, environ, "merge", "--abort")
+    return MergeConflict(conflicted, merged.stderr or merged.stdout)
+
+
 def remove_merge_worktree(repo_root: Path, scratch: Path, environ: Mapping[str, str]) -> bool:
     """Remove a merge's scratch worktree, which holds nothing judged. A failure is a warning; True when it was there and went."""
     if not scratch.exists():
@@ -1648,6 +1839,17 @@ def current_branch(repo_root: Path, environ: Mapping[str, str]) -> Optional[str]
     """The full ref of the branch the repository's worktree has checked out, or None when ``HEAD`` is detached."""
     result = _git(repo_root, environ, "symbolic-ref", "-q", "HEAD")
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def replay_excluded(left: Sequence[str], measured: Optional[Collection[str]]) -> list[str]:
+    """The uncommitted paths in *left* the slice itself made: those it had left changed when it was measured.
+
+    The supervisor measures a slice, then replays its validations in the same worktree, and a replay
+    may write files, such as a lock file or a cache Git doesn't ignore. Those aren't the runner's, and
+    integration drops them with the worktree, so they don't fail the slice. Without a measurement every
+    path counts.
+    """
+    return list(left) if measured is None else [path for path in left if path in measured]
 
 
 def uncommitted_paths(workspace: lane_workspace.LaneWorkspace, handoff_relative: str, environ: Mapping[str, str]) -> list[str]:
@@ -1791,11 +1993,18 @@ def _reconcile(
     }
     removed: list[str] = []
     kept: list[dict[str, str]] = []
+    checkpoints: list[dict[str, str]] = []
     for resolution in plan.slices:
         for attempt_id in resolution.attempt_ids:
             if attempt_id in by_id and remove_merge_worktree(repo_root, merge_worktree(by_id[attempt_id].worktree), environ):
                 removed.append(str(merge_worktree(by_id[attempt_id].worktree)))
         if resolution.queue_status != "done":
+            for attempt_id in resolution.attempt_ids:
+                # The attempt, and its child lanes, which no parent branch holds unless they landed on it.
+                for record in [by_id.get(attempt_id), *children_of(by_id.values(), attempt_id)]:
+                    made = reconcile_checkpoint(repo_root, lane_root, record, environ)
+                    if made is not None:
+                        checkpoints.append({"slice_id": made.ref.rsplit("/", 1)[1], **made.to_json()})
             continue
         record = by_id[resolution.attempt_ids[0]]
         if not resolution.worktrees:
@@ -1826,9 +2035,33 @@ def _reconcile(
                     removed.append(str(child.worktree))
             except (OSError, lane_workspace.LaneWorkspaceError) as error:
                 kept.append({"worktree": str(child.worktree), "reason": str(error)})
-    report = {"reconcile": lane_recovery.plan_report(plan), "applied": True, "removed_worktrees": removed, "kept_worktrees": kept}
+    report = {
+        "reconcile": lane_recovery.plan_report(plan),
+        "applied": True,
+        "removed_worktrees": removed,
+        "kept_worktrees": kept,
+        "checkpoints": checkpoints,
+    }
     print(json.dumps(report, indent=2))
     return 0
+
+
+def reconcile_checkpoint(
+    repo_root: Path, lane_root: Path, record: Optional[lane_recovery.AttemptRecord], environ: Mapping[str, str]
+) -> Optional[lane_recovery.Checkpoint]:
+    """Keep the commits of an attempt reconcile didn't mark done, unless it already has a checkpoint. A failure is a warning."""
+    if record is None or record.checkpoint is not None:
+        return None if record is None else record.checkpoint
+    # A child lane's checkpoint is named by its own slice id, <parent>.<child id>.
+    slice_id = f"{record.slice_id}.{record.child_id}" if record.is_child else record.slice_id
+    try:
+        checkpoint = lane_recovery.make_checkpoint(repo_root, record, slice_id, environ)
+        if checkpoint is not None:
+            lane_recovery.write_record(lane_root, lane_recovery.checkpointed(record, checkpoint))
+        return checkpoint
+    except (OSError, lane_recovery.AttemptRecordError) as error:
+        print(f"warning: couldn't keep slice {record.slice_id}'s commits at a checkpoint: {error}", file=sys.stderr)
+        return None
 
 
 def children_of(records: Collection[lane_recovery.AttemptRecord], parent_attempt_id: str) -> list[lane_recovery.AttemptRecord]:

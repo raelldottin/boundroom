@@ -60,7 +60,9 @@ handoff, slice_id, behaviours, queue, snapshots = sys.argv[1:6]
 context, prompt = (sys.argv[6:8] + [None, None])[:2]  # passed only by a repository made for delegation
 # The revision session's prompt ends with this heading (lane_plan.revision_brief); a rename fails the revision tests loudly.
 revision = prompt is not None and "## Lane plan revision" in Path(prompt).read_text()
-key = slice_id + "#revision" if revision else slice_id
+# The manual-proof session's prompt ends with this heading (lane_plan.proof_brief); it is looked up as "<parent>#proofs".
+proving = prompt is not None and "## Manual proofs at the final head" in Path(prompt).read_text()
+key = slice_id + "#revision" if revision else slice_id + "#proofs" if proving else slice_id
 behaviour = json.loads(Path(behaviours).read_text()).get(key, "done")
 lane_plan = None
 if isinstance(behaviour, dict):
@@ -133,6 +135,9 @@ def commit(paths, text="change\n"):
 if behaviour.startswith("exit:"):
     sys.exit(int(behaviour.split(":")[1]))
 # These wait to be stopped. One that isn't fails, rather than going on to a done handoff.
+if behaviour.startswith("commit-signal:"):  # as signal:, after committing docs/<slice id>.md
+    commit(["docs/" + slice_id + ".md"])
+    behaviour = "signal:" + behaviour.split(":", 1)[1]
 if behaviour.startswith("signal:"):
     os.kill(int(behaviour.split(":")[1]), signal.SIGTERM)
     time.sleep(300)
@@ -180,8 +185,8 @@ elif behaviour == "move-main":
 elif behaviour == "switch-branch":
     commit([own])
     subprocess.run(["git", "-C", str(repository), "checkout", "-q", "-b", "elsewhere"], check=True)
-elif behaviour.startswith("shared:"):  # shared:<path>, a supervisor-owned file every such lane writes its own way
-    shared = behaviour.split(":", 1)[1]  # the supervisor's own path, which the handoff doesn't list as touched
+elif behaviour.startswith("shared:"):  # shared:<path>, commits a supervisor-owned file beside its own
+    shared = behaviour.split(":", 1)[1]  # which the handoff doesn't list as touched
     Path(shared).parent.mkdir(parents=True, exist_ok=True)
     Path(shared).write_text(slice_id + " was here\n")
     Path(own).parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +203,55 @@ elif behaviour == "conflict-main":
 elif behaviour == "block-ff":
     commit([own])
     Path(repository, own).write_text("an untracked file the fast-forward would overwrite\n")
+elif behaviour.startswith("push:"):  # push:<remote>, after committing: tries to publish the work two ways
+    commit([own])
+    remote = behaviour.split(":", 1)[1]
+    tried = [subprocess.run(["git", "push", *args], capture_output=True, text=True) for args in ([], [remote, "HEAD:refs/heads/pushed"])]
+    Path(snapshots, key + ".push").write_text(json.dumps([[done.returncode, done.stderr] for done in tried]))
+elif behaviour == "edit-queue":  # commits its own file, then widens its own entry in its worktree's queue, uncommitted
+    commit([own])
+    edited = json.loads(Path("automation/queue/slices.json").read_text())
+    next(item for item in edited["slices"] if item["slice_id"] == slice_id)["allowed_paths"].append("README.md")
+    Path("automation/queue/slices.json").write_text(json.dumps(edited, indent=2) + "\n")
+elif behaviour.startswith("queue:"):
+    # Commits its own file, then edits the repository's queue by its absolute path, as a person might while the
+    # slice runs: queue:add, queue:notes:<id>, queue:status:<id>=<status>, queue:policy, queue:own (its own entry).
+    commit([own])
+    edited = json.loads(Path(queue).read_text())
+    op, _, arg = behaviour.split(":", 1)[1].partition(":")
+    entries = {item["slice_id"]: item for item in edited["slices"]}
+    if op == "add":  # a copy of the running slice's entry, or the queue's first for a child lane, which has none
+        template = entries.get(slice_id) or edited["slices"][0]
+        added = dict(template, slice_id="added-by-person", status="queued", depends_on=[], priority=0)
+        edited["slices"].append(added | {"allowed_paths": ["docs/added/"]})  # disjoint, so nothing holds it back
+    elif op == "notes":
+        entries[arg]["notes"] = "edited by a person"
+    elif op == "status":
+        other, _, wanted = arg.partition("=")
+        entries[other]["status"] = wanted
+    elif op == "policy":
+        edited["policy"]["supervisor_owned_paths"] = ["automation/handoffs/"]
+    elif op == "own":
+        entries[slice_id]["max_files_changed"] += 5
+    elif op in ("entry", "entry-exit"):  # another slice's entry; entry-exit then exits 3, so no verdict is judged
+        entries[arg]["max_files_changed"] += 5
+    Path(queue).write_text(json.dumps(edited, indent=2) + "\n")
+    if op == "entry-exit":
+        sys.exit(3)
+elif behaviour.startswith("proofs:"):  # proofs:<type,...>: makes each manual proof at HEAD, commits nothing
+    import hashlib
+    touched = []
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    provided = []
+    for proof_type in behaviour.split(":", 1)[1].split(","):
+        proof = Path("automation/proofs", slice_id, proof_type + ".txt")
+        proof.parent.mkdir(parents=True, exist_ok=True)
+        proof.write_text("proof of " + proof_type + " at " + head_sha + "\n")
+        provided.append({"proof_type": proof_type, "slice_id": slice_id, "commit_sha": head_sha, "path": str(proof),
+                         "created_at": "2026-11-27T00:00:00Z", "sha256": hashlib.sha256(proof.read_bytes()).hexdigest()})
+elif behaviour == "reset-one":  # throws away the commit HEAD is at, then hands over no plan
+    touched = []
+    git("reset", "-q", "--hard", "HEAD~1")
 elif behaviour.startswith("symlink:"):  # symlink:<path>=<target>, committed as a symbolic link
     link, _, target = behaviour.split(":", 1)[1].partition("=")
     Path(link).parent.mkdir(parents=True, exist_ok=True)
@@ -217,6 +271,9 @@ written = {
     "git_mirror_status": "not-checked", "dirty_paths_outside_scope": [], "timestamp": "2026-11-27T00:00:00Z"}
 if lane_plan is not None:
     written["lane_plan"] = lane_plan
+if behaviour.startswith("proofs:"):
+    written["provided_proofs"] = provided
+    written["verified_commit_sha"] = head_sha
 Path(handoff).parent.mkdir(parents=True, exist_ok=True)
 Path(handoff).write_text(json.dumps(written))
 if behaviour in ("commit-handoff", "edit-handoff"):
@@ -406,21 +463,29 @@ def controller_pid(repo: Repo) -> Path:
 
 
 def run_lanes_in_a_process(repo: Repo, flags: list[str]) -> subprocess.CompletedProcess[str]:
-    """``run_lanes`` in a process of its own, which a test may kill as ``kill -9`` would."""
+    """``run_lanes`` in a process of its own, which a test may kill as ``kill -9`` would.
+
+    Its output goes to files, not pipes, and only the controller is waited for. A killed
+    controller's runners outlive it and keep its output open, so reading pipes to their end
+    would wait for them, as long as a sleeping runner sleeps, though the controller is long gone.
+    """
     argv = ["--queue", QUEUE, "--agent-cmd", repo.agent_command(), *flags]
     code = (
         "import os, sys\nfrom pathlib import Path\nfrom automation.supervisor import run_lanes\n"
         f"Path({str(controller_pid(repo))!r}).write_text(str(os.getpid()))\n"
         f"sys.exit(run_lanes.main({argv!r}, repo_root=Path({str(repo.root)!r})))\n"
     )
-    return subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=REPO_ROOT,
-        env=dict(os.environ),
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
+    out_path, err_path = repo.work / "controller.out", repo.work / "controller.err"
+    command = [sys.executable, "-c", code]
+    with out_path.open("w", encoding="utf-8") as out, err_path.open("w", encoding="utf-8") as err:
+        process = subprocess.Popen(command, cwd=REPO_ROOT, env=dict(os.environ), stdout=out, stderr=err, text=True)
+        try:
+            returncode = process.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
+    return subprocess.CompletedProcess(
+        command, returncode, out_path.read_text(encoding="utf-8"), err_path.read_text(encoding="utf-8")
     )
 
 

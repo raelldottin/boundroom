@@ -341,6 +341,12 @@ class OverlapTest(unittest.TestCase):
         self.assertTrue(paths_overlap(["docs/", "src/a/"], ["tests/", "src/"]))
         self.assertFalse(paths_overlap(["docs/", "src/a/"], ["tests/", "src/b/"]))
 
+    def test_paths_that_differ_only_in_case_overlap(self) -> None:
+        # One directory on a case-insensitive file system, so two lanes there could conflict.
+        self.assertTrue(paths_overlap(["docs/A/"], ["docs/a/"]))
+        self.assertTrue(paths_overlap(["SRC"], ["src/x.py"]))
+        self.assertFalse(paths_overlap(["docs/A/"], ["docs/b/"]))
+
     def test_an_empty_list_or_dot_overlaps_everything(self) -> None:
         for whole in ([], ["."], ["./"], ["docs/", "."]):
             with self.subTest(whole=whole):

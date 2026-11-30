@@ -108,12 +108,73 @@ class JsonQueue:
     def __init__(self, path: Path, lane_slice_ids: Callable[[], Collection[str]] = tuple) -> None:
         self.path = path
         self.lane_slice_ids = lane_slice_ids
+        self.seen: Optional[bytes] = None  # the file as this store last wrote it, or last found it changed
+        self.changes: list[policy.QueueChange] = []  # every change someone else made to it, in order
 
     def load(self) -> dict:
         return policy.load_queue(self.path, lane_slice_ids=self.lane_slice_ids())
 
     def set_status(self, slice_record: dict, status: str, reason: str = "", handoff_path: Optional[Path] = None) -> None:
-        policy.write_json(self.path, policy.set_slice_status(self.load(), slice_record["slice_id"], status))
+        """Record *status* onto the queue as it is now, so a change someone made meanwhile is kept, and noted first.
+
+        The write is built from the very bytes the change was noticed in, so nothing written between
+        the two reads can slip into the queue unnoticed.
+        """
+        now = self._notice()
+        if now is None:
+            queue_data = self.load()  # first write, or the file is gone: as load reports it
+        else:
+            try:
+                parsed = json.loads(now)
+            except (ValueError, UnicodeDecodeError) as error:
+                raise policy.ConfigError(f"invalid JSON in {self.path}: {error}") from error
+            queue_data = policy.check_queue(parsed, lane_slice_ids=self.lane_slice_ids())
+        self.seen = policy.write_json(self.path, policy.set_slice_status(queue_data, slice_record["slice_id"], status))
+
+    def mark(self) -> int:
+        """Where the changes noticed so far end: ``changes_since`` takes it, to see what changed after a claim."""
+        return len(self.changes)
+
+    def changes_since(self, mark: int) -> list[policy.QueueChange]:
+        """The changes someone else made to the queue file since *mark*, the latest included."""
+        self._notice()
+        return self.changes[mark:]
+
+    def own_paths(self) -> list[Path]:
+        """The files this store writes: the queue file, once it has written it."""
+        return [self.path] if self.seen is not None else []
+
+    def restore(self, slice_id: str, mark: int) -> None:
+        """Put back what a protected change since *mark* touched for *slice_id*, keeping every other change (SPEC-014).
+
+        The queue as it was before the first change since *mark* is the baseline. Nothing to do when
+        nothing changed.
+        """
+        changes = self.changes_since(mark)
+        baseline = changes[0][0] if changes else None
+        if baseline is None:
+            return
+        try:
+            current = _json_or_none(self.path.read_bytes())
+        except OSError:
+            current = None
+        self.seen = policy.write_json(self.path, policy.restore_protected(current, baseline, slice_id))
+
+    def _notice(self) -> Optional[bytes]:
+        """Note a change to the file since this store last wrote or noticed it, as the queue before and after.
+
+        Returns the bytes it read, or None before this store's first write or when the file can't be read.
+        """
+        if self.seen is None:
+            return None
+        try:
+            now: Optional[bytes] = self.path.read_bytes()
+        except OSError:
+            now = None
+        if now != self.seen:
+            self.changes.append((_json_or_none(self.seen), _json_or_none(now)))
+            self.seen = now
+        return now
 
 
 class KanbanQueue:
@@ -147,6 +208,29 @@ class KanbanQueue:
             self.claims[slice_id] = self.backend.claim(parsed[1], self.revision, ttl)
             return
         self.backend.record(self.claims[slice_id], status, reason or status, handoff_path)
+
+    def mark(self) -> int:
+        return 0
+
+    def changes_since(self, mark: int) -> list[policy.QueueChange]:
+        """The board records each change itself, under its claims; there is no file for someone else to edit."""
+        return []
+
+    def own_paths(self) -> list[Path]:
+        """The board isn't in the repository, so nothing this store writes is."""
+        return []
+
+    def restore(self, slice_id: str, mark: int) -> None:
+        """Nothing to put back: the board has no file for someone else to edit."""
+
+
+def _json_or_none(data: Optional[bytes]) -> Optional[dict]:
+    """*data* as a JSON object, or None when it is missing, not JSON or not an object."""
+    try:
+        parsed = json.loads(data) if data is not None else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def board_inside_repository(board_dir: Path, repo_root: Path) -> bool:
@@ -384,6 +468,22 @@ def command_refusal(agent_command_template: str, dry_run: bool) -> Optional[str]
     return "stop: no agent command template configured. Pass --agent-cmd or set policy.agent_command_template."
 
 
+def delegation_refusal(slice_record: dict) -> Optional[str]:
+    """Refuse a selected slice that has ``delegation`` (SPEC-014), or None.
+
+    Its runner may hand the supervisor a lane plan instead of finished work, and only ``run_lanes``
+    runs a plan's children and judges the parent by them. Judged here, the planning handoff would
+    pass as the work. A queue that only holds a delegating slice runs as before until it is selected.
+    """
+    if slice_record.get("delegation") is None:
+        return None
+    return (
+        f"stop: slice {slice_record['slice_id']} has delegation, so its runner may hand over a lane plan rather than "
+        "finished work, and only run_lanes runs and judges a delegating slice (SPEC-014). Run it with "
+        "python automation/supervisor/run_lanes.py, or remove delegation from the slice in a reviewed change."
+    )
+
+
 def autonomous_limit(resolved: Optional[int], policy_limit: int) -> int:
     """The run's slice limit. A limit of 0 has always fallen back to the policy's, so it still does."""
     return resolved or policy_limit
@@ -529,6 +629,7 @@ def judge_step(
     runner_profile: Optional[dict],
     base_sha: Optional[str],
     head_sha: Optional[str],
+    queue_edits: Optional[policy.QueueEdits] = None,
 ) -> Verdict:
     """From the policy's decision to the decision report, its digest, and the reason the store records."""
     report = make_decision_report(
@@ -541,6 +642,9 @@ def judge_step(
         base_sha=base_sha,
         head_sha=head_sha,
     )
+    if queue_edits is not None and (queue_edits.notes or queue_edits.protected):
+        # Only when someone else changed the queue file, so every other report keeps its shape.
+        report["queue_edits"] = queue_edits.report()
     return Verdict(
         report=report,
         report_sha256=hashlib.sha256(json.dumps(report, sort_keys=True).encode("utf-8")).hexdigest(),
@@ -619,6 +723,9 @@ class Workspace:
 
     entry_point: settings.EntryPoint = "run_next"
     launch: Launcher = staticmethod(launch_in_place)
+    # run_lanes's workspaces (SPEC-014): they run lane plans, so a slice with delegation isn't refused,
+    # and their runners may not push (runner_profile.lane_settings and lane_environment).
+    in_lane: bool = False
     # Where manual proof files are read. None is the current directory, where they always were.
     proof_root: Optional[Path] = None
 
@@ -661,6 +768,9 @@ class Workspace:
         its children's verdicts compose, or the failure of the plan or of a child.
         """
         return handoff
+
+    def measured(self, dirty_paths: list[str]) -> None:
+        """Called with the paths the slice left changed, measured before the supervisor's validation replay."""
 
     def judging_queue(self, queue_data: dict) -> dict:
         """The queue the verdict is judged against, once the agent has run: run_next's own copy."""
@@ -762,9 +872,22 @@ def _supervise(
     )
 
 
+QUEUE_CHANGED = (
+    "stop: the queue file was changed outside the supervisor during this run, so no other slice starts un"
+    "til a person has looked at the change; run again once it is reviewed."
+)
+
+
 def supervise_in_order(run: Run, workspace: Workspace) -> int:
-    """Select and run slices one after another until one stops the run, or none is eligible."""
+    """Select and run slices one after another until one stops the run, or none is eligible.
+
+    No slice starts once someone else has changed the queue file during the run: the next slice
+    would be chosen from a queue a runner may have changed (SPEC-014, owner decision on #323).
+    """
     while True:
+        if run.store.changes_since(0):
+            print(QUEUE_CHANGED, file=sys.stderr)
+            return 0
         queue_data = run.store.load()
         selection = workspace.select(queue_data, run.args.include_blocked)
         if isinstance(selection, NothingEligible):
@@ -801,6 +924,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     Returns the run's exit code when this slice stops the run, or None when the run may go on.
     """
     run.tracer.mark("boundroom.select", slice_id=next_slice["slice_id"])
+    refused = None if workspace.in_lane else delegation_refusal(next_slice)
+    if refused:
+        print(refused, file=sys.stderr)
+        return EX_CONFIG
     dirty_paths_before_run = policy.git_dirty_paths(run.repo_root)
     plan = plan_step(
         next_slice, dirty_paths_before_run=dirty_paths_before_run, queue_policy=queue_data["policy"], dry_run=run.args.dry_run
@@ -859,11 +986,25 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     # measured from here, for the scope check and the git diff --check replay.
     base_commit_sha = policy.git_head(run.repo_root)
     workspace.before_claim(next_slice, base_commit_sha, run.tracer.run_id)
+    before_claim = run.store.mark()
     try:
         run.store.set_status(next_slice, "in_progress")
     except Exception:
         workspace.unclaimed(next_slice)
         raise
+    if run.store.mark() != before_claim:
+        # The queue changed between the selection and the claim: the slice may have been chosen from a
+        # queue someone else changed. It goes back to queued, unrun, for a person to look first.
+        run.store.set_status(next_slice, "queued")
+        workspace.unclaimed(next_slice)
+        print(
+            f"stop: the queue file changed outside the supervisor as slice {next_slice['slice_id']} was claimed; "
+            "it is queued again, and nothing ran. Look at the change, then run again.",
+            file=sys.stderr,
+        )
+        return 2
+    # Changes someone else makes to the queue file from here on are this slice's to review.
+    claim_mark = run.store.mark()
 
     fail_started = False
 
@@ -910,6 +1051,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         queue_data = policy.set_slice_status(queue_data, next_slice["slice_id"], "in_progress")
         run.tracer.mark("boundroom.claim", slice_id=next_slice["slice_id"], base_sha=base_commit_sha, result="claimed")
         dirty_paths_before_judging = workspace.prepare(queue_data["policy"], handoff_path, dirty_paths_before_run)
+        # Owned paths already dirty, such as the queue an earlier verdict left uncommitted: their
+        # names alone wouldn't show a runner's edit, so their contents are taken now and compared later.
+        owned_paths = queue_data["policy"]["supervisor_owned_paths"]
+        owned_before = policy.owned_digests(work_root, dirty_paths_before_judging, owned_paths)
         session_started = time.monotonic()
         session_outcome = "error"
         try:
@@ -935,6 +1080,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                     profile=run.profile,
                     extra_env=runner_telemetry.variables,
                     environ=run.environ,
+                    lane=workspace.in_lane,
                 )
                 session_outcome = telemetry_metrics.session_outcome(exit_code)
                 run.tracer.annotate(session, exit_code=exit_code)
@@ -982,6 +1128,12 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             post_run_commit_sha = policy.git_head(work_root)
         except (policy.ConfigError, OSError, subprocess.SubprocessError) as error:
             return record_failure(fail(f"Git error after slice {next_slice['slice_id']} ran: {error}", "git_error"))
+        # An owned path dirty before the run whose contents changed is the run's change, as a newly dirty one is.
+        changed_owned = policy.changed_owned_paths(owned_before, policy.owned_digests(work_root, owned_before, owned_paths))
+        dirty_paths_before_judging = [path for path in dirty_paths_before_judging if path not in changed_owned]
+        dirty_paths_after_run = sorted({*dirty_paths_after_run, *changed_owned})
+        # Measured before the validation replay, so what the replay itself writes is never the runner's.
+        workspace.measured(dirty_paths_after_run)
 
         validation_replays: list[policy.ValidationReplayResult] = []
         if handoff["status"] == "done":
@@ -1005,6 +1157,18 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         )
         # The queue as it stands now: run_next's own copy, or the file, which other lanes write too.
         queue_data = workspace.judging_queue(queue_data)
+        # Someone else's change to the queue file while the slice ran is noted, unless it touches what
+        # this slice's verdict depends on, which makes the queue file a change the slice may not make.
+        queue_edits = policy.review_queue_edits(run.store.changes_since(claim_mark), next_slice["slice_id"])
+        queue_files = [repo_relative(path, run.repo_root) for path in run.store.own_paths()]
+        # The queue file, in the worktree it is in: run_next's. A lane's worktree has only a copy, which
+        # is the runner's. Committed, it is never the supervisor's: the supervisor commits nothing.
+        supervisor_writes = [] if queue_edits.protected else [repo_relative(path, work_root) for path in run.store.own_paths()]
+        if queue_edits.protected:
+            dirty_paths_before_judging = [path for path in dirty_paths_before_judging if path not in queue_files]
+            dirty_paths_after_run = sorted({*dirty_paths_after_run, *queue_files})
+            # The slice fails, and the next run doesn't read what the change protected: put it back.
+            run.store.restore(next_slice["slice_id"], claim_mark)
         decision = policy.evaluate_completion(
             queue_data=queue_data,
             slice_record=next_slice,
@@ -1019,7 +1183,9 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             handoff_path=handoff_relative,
             handoff_commit_parent=handoff_commit_parent,
             proof_facts=proof_facts,
+            supervisor_writes=supervisor_writes,
         )
+        decision = policy.stop_for_queue_edits(decision, queue_edits, next_slice["slice_id"])
         failure = workspace.settle(decision.queue_status, post_run_commit_sha, handoff_relative)
         if failure:
             return record_failure(failure)
@@ -1034,6 +1200,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             runner_profile=run.profile_record,
             base_sha=base_commit_sha,
             head_sha=post_run_commit_sha,
+            queue_edits=queue_edits,
         )
         run.tracer.mark(
             "boundroom.decision",
@@ -1070,14 +1237,21 @@ def agent_steps(
     profile: Optional[runner_profile.RunnerProfile] = None,
     extra_env: Optional[dict[str, str]] = None,
     environ: Optional[Mapping[str, str]] = None,
+    lane: bool = False,
 ) -> Generator[Launch, int, int]:
     """Prepare the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``),
-    yield it to be run, and return the exit code it is sent. Its prompt and context files last until then."""
+    yield it to be run, and return the exit code it is sent. Its prompt and context files last until then.
+
+    A *lane*'s runner (SPEC-014) may not push: its prompt says so, its settings are
+    ``runner_profile.lane_settings`` and its environment ``runner_profile.lane_environment``, whatever its profile.
+    """
     timeout_seconds = queue_data["policy"]["handoff_timeout_seconds"]
     handoff = repo_relative(handoff_path, repo_root)
+    if lane:
+        prompt_text = f"{prompt_text.rstrip()}\n\n{runner_profile.LANE_NOTE}"
     if profile is not None and profile.effective != "custom":
         # The same rules the settings file gives the runner, so it doesn't spend turns on denied calls (SPEC-008).
-        settings = runner_profile.slice_settings(slice_record, queue_data["policy"], profile, handoff, repo_root)
+        settings = runner_profile.slice_settings(slice_record, queue_data["policy"], profile, handoff, repo_root, lane=lane)
         prompt_text = f"{prompt_text.rstrip()}\n\n{runner_profile.runner_notes(settings)}"
 
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as prompt_handle:
@@ -1104,11 +1278,14 @@ def agent_steps(
         base = os.environ if environ is None else environ
         # None, the process's own environment, unless something was added or another one injected.
         env = {**base, **extra_env} if extra_env else (None if base is os.environ else dict(base))
+        if lane:
+            remotes = runner_profile.configured_remotes(repo_root, env or base)
+            env = runner_profile.lane_environment(env or base, remotes)
         if profile is None:
             return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
-            slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root
+            slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root, lane=lane
         ) as env:
             return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
     finally:

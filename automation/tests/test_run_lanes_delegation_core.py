@@ -162,6 +162,12 @@ def test_a_done_slice_that_once_delegated_doesnt_need_integration_validations():
     assert run_lanes.delegation_refusal([{"slice_id": "a", "status": "done", "delegation": {}}], []) is None
 
 
+def test_a_delegating_slice_that_requires_manual_proofs_adds_its_proof_session_to_the_worst_case():
+    delegation = lane_plan.Delegation(max_children=3, max_lanes=2, child_timeout_seconds=50)
+    assert run_lanes.session_time(100, delegation, proofs=True) == 100 + 3 * 50 + 100 + 100
+    assert run_lanes.session_time(100, None, proofs=True) == 100  # a slice that doesn't delegate makes its proofs itself
+
+
 def test_a_childs_handoff_is_written_beside_its_worktree_and_kept_under_its_own_name(tmp_path):
     directory = run_lanes.child_handoff_dir(tmp_path, "t-x-lexer")
     assert directory == tmp_path / "t-x-lexer.handoff"

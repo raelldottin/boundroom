@@ -21,8 +21,9 @@ output-based test. The lane controller, ``run_lanes``, calls it each time a lane
   number, the earlier slice in the queue on a tie), whose first slice is the one
   ``select_next_slice`` returns, so with nothing running the first slice admitted is that one.
 - **Overlap.** Two ``allowed_paths`` lists overlap when a prefix of one contains a prefix of the
-  other, by the rule ``policy.path_matches_prefix`` uses. An empty list, or an entry that
-  normalizes to ``.``, claims the whole repository.
+  other, by the rule ``policy.path_matches_prefix`` uses, ignoring case: on a case-insensitive file
+  system ``docs/A/`` and ``docs/a/`` are one directory, and two lanes writing it could conflict. An
+  empty list, or an entry that normalizes to ``.``, claims the whole repository.
 - **Holding.** An eligible slice blocked by a running lane, or by a slice held before it, is held
   and reserves its paths, so no later slice may start on paths it needs. A slice that claims the
   whole repository therefore lets running lanes drain, then runs alone.
@@ -101,8 +102,11 @@ def paths_overlap(first: Sequence[str], second: Sequence[str]) -> bool:
     # treats as a prefix of every path.
     if not first or not second:
         return True
+    folded_first, folded_second = [one.casefold() for one in first], [other.casefold() for other in second]
     return any(
-        policy.path_matches_prefix(one, other) or policy.path_matches_prefix(other, one) for one in first for other in second
+        policy.path_matches_prefix(one, other) or policy.path_matches_prefix(other, one)
+        for one in folded_first
+        for other in folded_second
     )
 
 

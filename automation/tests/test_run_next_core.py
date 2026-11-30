@@ -32,6 +32,7 @@ from automation.supervisor.run_next import (
     autonomous_limit,
     board_inside_repository,
     command_refusal,
+    delegation_refusal,
     dry_run_report,
     fail,
     failure_report,
@@ -111,6 +112,17 @@ NO_COMMAND = "stop: no agent command template configured. Pass --agent-cmd or se
 )
 def test_a_real_run_needs_an_agent_command_and_a_dry_run_does_not(template, dry_run, expected):
     assert command_refusal(template, dry_run) == expected
+
+
+def test_a_selected_slice_with_delegation_is_refused_for_run_lanes():
+    delegating = {"slice_id": "p", "delegation": {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}}
+    assert delegation_refusal(delegating) == (
+        "stop: slice p has delegation, so its runner may hand over a lane plan rather than finished work, and only "
+        "run_lanes runs and judges a delegating slice (SPEC-014). Run it with python automation/supervisor/run_lanes.py, "
+        "or remove delegation from the slice in a reviewed change."
+    )
+    assert delegation_refusal({"slice_id": "q"}) is None
+    assert delegation_refusal({"slice_id": "q", "delegation": None}) is None
 
 
 @pytest.mark.parametrize(

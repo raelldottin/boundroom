@@ -18,6 +18,7 @@ from typing import Any
 from automation.supervisor import policy
 
 OWNED = ["automation/handoffs/", "automation/queue/slices.json"]
+QUEUE = "automation/queue/slices.json"
 SCOPE_REASON = "Files changed outside the slice's allowed_paths were detected."
 VALIDATION_REASON = "Required validations were missing, failed, or did not pass supervisor replay."
 PROOF_REASON = "Slice reported done, but required manual proof or proof level was missing."
@@ -145,9 +146,24 @@ class ScopeTest(unittest.TestCase):
                 success(),
             ),
             (
-                "the supervisor's own exact file",
-                {"after": ["docs/a.md", "automation/queue/slices.json"]},
+                "the supervisor's own exact file, as it wrote it",
+                {"after": ["docs/a.md", QUEUE], "supervisor_writes": [QUEUE]},
                 success(),
+            ),
+            (
+                "an owned file the supervisor didn't find as it wrote it",
+                {"after": ["docs/a.md", QUEUE]},
+                failed(SCOPE_REASON, dirty_paths_outside_scope=[QUEUE]),
+            ),
+            (
+                "an owned file committed, which the supervisor never does",
+                {"after": ["docs/a.md"], "committed_paths": [QUEUE], "supervisor_writes": [QUEUE]},
+                failed(SCOPE_REASON, dirty_paths_outside_scope=[QUEUE]),
+            ),
+            (
+                "an owned directory that doesn't hold the handoff",
+                {"after": ["docs/a.md"], "committed_paths": ["automation/handoffs/../state/x"], "handoff_path": "notes/h.json"},
+                failed(SCOPE_REASON, dirty_paths_outside_scope=["automation/handoffs/../state/x"]),
             ),
             (
                 "a neighbour of an owned exact file",
@@ -166,8 +182,21 @@ class ScopeTest(unittest.TestCase):
             ),
             (
                 "the supervisor's queue write, reported by the runner, is not held against it",
-                {"handoff_document": handoff(dirty_paths_outside_scope=["automation/queue/slices.json"])},
+                {"handoff_document": handoff(dirty_paths_outside_scope=[QUEUE]), "supervisor_writes": [QUEUE]},
                 success(),
+            ),
+            (
+                "an owned file dirty before the run, which it didn't change, reported",
+                {
+                    "before": ["automation/handoffs/old.json"],
+                    "handoff_document": handoff(dirty_paths_outside_scope=["automation/handoffs/old.json"]),
+                },
+                success(),
+            ),
+            (
+                "an owned file reported without the supervisor's write",
+                {"handoff_document": handoff(dirty_paths_outside_scope=[QUEUE])},
+                failed(SCOPE_REASON, dirty_paths_outside_scope=[QUEUE]),
             ),
             (
                 "found and reported paths are combined",
@@ -211,14 +240,19 @@ class FileBudgetTest(unittest.TestCase):
             ("counted from files_touched alone", {"after": [], "handoff_document": handoff(files_touched=three)}, over(3)),
             ("the larger count wins", {"after": three, "handoff_document": handoff(files_touched=["docs/a.md"])}, over(3)),
             (
-                "an owned path left dirty is not counted",
-                {"after": [*two, "automation/queue/slices.json"], "handoff_document": handoff(files_touched=two)},
+                "an owned path the supervisor wrote is not counted",
+                {"after": [*two, QUEUE], "handoff_document": handoff(files_touched=two), "supervisor_writes": [QUEUE]},
                 success(changed_file_count=2),
             ),
             (
-                "an owned path in files_touched is counted",
-                {"after": two, "handoff_document": handoff(files_touched=[*two, "automation/queue/slices.json"])},
+                "an owned path the supervisor wrote, in files_touched, is counted",
+                {"after": two, "handoff_document": handoff(files_touched=[*two, QUEUE]), "supervisor_writes": [QUEUE]},
                 over(3),
+            ),
+            (
+                "any other owned path in files_touched is out of scope",
+                {"after": two, "handoff_document": handoff(files_touched=[*two, QUEUE])},
+                failed(SCOPE_REASON, files_touched_outside_scope=[QUEUE], changed_file_count=3),
             ),
             (
                 "files_touched spellings of one path count once",

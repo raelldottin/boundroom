@@ -202,6 +202,20 @@ class LoadQueueAndHandoffTest(DocumentTestCase):
                 policy.load_queue(self.write(f"{name}.json", document))
             self.assertEqual(message, str(raised.exception))
 
+    def test_an_owned_entry_naming_the_whole_repository_is_refused(self) -> None:
+        # Every changed path would be the supervisor's, so no slice could pass.
+        for entries in ([".", "automation/queue/slices.json"], ["./"], ["/**"], [" ./** "], ["**"], ["a", "*"]):
+            document = valid_queue()
+            document["policy"]["supervisor_owned_paths"] = entries
+            with self.subTest(entries=entries):
+                with self.assertRaises(ValueError) as raised:
+                    policy.load_queue(self.write("q.json", document))
+                self.assertIn("$.policy.supervisor_owned_paths: ", str(raised.exception))
+                self.assertIn("an entry that names the whole repository can't be supervisor-owned", str(raised.exception))
+        document = valid_queue()
+        document["policy"]["supervisor_owned_paths"] = ["a/*", "a/**", "./a/", "a/**/*"]  # each owns a, not everything
+        self.assertEqual(document, policy.load_queue(self.write("q.json", document)))
+
     def test_an_invalid_handoff_lists_every_error(self) -> None:
         document = valid_handoff(status="partial")
         del document["summary"]

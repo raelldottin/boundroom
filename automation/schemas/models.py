@@ -14,9 +14,10 @@ the harness, which stays dict-based.
 from __future__ import annotations
 
 import os
+from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 
 def _without_logfire_plugin() -> None:
@@ -129,11 +130,42 @@ class RepositoryTelemetry(Contract):
         return data
 
 
+def owned_entry_prefix(entry: str) -> str:
+    """A supervisor-owned entry as the path prefix it owns: ``a/``, ``a/**``, ``a/*`` and ``a`` are all ``a``.
+
+    ``policy.owned_entry_prefix`` is this function. An entry that owns the whole repository comes out as ``.``.
+    """
+    prefix = PurePosixPath(entry.strip()).as_posix()
+    while prefix.endswith(("/**", "/*")):
+        prefix = prefix[: prefix.rindex("/")]
+    # A bare glob, "**" or "*", is everything under the repository, as "a/**" is everything under "a".
+    return PurePosixPath(prefix.strip()).as_posix() if prefix not in ("", "*", "**") else "."
+
+
+def _no_whole_repository(entries: list[str]) -> list[str]:
+    """Refuse an owned entry that names the whole repository, such as ``.``, ``./`` or ``/**``.
+
+    Every path a slice changes would then be the supervisor's, so no slice could pass.
+    """
+    whole = [entry for entry in entries if owned_entry_prefix(entry) == "."]
+    if whole:
+        raise ValueError(
+            f"an entry that names the whole repository can't be supervisor-owned: {', '.join(repr(entry) for entry in whole)}; "
+            "no slice could change anything"
+        )
+    return entries
+
+
+# The paths no slice may change. An entry naming the whole repository is refused (``_no_whole_repository``),
+# a rule the generated JSON Schema doesn't express.
+OwnedPaths = Annotated[NonEmptyStrList, AfterValidator(_no_whole_repository)]
+
+
 class QueuePolicy(Contract):
     consecutive_autonomous_limit: Annotated[int, Field(ge=1)]
     handoff_timeout_seconds: Annotated[int, Field(ge=1)]
     agent_command_template: str
-    supervisor_owned_paths: NonEmptyStrList
+    supervisor_owned_paths: OwnedPaths
     telemetry: Annotated[RepositoryTelemetry, Omittable]
     # SPEC-014 supervised lanes. Each is optional, and a queue without them runs as it always has.
     # The most lanes run_lanes may run at once; absent means 1. A flag can lower it, never raise it.

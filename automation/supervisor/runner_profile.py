@@ -315,10 +315,12 @@ def slice_settings(
     profile: RunnerProfile,
     handoff: Optional[str] = None,
     repo_root: Optional[Path] = None,
+    *,
+    lane: bool = False,
 ) -> dict[str, Any]:
     """The per-slice ``--settings`` file: a pure function of the slice record, the policy, the
     handoff path the supervisor chose and the files under supervisor-owned paths (PS-11). Nothing an
-    agent or a repository file writes adds a rule.
+    agent or a repository file writes adds a rule. A *lane*'s runner (SPEC-014) gets ``lane_settings`` of it.
 
     Deny rules win over allow rules in Claude Code, so the supervisor-owned paths, ``.git`` and
     ``.claude`` stay denied even inside an allowed path (PS-12), except the handoff itself. Claude Code
@@ -359,11 +361,148 @@ def slice_settings(
             "excludedCommands": ["git add *", "git commit *", "git push"],
             "network": {"allowedDomains": []},
         }
-    return settings
+    return lane_settings(settings) if lane else settings
+
+
+# --- lanes: no push (SPEC-014 "A lane's workspace") -------------------------------------------------
+
+# Deny wins over allow in Claude Code, so these hold whatever else allows, in every mode.
+LANE_PUSH_DENY = ("Bash(git push)", "Bash(git push:*)", "Bash(git send-pack:*)")
+# A push URL no one can create a repository at: /dev/null isn't a directory.
+LANE_PUSH_URL = "/dev/null/boundroom-lane-no-push/"
+# Git configuration every lane runner's Git reads, at the command line's precedence: a push with no
+# refspec does nothing (push.default=nothing, so push.autoSetupRemote and push.default=current can't
+# publish the lane's branch), the default push remote is no remote, and every push URL a remote or
+# the command line gives is rewritten to one that can't exist.
+LANE_GIT_CONFIG = (
+    ("push.default", "nothing"),
+    ("push.autoSetupRemote", "false"),
+    ("remote.pushDefault", "boundroom-lane-no-push"),
+    (f"url.{LANE_PUSH_URL}.pushInsteadOf", ""),
+)
+LANE_NOTE = (
+    "## No push\n\n"
+    "This run is a supervised lane (SPEC-014). Commit your work on the lane's branch and don't push it: the "
+    "supervisor integrates the commits it judged, and a push from this run fails by design. That overrides "
+    "any instruction above to push.\n"
+)
+
+
+def _push_rule(rule: str) -> bool:
+    return rule in ("Bash(git push)", "Bash(git push:*)") or rule.startswith(("Bash(git push ", "Bash(git push:"))
+
+
+def lane_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """A lane runner's settings: *settings* without the ``git push`` allow rule or its sandbox exception, and push denied.
+
+    A lane's branch is integrated by the controller from the head it judged, never pushed
+    (SPEC-014), so a lane runner may not push with the person's credentials. *settings* is unchanged.
+    """
+    permissions = dict(settings["permissions"])
+    permissions["allow"] = [rule for rule in permissions["allow"] if not _push_rule(rule)]
+    permissions["deny"] = [*permissions["deny"], *(rule for rule in LANE_PUSH_DENY if rule not in permissions["deny"])]
+    lane: dict[str, Any] = {**settings, "permissions": permissions}
+    if "sandbox" in settings:
+        excluded = settings["sandbox"].get("excludedCommands", [])
+        lane["sandbox"] = {
+            **settings["sandbox"],
+            "excludedCommands": [item for item in excluded if not item.startswith("git push")],
+        }
+    return lane
+
+
+def _sq(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def _git_parameter(key: str, value: str) -> str:
+    """One ``GIT_CONFIG_PARAMETERS`` entry in Git's newer form, ``'key'='value'``, each part quoted as ``sq_quote`` does.
+
+    The older ``'key=value'`` form splits at the first ``=``, so a remote named ``a=b`` would set the wrong key.
+    """
+    return f"{_sq(key)}={_sq(value)}"
+
+
+@dataclass(frozen=True)
+class Remotes:
+    """What the repository's configuration says about its remotes: their names, fetch URLs and explicit push URLs."""
+
+    names: tuple[str, ...] = ()
+    urls: tuple[str, ...] = ()
+    push_urls: tuple[str, ...] = ()
+
+
+def lane_git_config(remotes: Remotes = Remotes()) -> tuple[tuple[str, str], ...]:
+    """The Git settings a lane runner gets: ``LANE_GIT_CONFIG``, then each remote's explicit push URLs closed.
+
+    A remote with an explicit ``pushurl`` is pushed to as it says, and Git applies no
+    ``pushInsteadOf`` rule to it, so the catch-all rewrite can't reach it. Two rules close it, each
+    leaving fetch alone:
+
+    - for each remote, an empty ``remote.<name>.pushurl`` clears the list the configuration files
+      built (Git 2.46 and later; an older Git adds the empty entry instead), and a second entry names a
+      push URL that can't exist;
+    - for each explicit push URL that begins no fetch URL, an ``insteadOf`` rule rewrites it to a path
+      that can't exist, which every Git applies to push URLs too. A push URL that begins a fetch URL
+      is left to the first rule, since rewriting it would stop fetching.
+    """
+    replaced: list[tuple[str, str]] = []
+    for name in remotes.names:
+        replaced += [(f"remote.{name}.pushurl", ""), (f"remote.{name}.pushurl", f"{LANE_PUSH_URL}{name}")]
+    for push_url in dict.fromkeys(remotes.push_urls):
+        if not any(url.startswith(push_url) for url in remotes.urls):
+            replaced.append((f"url.{LANE_PUSH_URL}.insteadOf", push_url))
+    return (*LANE_GIT_CONFIG, *replaced)
+
+
+def lane_environment(environ: Mapping[str, str], remotes: Remotes = Remotes()) -> dict[str, str]:
+    """A lane runner's environment: *environ* with ``lane_git_config`` added after any ``git -c`` settings it carries.
+
+    ``GIT_CONFIG_PARAMETERS`` is how ``git -c`` reaches the commands Git starts, and its entries win
+    over every configuration file and over ``GIT_CONFIG_COUNT``, the last of a key winning. So these
+    hold for every runner, whatever its profile, unless the runner itself overrides them. *remotes*
+    are the repository's remotes (``configured_remotes``). Fetch and clone are left working.
+    """
+    env = dict(environ)
+    added = " ".join(_git_parameter(key, value) for key, value in lane_git_config(remotes))
+    inherited = env.get("GIT_CONFIG_PARAMETERS", "").strip()
+    env["GIT_CONFIG_PARAMETERS"] = f"{inherited} {added}" if inherited else added
+    return env
+
+
+def configured_remotes(worktree: Path, environ: Mapping[str, str]) -> Remotes:
+    """The remotes *worktree*'s repository configures, from one ``git config`` call; none when Git can't list them."""
+    try:
+        listed = subprocess.run(
+            ["git", "config", "-z", "--get-regexp", r"^remote\..+\.(url|pushurl)$"],
+            cwd=worktree,
+            env=dict(environ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return Remotes()
+    if listed.returncode != 0:  # 1 is no remote at all; anything else, Git couldn't say
+        return Remotes()
+    names: dict[str, None] = {}
+    urls: list[str] = []
+    push_urls: list[str] = []
+    for item in listed.stdout.split("\0"):
+        key, _, value = item.partition("\n")  # -z: the key, a newline, the value
+        lowered = key.lower()
+        if not lowered.startswith("remote.") or not lowered.endswith((".url", ".pushurl")):
+            continue
+        name = key[len("remote.") : key.rindex(".")]
+        names[name] = None
+        (push_urls if lowered.endswith(".pushurl") else urls).append(value)
+    return Remotes(tuple(names), tuple(urls), tuple(push_urls))
 
 
 def runner_notes(settings: Mapping[str, Any]) -> str:
     """The runner prompt's "What you may run" section, from the same settings file (SPEC-008)."""
+    push = "Bash(git push)" in settings["permissions"]["allow"]
+    commands = "`git add`, `git commit` and `git push`" if push else "`git add` and `git commit`"
     lines = [
         "## What you may run",
         "",
@@ -371,13 +510,13 @@ def runner_notes(settings: Mapping[str, Any]) -> str:
         "",
         *(f"- `{rule}`" for rule in settings["permissions"]["allow"]),
         "",
-        "Run `git add`, `git commit` and `git push` as separate commands. Give the commit message as "
+        f"Run {commands} as separate commands. Give the commit message as "
         '`-m "..."` with a plain quoted string. A command joined with `&&` or `;`, or one using `$(...)`, '
         "a heredoc or a redirect, is matched as a whole and may be denied.",
     ]
     if "sandbox" in settings:
         lines.append(
-            "Those three git commands run outside this run's sandbox only in that plain form. Inside it, "
+            f"Those {'three' if push else 'two'} git commands run outside this run's sandbox only in that plain form. Inside it, "
             "`.git` can't be written, so a commit fails."
         )
     return "\n".join(lines) + "\n"
@@ -391,11 +530,13 @@ def runner_environment(
     environ: Mapping[str, str],
     handoff: Optional[str] = None,
     repo_root: Optional[Path] = None,
+    *,
+    lane: bool = False,
 ) -> Generator[dict[str, str], None, None]:
     """The runner's environment, with the slice settings file in a temporary directory.
 
     The file lives outside the repository and is removed afterwards, so the worktree never
-    sees it (PS-15).
+    sees it (PS-15). A *lane*'s settings are ``lane_settings``; a custom profile's file is the operator's own.
     """
     directory = Path(tempfile.mkdtemp(prefix="boundroom-runner-"))
     try:
@@ -407,7 +548,8 @@ def runner_environment(
         else:
             path = directory / "settings.json"
             path.write_text(
-                json.dumps(slice_settings(slice_record, policy, profile, handoff, repo_root), indent=2) + "\n", encoding="utf-8"
+                json.dumps(slice_settings(slice_record, policy, profile, handoff, repo_root, lane=lane), indent=2) + "\n",
+                encoding="utf-8",
             )
             env[RUNNER_SETTINGS_ENV] = str(path)
             env[RUNNER_MODE_ENV] = str(profile.mode)

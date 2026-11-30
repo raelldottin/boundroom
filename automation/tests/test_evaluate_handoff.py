@@ -26,14 +26,16 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, cast
 
 import pytest
 
-from automation.supervisor import evaluate_handoff
+from automation.supervisor import evaluate_handoff, lane_recovery, lane_workspace, runner_profile
 from automation.supervisor.policy import ValidationReplayResult
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -70,10 +72,15 @@ SUPERVISOR_DIRS = ("automation/supervisor", "automation/schemas", "automation/co
 EVALUATE_HANDOFF = "automation/supervisor/evaluate_handoff.py"
 
 
+# A state directory of the tests' own, so the run lock a write takes is never a real run's.
+STATE_HOME = tempfile.mkdtemp(prefix="evaluate-handoff-state-")
+
+
 def isolated_env(**extra: str) -> dict[str, str]:
     """The caller's environment without its git state, global git config, telemetry settings or
-    supervised-slice markers, plus *extra*."""
+    supervised-slice markers, with a state directory of its own, plus *extra*."""
     env = {key: value for key, value in os.environ.items() if not key.startswith(SCRUBBED_ENV_PREFIXES)}
+    env["XDG_STATE_HOME"] = STATE_HOME
     env.update(
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
@@ -456,6 +463,96 @@ class TestExitCodes:
         assert (repo.path / QUEUE).read_bytes() == before
 
 
+DELEGATION = {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}
+
+
+class TestDelegatingSlice:
+    """Whether a slice delegates is read from its contract at --base-sha alone (SPEC-014, owner decision on #323)."""
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_a_slice_whose_contract_at_base_delegates_is_rejected_and_the_queue_left_as_it_was(self, tmp_path, dry_run):
+        repo = Repo(tmp_path / "repo", delegation=DELEGATION)
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        before = (repo.path / QUEUE).read_bytes()
+        result = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=dry_run)
+        report = assert_rejected(result, f"Slice '{SLICE_ID}' has delegation in its contract at base SHA '{repo.base}'")
+        assert "Only run_lanes runs and judges a delegating slice" in report["reason"]
+        assert (repo.path / QUEUE).read_bytes() == before
+
+    def test_delegation_only_in_the_working_tree_queue_decides_nothing(self, tmp_path):
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        (repo.path / QUEUE).write_text(queue_text(delegation=DELEGATION), encoding="utf-8")
+        assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head))
+
+    def test_a_head_that_adds_delegation_to_its_contract_is_rejected_as_drift(self, tmp_path):
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n", QUEUE: queue_text(delegation=DELEGATION)}, None))
+        document = handoff(head)
+        assert_rejected(run(repo, tmp_path / "h.json", document, head), "enforcement contract between base and head: delegation")
+
+    def test_another_slice_in_the_queue_with_delegation_is_no_refusal(self, tmp_path):
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        document = json.loads((repo.path / QUEUE).read_text(encoding="utf-8"))
+        document["slices"].append({**SLICE, "slice_id": "S-2", "delegation": DELEGATION})
+        (repo.path / QUEUE).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head))
+
+
+def test_a_write_while_another_supervised_run_holds_the_lock_is_refused(tmp_path):
+    # run_lanes and run_next hold the run lock while they write the queue; evaluating with a write waits for neither.
+    repo = Repo(tmp_path / "repo")
+    [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+    env = isolated_env(XDG_STATE_HOME=str((tmp_path / "state").resolve()))
+    with runner_profile.run_lock(env):
+        refused = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=False, env=env)
+        dry = run(repo, tmp_path / "h.json", handoff(head), head, dry_run=True, env=env)
+    assert (refused.code, refused.report) == (78, None)
+    assert "another supervised run holds" in refused.stderr
+    assert repo.queue_status() == "queued"
+    assert_accepted(dry)  # a dry run writes nothing, so it needs no lock
+
+
+class TestSeveralLanesInProgress:
+    """While run_lanes runs several lanes, their slices are in_progress together; each has an open attempt record."""
+
+    def lanes_in_progress(self, repo: Repo, env: dict[str, str], *, records: bool) -> None:
+        document = json.loads((repo.path / QUEUE).read_text(encoding="utf-8"))
+        document["slices"] += [{**SLICE, "slice_id": lane, "status": "in_progress"} for lane in ("L-1", "L-2")]
+        (repo.path / QUEUE).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        if not records:
+            return
+        root = lane_workspace.lane_root(repo.path, env)
+        for lane in ("L-1", "L-2"):
+            record = lane_recovery.new_attempt(
+                slice_id=lane,
+                attempt_id=f"t-{lane.lower()}",
+                run_id="r1",
+                base_sha=repo.base,
+                lane_root=root,
+                integration_ref="refs/heads/main",
+                now=datetime(2026, 11, 29, tzinfo=timezone.utc),
+            )
+            lane_recovery.write_record(root, record, new=True)
+
+    def test_a_queued_slice_is_evaluated_while_lanes_run(self, tmp_path):
+        env = isolated_env(XDG_STATE_HOME=str((tmp_path / "state").resolve()))
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        self.lanes_in_progress(repo, env, records=True)
+        assert_accepted(run(repo, tmp_path / "h.json", handoff(head), head, env=env))
+
+    def test_several_slices_in_progress_without_open_lane_attempts_still_break_the_queue(self, tmp_path):
+        env = isolated_env(XDG_STATE_HOME=str((tmp_path / "state").resolve()))
+        repo = Repo(tmp_path / "repo")
+        [head] = repo.commits(({"docs/a.md": "a\n"}, None))
+        self.lanes_in_progress(repo, env, records=False)
+        result = run(repo, tmp_path / "h.json", handoff(head), head, env=env)
+        assert (result.code, result.report) == (1, None)
+        assert "Queue integrity failure" in result.stderr
+
+
 def test_a_slice_with_nothing_for_the_supervisor_to_replay_is_accepted(tmp_path):
     repo = Repo(tmp_path / "repo", required_validations=["make test-domain DOMAIN=docs"])
     [head] = repo.commits(({"docs/a.md": "a\n"}, None))
@@ -680,10 +777,6 @@ class TestDecideAccepts:
         f = facts(handoff_fields={"files_touched": ["docs/a.md", "docs/a.md", "docs/a.md"]})
         assert accepted(f)["changed_file_count"] == 1
 
-    def test_supervisor_owned_files_are_in_scope_and_outside_the_budget(self):
-        report = accepted(facts(changed_files=[QUEUE, "docs/a.md", "docs/b.md"]))
-        assert (report["changed_files"], report["changed_file_count"]) == ([QUEUE, "docs/a.md", "docs/b.md"], 2)
-
     def test_the_handoff_is_in_scope_wherever_it_is(self):
         accepted(facts(handoff_relative="notes/S-1.json", changed_files=["docs/a.md", "notes/S-1.json"]))
 
@@ -695,9 +788,6 @@ class TestDecideAccepts:
 
     def test_no_replay_is_no_replay_failure(self):
         assert accepted(facts(replays=[]))["supervisor_validation_replays"] == []
-
-    def test_a_handoff_may_name_supervisor_owned_files(self):
-        accepted(facts(handoff_fields={"files_touched": ["docs/a.md", QUEUE]}))
 
     def test_fields_outside_the_contract_may_change_between_base_and_head(self):
         accepted(facts(head_slice=contract(title="retitled", notes="new notes", status="done", priority=1)))
@@ -770,6 +860,7 @@ class TestDecideRejects:
             ("manual_proof", ["screenshot"]),
             ("required_proof_level", "doc-only"),
             ("depends_on", ["S-0"]),
+            ("delegation", {"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}),
         ],
     )
     def test_a_head_that_changes_a_frozen_contract_field(self, field, value):
@@ -815,9 +906,58 @@ class TestDecideRejects:
         )
 
     def test_the_queue_as_loaded_names_the_supervisor_owned_paths(self):
-        owned = {**POLICY, "supervisor_owned_paths": ["notes/"]}
-        f = facts(queue={"version": 1, "policy": owned, "slices": [dict(SLICE)]}, changed_files=["docs/a.md", "notes/x.md"])
-        accepted(f)
+        # docs/ is allowed, but the queue as loaded owns docs/owned/: an owned path is out of scope inside allowed paths too.
+        owned = {**POLICY, "supervisor_owned_paths": ["docs/owned/"]}
+        f = facts(queue={"version": 1, "policy": owned, "slices": [dict(SLICE)]}, changed_files=["docs/a.md", "docs/owned/x.md"])
+        rejected(
+            f,
+            "Historical diff contains files outside allowed_paths.",
+            changed_files=["docs/a.md", "docs/owned/x.md"],
+            changed_file_count=2,
+            out_of_scope_files=["docs/owned/x.md"],
+        )
+
+    def test_a_diff_that_changes_the_queue_file(self):
+        # The supervisor commits nothing, so a supervisor-owned file in the diff is the candidate's change (RA-LANE hardening).
+        rejected(
+            facts(changed_files=[QUEUE, "docs/a.md"]),
+            "Historical diff contains files outside allowed_paths.",
+            changed_files=[QUEUE, "docs/a.md"],
+            changed_file_count=2,
+            out_of_scope_files=[QUEUE],
+        )
+
+    def test_a_diff_that_changes_a_supervisor_owned_directory_without_the_handoff(self):
+        owned = {**POLICY, "supervisor_owned_paths": [QUEUE, "automation/handoffs/", "automation/state/"]}
+        changed = [HANDOFF_IN_REPO, "automation/state/notes.md", "docs/a.md"]
+        f = facts(queue={"version": 1, "policy": owned, "slices": [dict(SLICE)]}, handoff_relative=HANDOFF_IN_REPO)
+        rejected(
+            replace(f, changed_files=changed),
+            "Historical diff contains files outside allowed_paths.",
+            changed_files=changed,
+            changed_file_count=3,
+            out_of_scope_files=["automation/state/notes.md"],
+        )
+
+    def test_a_handoff_naming_a_supervisor_owned_file(self):
+        rejected(
+            facts(handoff_fields={"files_touched": ["docs/a.md", QUEUE]}),
+            "Handoff files_touched contains paths outside allowed_paths.",
+            changed_files=["docs/a.md"],
+            changed_file_count=1,
+            files_touched_outside_scope=[QUEUE],
+        )
+
+    def test_a_contract_with_delegation_at_base(self):
+        f = facts(base_slice=contract(delegation={"max_children": 2, "max_lanes": 1, "child_timeout_seconds": 60}))
+        reason = (
+            f"Slice '{SLICE_ID}' has delegation in its contract at base SHA '{BASE_SHA}', so its handoff may be a lane plan "
+            "rather than finished work. Only run_lanes runs and judges a delegating slice (SPEC-014)."
+        )
+        rejected(replace(f, head_slice=f.base_slice), reason)
+        # The contract at base alone decides: the queue as loaded and the contract at head are never read for it.
+        no_delegation = {"version": 1, "policy": POLICY, "slices": [dict(SLICE)]}
+        rejected(replace(f, queue=no_delegation, head_slice=UNKNOWN, changed_files=UNKNOWN), reason)
 
     def test_a_diff_outside_allowed_paths(self):
         rejected(

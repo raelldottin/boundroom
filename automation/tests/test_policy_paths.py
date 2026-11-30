@@ -2,7 +2,7 @@
 
 Each helper is a pure function of its arguments, so every case states the inputs and the whole
 return value. Several rows pin behaviour that is surprising but current (a blank prefix allows
-everything, ``a/**`` is not a glob outside ``stray_owned_paths``, raw spellings survive
+everything, ``a/**`` is not a glob outside ``scope_violations``' ownership, raw spellings survive
 ``out_of_scope_paths``); changing one of those is a separate, reviewed decision.
 """
 
@@ -100,12 +100,14 @@ class OwnedEntryPrefixTest(unittest.TestCase):
         cases = (
             ("a/**", "a"),
             ("a/**/**", "a"),
-            ("**", "**"),
+            ("**", "."),
+            ("*", "."),
             ("/**", "."),
             ("", "."),
             ("a/", "a"),
             ("./a/**", "a"),
-            ("a/*", "a/*"),
+            ("a/*", "a"),
+            ("a/b/*/**", "a/b"),
             (" a/** ", "a"),
         )
         for entry, expected in cases:
@@ -113,51 +115,113 @@ class OwnedEntryPrefixTest(unittest.TestCase):
                 self.assertEqual(expected, policy.owned_entry_prefix(entry))
 
 
-class StrayOwnedPathsTest(unittest.TestCase):
-    def test_paths_beside_the_handoff_in_its_owned_entry_are_stray(self) -> None:
-        owned = ["automation/handoffs/", "automation/queue/slices.json"]
-        changed = [
-            "automation/handoffs/h.json",
-            "automation/handoffs/other.json",
-            "automation/queue/slices.json",
-            "docs/a",
-            "README.md",
-        ]
+QUEUE = "automation/queue/slices.json"
+OWNED = [QUEUE, "automation/handoffs/"]
+HANDOFF = "automation/handoffs/h.json"
+
+
+class ScopeViolationsTest(unittest.TestCase):
+    """A supervisor-owned path is out of scope wherever it is, but for the handoff and the supervisor's own writes."""
+
+    def test_the_paths_a_run_may_not_change(self) -> None:
         cases = (
-            ("example queue layout", changed, ["docs"], owned, "automation/handoffs/h.json", ["automation/handoffs/other.json"]),
-            ("no handoff reports nothing", changed, ["docs"], owned, None, []),
-            ("empty handoff reports nothing", changed, ["docs"], owned, "", []),
-            ("a glob entry holds the handoff", ["a/x", "a/h.json"], ["docs"], ["a/**"], "a/h.json", ["a/x"]),
+            ("in the allowed paths", ["docs/a"], ["docs"], OWNED, HANDOFF, (), []),
+            ("outside the allowed paths", ["README.md"], ["docs"], OWNED, HANDOFF, (), ["README.md"]),
+            ("its own handoff", [HANDOFF], ["docs"], OWNED, HANDOFF, (), []),
+            ("its own handoff outside every path", ["notes/h.json"], ["docs"], OWNED, "notes/h.json", (), []),
             (
-                "output is normalized",
-                ["./automation/handoffs/o.json"],
+                "another file beside the handoff",
+                ["automation/handoffs/o.json"],
                 ["docs"],
-                owned,
-                "automation/handoffs/h.json",
+                OWNED,
+                HANDOFF,
+                (),
                 ["automation/handoffs/o.json"],
             ),
+            ("the queue file", [QUEUE], ["docs"], OWNED, HANDOFF, (), [QUEUE]),
+            ("the queue file the supervisor wrote", [QUEUE], ["docs"], OWNED, HANDOFF, (QUEUE,), []),
             (
-                "allowed beats holding",
-                ["automation/handoffs/notes.md"],
-                ["automation/handoffs/notes.md"],
-                owned,
-                "automation/handoffs/h.json",
-                [],
+                "an owned directory without the handoff",
+                ["automation/state/n.md"],
+                ["docs"],
+                [*OWNED, "automation/state/"],
+                HANDOFF,
+                (),
+                ["automation/state/n.md"],
             ),
             (
-                "a narrower owned entry without the handoff wins",
-                ["a/q/slices.json", "a/x"],
-                [],
-                ["a", "a/q"],
-                "a/h.json",
-                ["a/x"],
+                "a nested path in such a directory",
+                ["automation/state/a/b/n.md"],
+                ["docs"],
+                [*OWNED, "automation/state"],
+                HANDOFF,
+                (),
+                ["automation/state/a/b/n.md"],
             ),
-            ("an owned dot entry makes every other path stray", ["x", "docs/a", "h.json"], ["docs"], ["."], "h.json", ["x"]),
-            ("sorted and deduplicated", ["a/y", "a/x", "./a/x"], [], ["a"], "a/h.json", ["a/x", "a/y"]),
+            (
+                "an owned path inside the allowed paths",
+                ["automation/queue/slices.json"],
+                ["automation"],
+                OWNED,
+                HANDOFF,
+                (),
+                [QUEUE],
+            ),
+            (
+                "a supervisor write is exact, not a prefix",
+                ["automation/queue/other.json"],
+                ["docs"],
+                ["automation/queue/"],
+                HANDOFF,
+                (QUEUE,),
+                ["automation/queue/other.json"],
+            ),
+            ("no handoff exempts nothing", [HANDOFF], ["docs"], OWNED, None, (), [HANDOFF]),
+            ("an owned glob entry", ["a/x"], ["a"], ["a/**"], None, (), ["a/x"]),
+            ("an owned dot entry owns every path", ["docs/a", "h.json"], ["docs"], ["."], "h.json", (), ["docs/a"]),
+            (
+                "ownership ignores case",
+                ["Automation/Queue/Slices.json"],
+                ["Automation"],
+                OWNED,
+                HANDOFF,
+                (),
+                ["Automation/Queue/Slices.json"],
+            ),
+            (
+                "ownership resolves .. steps",
+                ["docs/../automation/queue/x"],
+                ["docs"],
+                ["automation/queue/"],
+                None,
+                (),
+                ["docs/../automation/queue/x"],
+            ),
+            ("a path that leaves the repository", ["../x", "/etc/x"], ["."], [], None, (), ["../x", "/etc/x"]),
+            ("a .. step that stays in the allowed paths", ["docs/a/../b"], ["docs"], OWNED, None, (), []),
+            (
+                "an owned path written as a .. step out of it",
+                ["automation/queue/../../docs/x"],
+                ["docs"],
+                ["automation/queue"],
+                None,
+                (),
+                ["automation/queue/../../docs/x"],
+            ),
+            (
+                "spellings are normalized",
+                ["./automation/handoffs//o.json", "./docs/a"],
+                ["docs/"],
+                ["./automation/handoffs/"],
+                HANDOFF,
+                (),
+                ["automation/handoffs/o.json"],
+            ),
+            ("sorted and deduplicated", ["b", "a", "./a"], ["docs"], [], None, (), ["a", "b"]),
         )
-        for name, paths, allowed, owned_entries, handoff, expected in cases:
+        for name, paths, allowed, owned, handoff, written, expected in cases:
             with self.subTest(name):
-                self.assertEqual(expected, policy.stray_owned_paths(paths, allowed, owned_entries, handoff))
+                self.assertEqual(expected, policy.scope_violations(paths, allowed, owned, handoff, written))
 
 
 class IntroducedPathsTest(unittest.TestCase):

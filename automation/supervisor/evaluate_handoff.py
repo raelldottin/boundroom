@@ -21,6 +21,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -31,13 +32,21 @@ import time
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Any, Final, Optional, assert_never, cast
+from typing import Any, Collection, Final, Optional, assert_never, cast
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from automation.supervisor import policy, runner_profile, telemetry, telemetry_metrics, telemetry_settings
+from automation.supervisor import (
+    lane_recovery,
+    lane_workspace,
+    policy,
+    runner_profile,
+    telemetry,
+    telemetry_metrics,
+    telemetry_settings,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -83,19 +92,20 @@ def sha_exists(repo_root: Path, sha: str) -> bool:
 def changed_files_between(repo_root: Path, base_sha: str, head_sha: str) -> list[str]:
     """Return the list of files changed between *base_sha* and *head_sha*."""
     result = subprocess.run(
-        ["git", "diff", "--name-only", base_sha, head_sha],
+        ["git", "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha],
         cwd=repo_root,
         check=True,
         capture_output=True,
         text=True,
     )
-    return sorted(policy.normalize_repo_path(line) for line in result.stdout.splitlines() if line.strip())
+    return sorted(policy.normalize_repo_path(path) for path in result.stdout.split("\0") if path.strip())
 
 
 # Every slice field that decides whether a candidate passes. The contract is
-# read at base_sha and frozen: automation/queue/slices.json is supervisor-owned,
-# so out_of_scope_paths() exempts it unconditionally, which would otherwise let
-# a candidate widen its own allowed_paths in the very diff under evaluation.
+# read at base_sha and frozen, so a candidate can't widen its own allowed_paths
+# in the very diff under evaluation. The scope gate also refuses any change to
+# automation/queue/slices.json, a supervisor-owned path, but the contract check
+# runs first and names the field.
 FROZEN_CONTRACT_FIELDS = (
     "allowed_paths",
     "required_validations",
@@ -103,6 +113,7 @@ FROZEN_CONTRACT_FIELDS = (
     "manual_proof",
     "required_proof_level",
     "depends_on",
+    "delegation",
 )
 
 
@@ -186,6 +197,15 @@ def replay_validations_in_worktree(
 # ---------------------------------------------------------------------------
 # The decision: a pure function of the facts the shell gathered
 # ---------------------------------------------------------------------------
+
+
+# Whether a slice delegates is read from its contract at base_sha alone, the authority every other
+# gate here uses: it was fixed before the work, and the candidate can't rewrite it. The queue as it
+# stands in the working tree doesn't decide it.
+DELEGATING_CONTRACT = (
+    "Slice '{slice_id}' has delegation in its contract at base SHA '{base_sha}', so its handoff may be a lane plan "
+    "rather than finished work. Only run_lanes runs and judges a delegating slice (SPEC-014)."
+)
 
 
 class Stage(StrEnum):
@@ -321,6 +341,9 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
             f, f"Slice '{f.slice_id}' has no contract at base SHA '{f.base_sha}'; there is nothing to evaluate the work against."
         )
 
+    if f.base_slice.get("delegation") is not None:
+        return _fail(f, DELEGATING_CONTRACT.format(slice_id=f.slice_id, base_sha=f.base_sha))
+
     if f.head_slice is UNKNOWN:
         return Stage.HEAD_SLICE
     if f.head_slice is None:
@@ -337,10 +360,8 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
     contract = f.base_slice
     allowed = contract["allowed_paths"]
     supervisor_owned = f.queue["policy"]["supervisor_owned_paths"]
-    out_of_scope = sorted(
-        set(policy.out_of_scope_paths(changed, allowed, supervisor_owned, f.handoff_relative))
-        | set(policy.stray_owned_paths(changed, allowed, supervisor_owned, f.handoff_relative))
-    )
+    # The supervisor commits nothing, so every supervisor-owned path in the diff but the handoff is out of scope.
+    out_of_scope = policy.scope_violations(changed, allowed, supervisor_owned, f.handoff_relative)
     if out_of_scope:
         return _fail(f, "Historical diff contains files outside allowed_paths.", changed, out_of_scope_files=out_of_scope)
 
@@ -353,7 +374,7 @@ def _judge(f: Facts) -> EvaluationReport | Stage:
         return _fail(f, f"Changed file count ({file_count}) exceeds max_files_changed ({budget}).", changed)
 
     # --- Files-touched scope check -------------------------------------------
-    files_touched_outside = policy.out_of_scope_paths(
+    files_touched_outside = policy.scope_violations(
         policy.normalize_paths(handoff["files_touched"]), allowed, supervisor_owned, f.handoff_relative
     )
     if files_touched_outside:
@@ -496,6 +517,20 @@ def _gather(stage: Stage, facts: Facts, repo_root: Path, queue_path: Path) -> Fa
             assert_never(stage)
 
 
+def lane_slices(repo_root: Path) -> frozenset[str]:
+    """The slices of the open lane attempts under *repo_root*'s lane root, which may be ``in_progress`` together.
+
+    While ``run_lanes`` runs several lanes, their slices are ``in_progress`` beside each other, and
+    the queue's integrity check allows that only for slices with an open attempt record (SPEC-014).
+    A lane root that can't be used, such as one inside the repository, has no open attempts here:
+    the queue is then checked as if no lane ran.
+    """
+    try:
+        return lane_recovery.open_slice_ids(lane_recovery.read_records(lane_workspace.lane_root(repo_root, os.environ)))
+    except (lane_workspace.LaneWorkspaceError, OSError):
+        return frozenset()
+
+
 def _queue_in_history(queue_path: Path, repo_root: Path) -> str:
     """The queue's path in the repository's history. Raises ValueError for a queue outside the
     repository, whose history holds no queue to read."""
@@ -518,9 +553,14 @@ def evaluate(
     base_sha: str,
     head_sha: str,
     dry_run: bool,
+    lane_slice_ids: Collection[str] = (),
 ) -> EvaluationReport:
-    """Run the full evaluation and return a structured report; an accept without *dry_run* marks the slice done."""
-    queue_data = policy.load_queue(queue_path)
+    """Run the full evaluation and return a structured report; an accept without *dry_run* marks the slice done.
+
+    *lane_slice_ids* are the slices of open lane attempts, which may be ``in_progress`` beside each
+    other while ``run_lanes`` runs (``lane_slices``).
+    """
+    queue_data = policy.load_queue(queue_path, lane_slice_ids=lane_slice_ids)
     handoff = policy.load_handoff(handoff_path)
     facts = Facts(
         slice_id=slice_id,
@@ -538,7 +578,7 @@ def evaluate(
     report = decide(facts)
 
     if report.decision == "accept" and not dry_run:
-        queue_data = policy.set_slice_status(policy.load_queue(queue_path), slice_id, "done")
+        queue_data = policy.set_slice_status(policy.load_queue(queue_path, lane_slice_ids=lane_slice_ids), slice_id, "done")
         policy.write_json(queue_path, queue_data)
     return report
 
@@ -593,7 +633,9 @@ def main() -> int:
         return 78
     repo_root = REPO_ROOT
     queue_path = repo_root / args.queue
-    repository_telemetry = policy.load_queue(queue_path)["policy"].get("telemetry") if queue_path.exists() else None
+    lane_slice_ids = lane_slices(repo_root)
+    queue_data = policy.load_queue(queue_path, lane_slice_ids=lane_slice_ids) if queue_path.exists() else None
+    repository_telemetry = queue_data["policy"].get("telemetry") if queue_data is not None else None
     resolved = telemetry_settings.resolve(flags=vars(args), environ=os.environ, repository=repository_telemetry)
     for message in resolved.messages:
         print(message, file=sys.stderr)
@@ -613,6 +655,14 @@ def main() -> int:
     telemetry_block = resolved.report()
     started = time.monotonic()
     code: Optional[int] = None
+    # A write takes the run lock, so it never races run_next's or run_lanes' writes to the same queue.
+    lock = contextlib.nullcontext() if args.dry_run else runner_profile.run_lock(os.environ)
+    try:
+        lock.__enter__()
+    except runner_profile.ProfileRefused as error:
+        print(f"stop: {error}", file=sys.stderr)
+        tracer.flush()
+        return 78
     try:
         with tracer.span("boundroom.run", entry="evaluate_handoff", run_id=tracer.run_id, slice_id=args.slice_id) as root:
             telemetry_block["trace_id"] = telemetry.trace_id(root)
@@ -624,6 +674,7 @@ def main() -> int:
                 base_sha=args.base_sha,
                 head_sha=args.head_sha,
                 dry_run=args.dry_run,
+                lane_slice_ids=lane_slice_ids,
             )
             for replay in report.supervisor_validation_replays:
                 tracer.mark("boundroom.validation.replay", command=replay.get("command"), success=replay.get("success"))
@@ -643,6 +694,7 @@ def main() -> int:
             if code != 0:
                 tracer.fail(root, "exit_nonzero")
     finally:
+        lock.__exit__(None, None, None)
         outcome = "error" if code is None else telemetry_metrics.run_outcome(code)
         tracer.record_run("evaluate_handoff", outcome, time.monotonic() - started)
         tracer.flush()
