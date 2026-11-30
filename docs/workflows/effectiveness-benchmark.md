@@ -680,7 +680,28 @@ Benchmark cells still run one at a time.
 
 **Workspaces.** Each child runs in its own workspace under the cell's directory,
 `<lane>/r<repeat>/<instance>/lanes/<child_id>/workspace`, a copy of the cell's workspace as it
-stood when the child started.
+stood when the child started. The copy leaves out symbolic links, hard links and special files,
+as every copy of an agent-written tree does, so a child doesn't see a link the cell's workspace
+holds. Its session reports (controls, usage, log and, in a cleanroom, its witness receipt) go to
+its own `lanes/<child_id>/agent-sessions/`, never the cell's `agent-sessions/`, and stay after the
+child lands. `run.json` names them by that path in `agent_sessions` and `session_diagnoses`, and
+the diagnosis judges each child's directory on its own, so F's parallel children don't mix.
+
+**Cleanroom.** `lanes --cleanroom` runs F and G in ProgramBench's cleanroom, as lane B. The cell's
+preflight and sandbox probe are lane B's. Every F and G prompt gets lane B's workspace sentence
+after its rendered slice ("Workspace root is `/workspace`..."), because a relative write lands in
+the container's own layer. The agent's tools reach only the workspace, so the planning session is
+told to write its handoff at `/workspace/.rpi/plan-handoff.json`; the harness reads it there, never
+from a file that was in the workspace before the session, and moves it to the control directory's
+`plan/handoff.json`, so no child's copy of the workspace holds the whole plan. Every session, the
+planning session and each child, runs under a sandbox witness of its own, held to the workspace that
+session was handed, and its receipt sits beside its controls report. A child's containers mount the child's own workspace,
+which is how its witness tells them apart from a sibling's. A container that mounts a running
+sibling's workspace, or that a sibling's witness has already recorded, never counts for or against
+it. Anything else that appears while it runs is its own to judge, including a container on the
+workspace of a session that has finished. Any witness violation fails the cell as in lane B, and
+the error names the session in whose workspace it happened. So does a child's workspace that its
+witness couldn't hand back to the harness.
 
 **Gates.** A child is judged on how its session ended (`agent_timeout`, `agent_exit_nonzero`),
 whether every path it changed is inside its `allowed_paths` (`child_out_of_scope`), whether it
@@ -726,16 +747,22 @@ or children nothing could start (`stalled`), makes the cell treatment-invalid
 
 **Known limits.**
 
-- **`--cleanroom`.** The sandbox witness watches one workspace per cell, and each parallel child
-  would need its own witness that tells its containers from a sibling's. `lanes` refuses
-  `--cleanroom` with F or G, and a cleanroom cell of either records `cleanroom_unsupported` as
-  treatment-invalid without starting a session. The hosted workflow always runs `--cleanroom`, so
-  a hosted F or G run, and a result comparable with hosted B runs, needs that witness first.
-  The owner decided on 2026-11-30 that the first real F or G run waits for it (RA-LANE-013 in
-  [SPEC-014](https://github.com/raelldottin/boundroom/blob/main/docs/architecture/supervised-lanes.md#delivery-slices)).
-- **Session diagnoses for F.** F's parallel children share the cell's `agent-sessions/`
-  directory, and the session diagnosis bounds each session's evidence by the next session's start,
-  so `session_diagnoses` can mix up F's children. G's are as reliable as any lane's.
+- **The sandbox probe runs once per cell.** It proves the configuration for the cell's workspace
+  before the planning session. A child's configuration differs only in the workspace it binds, and
+  the child's own witness checks every container the child actually gets, but a child that never
+  makes a container, because its session ends before its first tool call, leaves its own mount
+  unproved, as a lane B session that never calls a tool would without the probe.
+- **A container is told apart by its mount.** A misconfiguration that gave one running child a
+  sibling's workspace would be judged by that sibling's witness, which would find the mount sound.
+  run_agent.sh binds the `--repo-root` it was given, and `run_phase` passes that from the same
+  workspace it hands the runner, so such a misconfiguration needs a change there first.
+- **Reusing a running sibling's container would look like no tool call.** A child whose Hermes
+  attached to a sibling's container would make none of its own, and a sibling's container doesn't
+  count as one already present. What stops that reuse is `docker_persist_across_processes: false`,
+  which the cell's sandbox probe proves on the configuration every session gets: a probe container
+  that outlives its process refuses the cell before any session starts.
+- Cells from before RA-LANE-013 may record `cleanroom_unsupported`; the comparison still leaves
+  them out of the plan-valid rate. No cell records it now.
 
 Every F or G run is spending, like any other run, and needs a person's approval.
 
@@ -833,6 +860,7 @@ out/<lane>/r<repeat>/<instance>/submission.tar.gz   graded artefact
 out/<lane>/r<repeat>/<instance>/run.json            provenance + process metrics
 out/<lane>/r<repeat>/<instance>/rpi/                phase artifacts (C–E)
 out/<lane>/r<repeat>/<instance>/agent-sessions/     per-session usage + controls + log + sandbox
+out/<F|G>/r<repeat>/<instance>/lanes/<child>/       a child's agent-sessions/, and its workspace if it failed
 out/probe/probe.json | probe/cleanroom.json | probe/agent-sessions/*.stream.jsonl
 out/probe/agent-sessions/*.usage.json                 --oneshot only; capped runs read state.db instead
                                                     diagnostic only, not a cell

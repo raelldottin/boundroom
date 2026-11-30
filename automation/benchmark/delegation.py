@@ -43,14 +43,21 @@ submits what its workspace holds, which is nothing the planning session wrote. A
 harness's own (``supervisor_error``, ``stalled``) makes the cell treatment-invalid instead, so it
 leaves the comparison.
 
-**Not yet:** a ProgramBench cleanroom. The sandbox witness watches one workspace per cell, and
-parallel children would each need their own witness that tells its containers from a sibling's. A
-cleanroom cell of F or G records ``cleanroom_unsupported`` without starting a session, and the
-``lanes`` command refuses ``--cleanroom`` with F or G.
+**Session reports.** A child's session writes its reports (controls, usage, log and, in a
+cleanroom, its witness receipt) in its own directory, ``agent-sessions/`` under the child's
+directory, never in the cell's: parallel children would otherwise mix them. They stay after the
+child lands; only its workspace is removed.
+
+**Cleanroom (RA-LANE-013).** In a ProgramBench cleanroom every session, the planning session and
+each child, runs under a sandbox witness of its own (``witness.SessionWitnesses``, which the adapter
+wraps the runner in for the lanes named in ``DELEGATION_LANES``), scoped to the workspace the session was handed. A child's
+containers mount the child's own workspace, which is how its witness tells them from a sibling's.
+Any witness violation fails the cell, named for the session it belongs to, as one in lane B does.
 """
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import errno
 import hashlib
@@ -67,14 +74,18 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 from automation.supervisor import lane_admission, lane_plan, policy, run_next
 
 from .adapter import (
+    AGENT_SESSIONS_DIR,
     LANES_DIR,
     NotARegularFile,
     build_context_bundle,
     build_queue_data,
     build_slice_record,
+    NotARealDirectory,
     copy_regular_tree,
+    open_real_dir,
     read_agent_file,
 )
+from .cleanroom import CleanroomError
 from .instances import TaskSpec
 from .strategies import (
     AGENT_TIMEOUT_RETURNCODE,
@@ -86,9 +97,12 @@ from .strategies import (
     ExecutionContext,
     PhaseResult,
     StrategyResult,
+    artifact_path,
     put_back_after,
     run_phase,
+    workspace_instruction,
 )
+from .witness import SESSIONS_DIR_ENV
 
 # The plan's limits. Four children, as many at once in lane F: enough for a planner to split a
 # program into parts, few enough that the plan checks bite. Lane G runs one at a time.
@@ -97,6 +111,8 @@ MAX_LANES = 4
 # The planning session's ceiling, in the RPI profile's terms: plan's own, out of the lane ceiling.
 PLANNING_CEILING_SECONDS = PHASE_CEILING_SECONDS["plan"]
 PLANNING_PHASE = "plan"
+# The planning session's handoff in a cleanroom, in the workspace's `.rpi/` (``planner_handoff_paths``).
+PLANNING_HANDOFF = "plan-handoff.json"
 CHILD_PHASE_PREFIX = "child-"
 # The one path no child may claim: the harness's artifact directory. Lane B's queue names
 # ``automation/`` as supervisor-owned, but that is Boundroom's own tree, not the program's; a
@@ -115,6 +131,8 @@ DONE = "done"
 PLAN_INVALID = lane_plan.PLAN_INVALID
 CHILD_FAILED = "child_failed"
 STALLED = "stalled"
+# Recorded by cleanroom cells before RA-LANE-013, which ran no session. No cell records it now;
+# kept so the comparison still reads those records and leaves them out of the plan-valid rate.
 CLEANROOM_UNSUPPORTED = "cleanroom_unsupported"
 # The treatment_invalid_reason of a cell the harness failed, not the treatment.
 HARNESS_ERROR = "harness_error"
@@ -535,20 +553,57 @@ def delegation_report(
 # ---------------------------------------------------------------------------------------------------
 
 
-def planning_prompt(repo_root: Path, parent: dict[str, Any], bundle: dict[str, Any], handoff_path: Path) -> str:
+def _with_workspace(rendered: str, agent_workspace: str) -> str:
+    """A rendered slice prompt with the sandbox's workspace fact after it, as lane B gets it (``workspace_instruction``).
+
+    Only in a cleanroom: there the file tool and the shell resolve a relative path to different
+    places, and a file written by one lands in the container's own layer, never in the workspace.
+    """
+    instruction = workspace_instruction(agent_workspace)
+    return f"{rendered}\n\n{instruction}" if instruction else rendered
+
+
+def planning_prompt(
+    repo_root: Path, parent: dict[str, Any], bundle: dict[str, Any], handoff_path: Path, agent_workspace: str = ""
+) -> str:
     """Lane B's prompt for the instance's delegating slice, as ``run_lanes`` renders it, and the benchmark's split brief.
 
-    The same bytes for F and G: they differ only in how the plan's children run.
+    The same bytes for F and G: they differ only in how the plan's children run. In a cleanroom,
+    lane B's workspace sentence follows the rendered slice, as it does in lane B's own prompt.
     """
-    prompt = run_next.render_prompt(repo_root, parent, bundle, handoff_path).rstrip()
+    prompt = _with_workspace(run_next.render_prompt(repo_root, parent, bundle, handoff_path).rstrip(), agent_workspace)
     return prompt + "\n\n" + lane_plan.planning_brief(parent).rstrip() + "\n\n" + _SPLIT_BRIEF
 
 
-def child_prompt(repo_root: Path, parent: dict[str, Any], child: lane_plan.ChildPlan, bundle: dict, handoff: Path) -> str:
-    """A child's prompt, as ``run_lanes`` renders a child lane's: its slice prompt, then ``lane_plan.child_brief``."""
+def child_prompt(
+    repo_root: Path,
+    parent: dict[str, Any],
+    child: lane_plan.ChildPlan,
+    bundle: dict,
+    handoff: Path,
+    agent_workspace: str = "",
+) -> str:
+    """A child's prompt, as ``run_lanes`` renders a child lane's: its slice prompt, then ``lane_plan.child_brief``.
+
+    In a cleanroom, lane B's workspace sentence follows the rendered slice, as for the planning session.
+    """
     record = lane_plan.child_record(parent, child)
     rendered = run_next.render_prompt(repo_root, record, lane_plan.child_bundle(bundle, record), handoff).rstrip()
-    return rendered + "\n\n" + lane_plan.child_brief(parent, child)
+    return _with_workspace(rendered, agent_workspace) + "\n\n" + lane_plan.child_brief(parent, child)
+
+
+def planner_handoff_paths(ctx: ExecutionContext) -> tuple[Path, Path]:
+    """Where the planning session is told to write its handoff, and where the harness reads it.
+
+    The same file outside a cleanroom: ``plan/handoff.json`` in the cell's control directory. In a
+    cleanroom the agent's tools reach only the workspace, so the handoff goes in its ``.rpi/``,
+    which is never graded and which the planning session may change: the agent writes it at
+    ``/workspace/.rpi/...`` and the harness reads the same bytes at the workspace's host path.
+    """
+    control = Path(ctx.control_dir) / PLANNING_PHASE / "handoff.json"
+    if not ctx.agent_workspace:
+        return control, control
+    return Path(artifact_path(PLANNING_HANDOFF, ctx.agent_workspace)), Path(ctx.workspace) / RPI_DIR / PLANNING_HANDOFF
 
 
 def read_planner_handoff(path: Path) -> Optional[dict[str, Any]]:
@@ -560,11 +615,92 @@ def read_planner_handoff(path: Path) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def collect_planner_handoff(ctx: ExecutionContext, written: Path) -> Optional[dict[str, Any]]:
+    """Read the planning session's handoff; in a cleanroom, also move it out of the workspace.
+
+    Moved, as evidence, to where the handoff lives outside a cleanroom (``plan/handoff.json`` in the
+    control directory), so a child's copy of the workspace never holds the whole plan.
+    """
+    control = Path(ctx.control_dir) / PLANNING_PHASE / "handoff.json"
+    if written == control:
+        return read_planner_handoff(written)
+    data = _take_from_rpi(Path(ctx.workspace))
+    if data is None:
+        return None
+    if not control.exists():
+        control.parent.mkdir(parents=True, exist_ok=True)
+        control.write_bytes(data)
+    try:
+        handoff = json.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+    return handoff if isinstance(handoff, dict) else None
+
+
+def _take_from_rpi(workspace: Path, discard: bool = False) -> Optional[bytes]:
+    """The planner's handoff in the workspace's ``.rpi/``, removed from there; None when there is none to read.
+
+    Everything goes through one descriptor for ``.rpi`` opened without following a link, so a
+    ``.rpi`` or a handoff that is a link, or one swapped for a link while this runs, can neither
+    lead the harness to read a file the session couldn't nor have it delete one. A link, a FIFO or
+    device, a file with more names, or more than ``HANDOFF_READ_LIMIT`` bytes is not read, but is
+    still removed. ``discard`` reads nothing and removes it only: a handoff already there before the
+    session is not the session's plan.
+    """
+    try:
+        directory = open_real_dir(Path(workspace) / RPI_DIR)
+    except (OSError, NotARealDirectory):
+        return None
+    try:
+        data: Optional[bytes] = None
+        if not discard:
+            try:
+                descriptor = os.open(PLANNING_HANDOFF, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            except OSError:
+                descriptor = -1
+            if descriptor >= 0:
+                with os.fdopen(descriptor, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        data = handle.read(HANDOFF_READ_LIMIT + 1)
+                if data is not None and len(data) > HANDOFF_READ_LIMIT:
+                    data = None
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError, PermissionError):
+            os.unlink(PLANNING_HANDOFF, dir_fd=directory)
+        return data
+    finally:
+        os.close(directory)
+
+
 def handoff_status(handoff: Optional[Mapping[str, Any]]) -> str:
     if handoff is None:
         return HANDOFF_MISSING
     status = handoff.get("status")
     return status if isinstance(status, str) else HANDOFF_STATUS_INVALID
+
+
+# ---------------------------------------------------------------------------------------------------
+# A child's session reports
+# ---------------------------------------------------------------------------------------------------
+
+
+def child_environment(env: Mapping[str, str], child_root: Path) -> dict[str, str]:
+    """A child session's environment: the cell's, with its reports directed into the child's own directory.
+
+    Only when the cell asked for reports at all. The child's directory is absolute, as the cell's
+    is, because the session runs with its workspace as its working directory.
+    """
+    if SESSIONS_DIR_ENV not in env:
+        return dict(env)
+    return {**env, SESSIONS_DIR_ENV: str((Path(child_root) / AGENT_SESSIONS_DIR).resolve())}
+
+
+def child_sessions_dirs(cell_dir: Path) -> list[Path]:
+    """Every child's reports directory under a cell's directory, in child id order."""
+    lanes_root = Path(cell_dir) / LANES_DIR
+    if not lanes_root.is_dir():
+        return []
+    return sorted(path for path in lanes_root.glob(f"*/{AGENT_SESSIONS_DIR}") if path.is_dir() and not path.is_symlink())
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -682,23 +818,6 @@ class DelegationStrategy:
                 **measured,
             )
 
-        if ctx.agent_workspace:
-            return StrategyResult(
-                lane=self.name,
-                returncode=1,
-                treatment_invalid_reason=CLEANROOM_UNSUPPORTED,
-                delegation=report(
-                    planning_seconds=0.0,
-                    plan_check=PlanCheck(None, ()),
-                    raw_plan=None,
-                    children=(),
-                    held_by_overlap=(),
-                    max_concurrent_children=0,
-                    outcome=CLEANROOM_UNSUPPORTED,
-                    reason="F and G can't yet run in a ProgramBench cleanroom: each parallel child needs its own sandbox witness",
-                ),
-            )
-
         parent = parent_record(ctx.task, settings)
         bundle = build_context_bundle(build_queue_data(parent, ctx.command_template, ceiling), parent)
         planning, raw, check = self._plan(ctx, parent, bundle, budget)
@@ -729,10 +848,12 @@ class DelegationStrategy:
         self, ctx: ExecutionContext, parent: dict[str, Any], bundle: dict[str, Any], budget: int
     ) -> tuple[PhaseResult, Any, PlanCheck]:
         """The planning session, which owes only its handoff: whatever it writes in the workspace is put back."""
-        handoff_path = Path(ctx.control_dir) / PLANNING_PHASE / "handoff.json"
-        prompt = planning_prompt(ctx.repo_root, parent, bundle, handoff_path)
+        told, written = planner_handoff_paths(ctx)
+        if written != told:
+            _take_from_rpi(Path(ctx.workspace), discard=True)  # only this session's handoff may be read as its plan
+        prompt = planning_prompt(ctx.repo_root, parent, bundle, told, ctx.agent_workspace)
         result = put_back_after(ctx, PLANNING_PHASE, lambda: run_phase(ctx, PLANNING_PHASE, prompt, bundle, budget))
-        handoff = read_planner_handoff(handoff_path)
+        handoff = collect_planner_handoff(ctx, written)
         raw = handoff.get("lane_plan") if handoff is not None else None
         symlinked = symlinked_plan_paths(ctx.workspace, raw)
         return result, raw, check_benchmark_plan(raw, parent, result.returncode, handoff_status(handoff), symlinked)
@@ -823,16 +944,28 @@ class DelegationStrategy:
         phase = CHILD_PHASE_PREFIX + child.child_id
         record = lane_plan.child_record(parent, child)
         child_bundle = lane_plan.child_bundle(bundle, record)
-        prompt = child_prompt(ctx.repo_root, parent, child, bundle, Path(ctx.control_dir) / phase / "handoff.json")
+        handoff = Path(ctx.control_dir) / phase / "handoff.json"
+        prompt = child_prompt(ctx.repo_root, parent, child, bundle, handoff, ctx.agent_workspace)
         launch = _Launch(order, child, root, workspace, base, budget)
-        return launch, (replace(ctx, workspace=workspace), phase, prompt, child_bundle, budget)
+        return launch, (
+            replace(ctx, workspace=workspace, env=child_environment(ctx.env, root)),
+            phase,
+            prompt,
+            child_bundle,
+            budget,
+        )
 
     def _finish(self, ctx: ExecutionContext, launch: _Launch, future: Future, result: _Children) -> lane_plan.ChildVerdict:
         """Judge a child that ended, land it if it passed, and record it."""
         child = launch.child
         changes: dict[str, Optional[str]] = {}
+        code, reason = "", ""
         try:
             phase: Optional[PhaseResult] = future.result()
+        except CleanroomError:
+            # The child's own sandbox witness refused what it saw, or couldn't hand its workspace
+            # back: the cell is not a cleanroom result, as in lane B, whatever the other children do.
+            raise
         except Exception as error:  # noqa: BLE001 - a runner that raised fails its child, not the cell
             phase = None
             code, reason = SUPERVISOR_ERROR, f"child {child.child_id}'s session couldn't run: {type(error).__name__}: {error}"
@@ -853,7 +986,10 @@ class DelegationStrategy:
             except (OSError, NotARegularFile) as error:
                 code, reason = SUPERVISOR_ERROR, f"child {child.child_id} couldn't land: {type(error).__name__}: {error}"
         if integrated:
-            shutil.rmtree(launch.root, ignore_errors=True)
+            # The workspace has landed; the session reports beside it are evidence and stay.
+            shutil.rmtree(launch.workspace, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                launch.root.rmdir()  # only when nothing else is left in it
         result.records.append(
             ChildRecord(
                 child.child_id,
@@ -907,6 +1043,8 @@ __all__ = [
     "cell_returncode",
     "check_benchmark_plan",
     "child_budget",
+    "child_environment",
+    "child_sessions_dirs",
     "delegation_for",
     "delegation_report",
     "diff_snapshots",

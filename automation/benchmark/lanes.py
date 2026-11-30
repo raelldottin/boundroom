@@ -41,7 +41,7 @@ from .jspace import JSpaceUnavailable
 from .judge import STOP, StopGate, summarize_rounds
 from .run import REPORT_FILENAME, score_and_write
 from .scoring import EffectivenessReport
-from .delegation import CLEANROOM_UNSUPPORTED
+from .delegation import CLEANROOM_UNSUPPORTED, child_sessions_dirs
 from .strategies import (
     ALL_LANES,
     DELEGATION_LANES,
@@ -244,21 +244,48 @@ def _agent_sessions(instance_dir: Path) -> list[dict[str, Any]]:
     Keyed on either file, not on the usage report: a session killed at its budget never
     writes one, and keying on usage alone deleted those sessions from the record. Lane D
     of run 35650966066 reported no agent sessions at all while having run two.
+
+    Lanes F and G's children report in their own directories (``delegation.child_sessions_dirs``);
+    a child's session is named by its path under the cell's directory, so it can't be taken for
+    the planning session's or a sibling's.
     """
-    sessions_dir = instance_dir / AGENT_SESSIONS_DIR
     reports = {"usage": ".usage.json", "controls": ".controls.json"}
-    stems = sorted({path.name[: -len(suffix)] for suffix in reports.values() for path in sessions_dir.glob(f"*{suffix}")})
     sessions: list[dict[str, Any]] = []
-    for stem in stems:
-        session: dict[str, Any] = {"session": stem}
-        for key, suffix in reports.items():
-            try:
-                session[key] = json.loads((sessions_dir / f"{stem}{suffix}").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                session[key] = None
-        session["provider_failure"] = _provider_failure(sessions_dir / f"{stem}{SESSION_LOG_SUFFIX}")
-        sessions.append(session)
+    for sessions_dir, prefix in _sessions_dirs(instance_dir):
+        stems = sorted({path.name[: -len(suffix)] for suffix in reports.values() for path in sessions_dir.glob(f"*{suffix}")})
+        for stem in stems:
+            session: dict[str, Any] = {"session": prefix + stem}
+            for key, suffix in reports.items():
+                try:
+                    session[key] = json.loads((sessions_dir / f"{stem}{suffix}").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    session[key] = None
+            session["provider_failure"] = _provider_failure(sessions_dir / f"{stem}{SESSION_LOG_SUFFIX}")
+            sessions.append(session)
     return sessions
+
+
+def _sessions_dirs(instance_dir: Path) -> list[tuple[Path, str]]:
+    """The cell's reports directory, then each child's, with the prefix that names a session in it.
+
+    The cell's sessions are named by their stem, as always; a child's by its path under the cell's
+    directory, ``lanes/<child_id>/agent-sessions/<stem>``.
+    """
+    children = [(path, f"{path.relative_to(instance_dir).as_posix()}/") for path in child_sessions_dirs(instance_dir)]
+    return [(instance_dir / AGENT_SESSIONS_DIR, ""), *children]
+
+
+def _session_diagnoses(instance_dir: Path, phases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every session's diagnosis, each reports directory judged on its own, named as in ``agent_sessions``.
+
+    One directory per child, so a session's window is bounded only by the next session in its own
+    directory: F's children run at once, and one child's launch says nothing about a sibling's end.
+    """
+    return [
+        {**record, "session": prefix + str(record["session"])}
+        for sessions_dir, prefix in _sessions_dirs(instance_dir)
+        for record in diagnose_sessions(sessions_dir, phases)
+    ]
 
 
 def _provider_failure(log_path: Path) -> Optional[dict[str, str]]:
@@ -331,8 +358,9 @@ def run_cell(
         # Read after the fact from what each session already left on disk, so it costs the
         # cell nothing: a killed --oneshot phase leaves a 0-byte log and no usage report, and
         # this is the only record of how far it got. Matched to phases by slice id, with
-        # containers attributed by creation time, because the witness spans the whole lane.
-        "session_diagnoses": diagnose_sessions(instance_dir / AGENT_SESSIONS_DIR, (strategy or {}).get("phases") or []),
+        # containers attributed by creation time, because lane B's witness, like every lane's but
+        # F's and G's, spans the whole lane; F and G give each session a witness and receipt of its own.
+        "session_diagnoses": _session_diagnoses(instance_dir, (strategy or {}).get("phases") or []),
         "provider_validity": classify_provider_validity(sessions),
         # Two separate questions about the same cell: whether the provider served it, and
         # whether the lane administered its own treatment. Either one being no is enough to

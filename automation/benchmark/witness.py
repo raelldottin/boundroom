@@ -21,6 +21,18 @@ session is gone gets removed by id, because a budget kill leaves Hermes no chanc
 
 What is never recorded: the container's environment. The inspect format below does not ask
 for ``.Config.Env``, so the provider key cannot reach this process, let alone the artifact.
+
+Sessions side by side (lanes F and G, RA-LANE-013). One ``SandboxWitness`` spans a lane whose
+sessions run one at a time in one workspace. Lane F runs up to four child sessions at once,
+each in its own workspace, and every one of them lists the same daemon, so ``SessionWitnesses``
+gives each session a witness of its own, scoped to the workspace that session was handed. What
+tells two sessions' containers apart is the workspace they mount: run_agent.sh binds the
+``--repo-root`` it was given, which ``run_phase`` passes from the same ``ctx.workspace`` it hands
+the runner. A container that mounts a sibling's workspace while the sibling runs, or that a
+sibling's witness already recorded, is the sibling's and never counts for or against this
+session. Anything else that appears while this session runs is this session's to judge,
+including a container on the workspace of a session that has finished: nobody is left to own
+it, so it is exactly the misconfiguration a witness is for.
 """
 
 from __future__ import annotations
@@ -60,6 +72,8 @@ POLL_SECONDS = 0.5
 # whatever Hermes labelled it - the probe knows which of its calls it is in.
 RELEASE_PREFIX = "released-"
 WITNESS_SUFFIX = ".sandbox.json"
+# Where run_agent.sh writes a session's reports, and so where its witness receipt belongs.
+SESSIONS_DIR_ENV = "BOUNDROOM_HERMES_USAGE_DIR"
 _CONTROLS_SUFFIX = ".controls.json"
 # Exactly the fields the receipt keeps. `docker inspect` without a format would hand back
 # the container's whole configuration, environment included.
@@ -182,6 +196,7 @@ class SandboxWitness:
         poll_seconds: float = POLL_SECONDS,
         stem: Optional[str] = None,
         release_dir: Optional[Path] = None,
+        scope: Optional["SessionScope"] = None,
     ) -> None:
         self._sessions_dir = Path(sessions_dir)
         self._workspace = Path(workspace).resolve()
@@ -194,15 +209,24 @@ class SandboxWitness:
         # turn and need no rendezvous, and nothing should be writing into a lane's
         # workspace while the agent is rebuilding in it.
         self._release_dir = Path(release_dir) if release_dir else None
+        # The other sessions of the same cell, when they may run beside this one (SessionWitnesses).
+        self._scope = scope
         self._baseline: set[str] = set()
         self._seen: set[str] = set()
+        # Containers a sibling session owns: never recorded, reaped or counted as already present.
+        self._siblings: set[str] = set()
         self.containers: list[dict[str, object]] = []
         self.violations: list[str] = []
 
     @property
+    def workspace(self) -> Path:
+        """The workspace this witness holds every container to, resolved."""
+        return self._workspace
+
+    @property
     def receipt(self) -> dict[str, Any]:
         """One structure, whatever happened: no container, one, or one per backend."""
-        return witness_receipt(self.containers, self._baseline)
+        return witness_receipt(self.containers, self._baseline - self._siblings)
 
     def wrap(self, runner):
         """The session runner, with the witness watching for as long as the session runs."""
@@ -215,16 +239,45 @@ class SandboxWitness:
 
     @contextmanager
     def watching(self) -> Generator[None, None, None]:
-        self._baseline = _hermes_containers(self._run)
-        stop = threading.Event()
-        thread = threading.Thread(target=self._watch, args=(stop,), daemon=True)
-        thread.start()
+        if self._scope is not None:
+            # Running before anything is listed, so a sibling never takes this session's
+            # containers for its own, and until this witness has said all it will say.
+            self._scope.begin(self)
         try:
-            yield
+            self._baseline = _hermes_containers(self._run)
+            if self._scope is not None:
+                self._siblings |= self._siblings_among(self._baseline)
+            stop = threading.Event()
+            thread = threading.Thread(target=self._watch, args=(stop,), daemon=True)
+            thread.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                thread.join()
+                self._after_exit()
         finally:
-            stop.set()
-            thread.join()
-            self._after_exit()
+            if self._scope is not None:
+                self._scope.end(self)
+
+    def _siblings_among(self, containers: Iterable[str]) -> set[str]:
+        """The containers already listed when this session started that belong to a sibling session.
+
+        Asked once, at the start: a sibling's container is not one this session could have
+        reused. One that can't be inspected is excused only when the daemon no longer lists it,
+        since a container that is gone can't be reused; one still listed stays, as in lane B.
+        """
+        assert self._scope is not None
+        live = self._scope.live_workspaces(self)
+        siblings = set()
+        for container in sorted(containers):
+            raw = self._inspect(container)
+            if raw is None:
+                if container not in _hermes_containers(self._run):
+                    siblings.add(container)
+            elif self._scope.belongs_elsewhere(container, self._as_record(raw), self, live):
+                siblings.add(container)
+        return siblings
 
     def _watch(self, stop: threading.Event) -> None:
         while True:
@@ -239,14 +292,29 @@ class SandboxWitness:
     def _observe(self) -> None:
         for container in sorted(_hermes_containers(self._run) - self._baseline - self._seen):
             self._seen.add(container)
-            returncode, stdout, _ = self._run(["docker", "inspect", "--format", _INSPECT_FORMAT, container])
-            if returncode != 0:
+            # Who was running before the inspect, not after it: a sibling that ends in between
+            # still owned the container this inspect describes.
+            live = self._scope.live_workspaces(self) if self._scope is not None else frozenset()
+            raw = self._inspect(container)
+            if raw is None:
                 # Gone between the listing and the inspect. Not seen again, and not claimed.
                 continue
-            self._record(json.loads(stdout.strip() or "{}"))
+            record = self._as_record(raw)
+            if self._scope is not None and not self._scope.take(container, record, self, live):
+                self._siblings.add(container)
+                continue
+            self._keep(record)
 
-    def _record(self, raw: dict[str, Any]) -> None:
-        record = container_record(raw, requested_image=self._image, image_id=self._image_id, workspace=self._workspace)
+    def _inspect(self, container: str) -> Optional[dict[str, Any]]:
+        returncode, stdout, _ = self._run(["docker", "inspect", "--format", _INSPECT_FORMAT, container])
+        if returncode != 0:
+            return None
+        return json.loads(stdout.strip() or "{}")
+
+    def _as_record(self, raw: dict[str, Any]) -> dict[str, Any]:
+        return container_record(raw, requested_image=self._image, image_id=self._image_id, workspace=self._workspace)
+
+    def _keep(self, record: dict[str, Any]) -> None:
         self.containers.append(record)
         self.violations.extend(record["violations"])
         self._flush()
@@ -274,13 +342,12 @@ class SandboxWitness:
         container is started again, not rebuilt. So presence, not running, is the reading.
         """
         if not self.containers:
-            if self._baseline:
+            present = self._baseline - self._siblings
+            if present:
                 # Reuse is invisible from the outside - it leaves no new container - so a
                 # session that created none while one of Hermes's was already lying around
-                # is the shape of it.
-                self.violations.append(
-                    f"no container was created and {len(self._baseline)} Hermes container(s) were already present"
-                )
+                # is the shape of it. A sibling session's container is not lying around.
+                self.violations.append(f"no container was created and {len(present)} Hermes container(s) were already present")
             self._flush()
             return
         remaining = _hermes_containers(self._run)
@@ -377,3 +444,128 @@ class SandboxWitness:
         if not controls:
             return "unattributed"
         return controls[-1].name[: -len(_CONTROLS_SUFFIX)]
+
+
+class SessionScope:
+    """The sessions of one cell, so each one's witness can tell its containers from a sibling's.
+
+    A session is running from the moment its witness starts watching until that witness has
+    finished with its exit, so a container a sibling made is either still on a running
+    sibling's workspace or already in that sibling's own record. Every session stays known by
+    its workspace for the rest of the cell, but only a running one owns what mounts it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: list[SandboxWitness] = []
+        # Container id -> the witness that recorded it. Decided once, under the lock.
+        self._owners: dict[str, SandboxWitness] = {}
+
+    def begin(self, witness: SandboxWitness) -> None:
+        with self._lock:
+            self._running.append(witness)
+
+    def end(self, witness: SandboxWitness) -> None:
+        with self._lock:
+            self._running.remove(witness)
+
+    def live_workspaces(self, witness: SandboxWitness) -> frozenset[Path]:
+        """The workspaces of every other session running now."""
+        with self._lock:
+            return frozenset(other.workspace for other in self._running if other is not witness)
+
+    def belongs_elsewhere(self, container: str, record: dict[str, Any], witness: SandboxWitness, live: frozenset[Path]) -> bool:
+        """Is this container another session's: recorded by its witness, or on a workspace a sibling ran in?
+
+        ``live`` is who was running before the container was inspected; who runs now is added.
+        A container on this session's own workspace is this session's, whoever else runs.
+        """
+        with self._lock:
+            return self._elsewhere(container, record, witness, live)
+
+    def take(self, container: str, record: dict[str, Any], witness: SandboxWitness, live: frozenset[Path]) -> bool:
+        """Claim *container* for *witness* unless it is another session's; True when claimed.
+
+        Atomic, so a container no session's workspace accounts for is recorded by exactly one
+        witness - the first to see it - rather than by none or by all of them. Keyed by the id the
+        daemon listed, never by what the inspect answered, which may name nothing.
+        """
+        with self._lock:
+            if self._elsewhere(container, record, witness, live):
+                return False
+            self._owners.setdefault(container, witness)
+            return True
+
+    def _elsewhere(self, container: str, record: dict[str, Any], witness: SandboxWitness, live: frozenset[Path]) -> bool:
+        owner = self._owners.get(container)
+        if owner is not None:
+            return owner is not witness
+        mount = record.get("workspace_mount")
+        source = mount.get("source") if isinstance(mount, dict) else None
+        if not source:
+            return False
+        path = Path(str(source)).resolve()
+        if path == witness.workspace:
+            return False
+        running = live | {other.workspace for other in self._running if other is not witness}
+        return path in running
+
+
+class SessionWitnesses:
+    """A ``SandboxWitness`` for every agent session, each scoped to the workspace that session was handed.
+
+    For lanes F and G (RA-LANE-013): the planning session and every child session get a witness
+    of their own, and a child's containers are judged against the child's workspace, never the
+    cell's. The receipt goes where the session's own reports go (``SESSIONS_DIR_ENV`` in its
+    environment), so each child's sits beside that child's controls report. ``violations`` names
+    the session each one belongs to; any violation fails the cell, as one in lane B does.
+    """
+
+    def __init__(
+        self,
+        sessions_dir: Path,
+        image: str,
+        image_id: str,
+        *,
+        run: Optional[DockerRun] = None,
+        poll_seconds: float = POLL_SECONDS,
+    ) -> None:
+        self._sessions_dir = Path(sessions_dir)
+        self._image = image
+        self._image_id = image_id
+        self._run = run or _subprocess_docker
+        self._poll_seconds = poll_seconds
+        self._scope = SessionScope()
+        self._lock = threading.Lock()
+        self.witnesses: list[SandboxWitness] = []
+
+    def wrap(self, runner):
+        """The session runner, with a fresh witness watching each session for as long as it runs."""
+
+        def run_session(command: str, workspace: Path, env, timeout: int) -> int:
+            reports = env.get(SESSIONS_DIR_ENV)
+            with self._lock:
+                # Without a reports directory of its own, a session's receipt is numbered: the
+                # newest controls report in a shared directory may be a sibling's.
+                stem = None if reports else f"session-{len(self.witnesses) + 1}"
+                witness = SandboxWitness(
+                    Path(reports or self._sessions_dir),
+                    workspace,
+                    self._image,
+                    self._image_id,
+                    run=self._run,
+                    poll_seconds=self._poll_seconds,
+                    stem=stem,
+                    scope=self._scope,
+                )
+                self.witnesses.append(witness)
+            return witness.wrap(runner)(command, workspace, env, timeout)
+
+        return run_session
+
+    @property
+    def violations(self) -> list[str]:
+        """Every session's violations, in the order the sessions started, each named for its session."""
+        with self._lock:
+            witnesses = list(self.witnesses)
+        return [f"the session in {witness.workspace}: {violation}" for witness in witnesses for violation in witness.violations]

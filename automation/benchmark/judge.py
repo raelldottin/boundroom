@@ -54,6 +54,7 @@ from .diagnosis import _load_json
 from .instances import TaskSpec, task_spec
 from .scoring import EVAL_SUFFIX, PASSED_STATUS, InstanceScore, score_eval_data
 from .strategies import ExecutionContext, run_phase
+from .witness import SESSIONS_DIR_ENV
 
 # Everything the gate writes, beside the lanes rather than inside one, so no path a judge
 # session is given names the lane it is judging.
@@ -268,7 +269,7 @@ class Judge:
             sessions_dir = control / AGENT_SESSIONS_DIR
             # Built the way a lane's is, so the judge is the agent the lanes used.
             environment = agent_environment(self._env)
-            environment["BOUNDROOM_HERMES_USAGE_DIR"] = str(sessions_dir)
+            environment[SESSIONS_DIR_ENV] = str(sessions_dir)
             context = ExecutionContext(
                 repo_root=self._repo_root,
                 task=task,

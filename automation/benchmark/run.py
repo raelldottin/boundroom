@@ -219,12 +219,6 @@ def _add_judge_args(parser: argparse.ArgumentParser) -> None:
 
 def lanes_usage_error(args: argparse.Namespace) -> Optional[str]:
     """The first reason ``lanes`` can't run with these arguments, or None."""
-    delegating = [lane for lane in DELEGATION_LANES if lane in args.lanes]
-    if delegating and args.cleanroom:
-        return (
-            f"lane {' and '.join(delegating)} can't be used with --cleanroom yet: the sandbox witness watches one "
-            "workspace per cell, and each parallel child lane would need its own"
-        )
     if args.judge and args.cleanroom:
         return (
             "--judge can't be used with --cleanroom yet: the lanes' tools run in ProgramBench's image, "
