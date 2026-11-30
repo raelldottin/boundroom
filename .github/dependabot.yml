@@ -11,6 +11,11 @@ updates:
     labels:
       - dependencies
       - github-actions
+    # init and analyze must be the same release (test_code_scanning.py), so they are bumped together.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
     commit-message:
       prefix: ci
       include: scope
