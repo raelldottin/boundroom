@@ -872,16 +872,19 @@ class GroupTestCase(unittest.TestCase):
     ) -> tuple[subprocess.Popen[bytes], int]:
         """A shell leading its own group with a ``sleep`` grandchild. Returns the shell and the grandchild's pid."""
         pid_file = self.dir / f"{name}.pid"
+        ready = self.dir / f"{name}.ready"
         trap = "trap '' TERM; " if ignore_term else ""
-        # A subshell that ignores TERM and then becomes the sleep, so its pid is the grandchild's.
-        sleeper = "(trap '' TERM; exec sleep 30)" if grandchild_ignores_term else "sleep 30"
+        # A subshell that ignores TERM, says so, and then becomes the sleep, so its pid is the grandchild's.
+        # $! is known before the subshell has run its trap, so the test also waits for the ready file:
+        # a SIGTERM sent before the trap would kill the grandchild at once and skip the grace.
+        sleeper = f"(trap '' TERM; : > {ready}; exec sleep 30)" if grandchild_ignores_term else "sleep 30"
         process = subprocess.Popen(
             ["/bin/sh", "-c", f"{trap}{sleeper} & echo $! > {pid_file}.tmp; mv {pid_file}.tmp {pid_file}; wait"],
             start_new_session=True,
         )
         self.addCleanup(lambda: lw.signal_group(process.pid, signal.SIGKILL) or process.wait())
         deadline = time.monotonic() + 5
-        while not pid_file.exists():
+        while not pid_file.exists() or (grandchild_ignores_term and not ready.exists()):
             self.assertLess(time.monotonic(), deadline, "the runner never started its grandchild")
             time.sleep(0.005)
         grandchild = int(pid_file.read_text(encoding="utf-8"))
