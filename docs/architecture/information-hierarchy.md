@@ -170,7 +170,7 @@ So this spec separates a **store of record**, which still needs its own design d
 3. **Never consulted by a gate.** No supervisor decision, eligibility check, admission, plan check or context bundle reads it.
 4. **Every fact carries its source.** Each node and edge is `prov:wasDerivedFrom` a file path and `sha256`, a Git object id, or a GitHub record id.
 
-Anything that fails one condition is a store of record. This spec proposes the matching AGENTS.md wording, and leaves AGENTS.md itself unchanged: AGENTS.md is the agent's own instruction file, so the change is made in a separate pull request once the owner approves the wording (decision 2). The proposed bullet, replacing today's "Do not add a parallel queue, ..." line under "Control-Plane Architecture and Roadmap Priority":
+Anything that fails one condition is a store of record. This spec proposed the matching AGENTS.md wording and left AGENTS.md itself unchanged, because AGENTS.md is the agent's own instruction file. The owner approved the wording after the spec merged, and AGENTS.md now carries it, replacing the "Do not add a parallel queue, ..." line under "Control-Plane Architecture and Roadmap Priority":
 
 > - Do not add a parallel queue, task store, memory database, coordination daemon or wiki write authority without a separate explicit design decision. A **derived index** is not one of these: an index rebuilt from canonical sources alone, written by nothing but its builder, consulted by no gate, and recording the source of every fact, such as the knowledge graph in SPEC-015 (`docs/architecture/information-hierarchy.md`). Anything that fails one of those conditions is a store of record and needs that decision.
 
