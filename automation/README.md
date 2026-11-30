@@ -30,6 +30,7 @@ These files are part of Boundroom, which is under the GNU General Public License
 - `automation/context/build_context.py` builds the bounded context bundle for one slice.
 - `automation/supervisor/` owns queue selection, schema validation, stop policy, and fresh-run launching.
 - `automation/schemas/` owns the queue and handoff contracts: `models.py` is canonical, the `*.schema.json` files are generated from it.
+- `automation/vocabulary/` owns the vocabulary: `terms.json` defines every status, proof level, decision, reason code and exit code, and the proof ladder below is generated from it.
 - `automation/examples/` provides reference payloads without mutating the live queue.
 
 ## Prompt Package
@@ -206,6 +207,8 @@ If the branch has no upstream, the push is rejected, credentials are unavailable
 
 Handoffs must use this exact proof vocabulary. The value in `proof_level` is the highest rung actually reached by the slice; it is not a product-completeness claim by itself.
 
+<!-- vocabulary:begin proof-level -->
+
 - `doc-only`: documentation, policy, or contract text changed without executable proof.
 - `domain-tested`: deterministic domain/unit tests or automation harness tests passed.
 - `build-tested`: the relevant app, package, target, or project compiled successfully.
@@ -214,6 +217,8 @@ Handoffs must use this exact proof vocabulary. The value in `proof_level` is the
 - `screenshot-verified`: screenshot or snapshot artifacts prove the relevant UI state.
 - `device-verified`: behavior was verified on physical device.
 - `testflight-verified`: behavior was verified from a TestFlight build.
+
+<!-- vocabulary:end proof-level -->
 
 Use `missing_proof_levels` for proof that still matters for the slice but has not been run. For example, a UI behavior covered only by domain tests might report `proof_level: "domain-tested"` with `missing_proof_levels: ["running-app-smoke", "flow-verified", "screenshot-verified"]`.
 

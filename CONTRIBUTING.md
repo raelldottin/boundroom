@@ -33,7 +33,7 @@ That installs a pre-commit hook, which runs ruff on the files you commit, and a 
 
 - **Keep it to one purpose.** One slice, one fix or one spec change per pull request.
 - **Test what you change.** Code changes come with tests in `automation/tests/`. A test for a rule should fail when the rule is broken. Where it helps, say in the pull request how you checked that.
-- **Regenerate what is generated.** After changing a schema model, run `uv run python -m automation.schemas.generate`. After changing a setting, run `uv run python automation/supervisor/settings_view.py --docs`. The gate fails if either is stale.
+- **Regenerate what is generated.** After changing a schema model, run `uv run python -m automation.schemas.generate`. After changing a setting, run `uv run python automation/supervisor/settings_view.py --docs`. After changing a term, a status, a reason code or an exit code, edit `automation/vocabulary/terms.json` and run `uv run python -m automation.vocabulary.generate`. The gate fails if any of them is stale.
 - **Check the docs build** when you change `docs/` or `mkdocs.yml`: `uv run mkdocs build --strict`.
 - **Follow the [compatibility policy](docs/reference/compatibility.md)** for anything a consumer depends on: settings, flags, exit codes, schemas, the decision report, the sync and telemetry. A new exit code also goes in the [exit-code reference](docs/reference/exit-codes.md), and a test checks it.
 - **Add a changelog line** under **Unreleased** in [`CHANGELOG.md`](CHANGELOG.md) when a consumer would notice the change.

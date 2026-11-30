@@ -1,8 +1,9 @@
 """The operator docs stay linked, and the exit-code reference matches the code (SPEC-009 RA-ENT-011).
 
-Each command's exit codes are read from its source, without running it, so a new code, a new
-command-line entry point, a new failure reason or a new decision fails here until
-docs/reference/exit-codes.md lists it.
+Each command's exit codes are read from its source, without running it, so a new code or a new
+command-line entry point fails here until docs/reference/exit-codes.md lists it. The page's tables of
+reason codes and decisions are generated from automation/vocabulary/terms.json, and
+test_vocabulary.py checks that vocabulary against the code (RA-ONT-001).
 """
 
 from __future__ import annotations
@@ -14,8 +15,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = REPO_ROOT / "docs/reference/exit-codes.md"
-RUN_NEXT = REPO_ROOT / "automation/supervisor/run_next.py"
-POLICY = REPO_ROOT / "automation/supervisor/policy.py"
 SYNC = REPO_ROOT / "Tools/boundroom-sync.sh"
 OPERATOR_PAGES = ("architecture.md", "security-model.md", "exit-codes.md", "troubleshooting.md")
 
@@ -37,7 +36,6 @@ HEREDOC = re.compile(
 SHELL_NOISE = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'|(?<![\w${#])#[^\n]*")
 SHELL_EXIT = re.compile(r"(?<![\w$-])(?:exit|return)[ \t]+(\d+)\b")
 TABLE_CODE = re.compile(r"^\| (\d+) \|", re.MULTILINE)
-FIRST_CELL = re.compile(r"^\| `([a-z0-9_]+)` \|(.*)$", re.MULTILINE)
 
 
 def is_entry_point(source: str) -> bool:
@@ -149,47 +147,6 @@ def sections() -> dict[str, str]:
     return found
 
 
-def table_after(title: str) -> list[tuple[str, str]]:
-    """The first cell and the rest of each row of the table under a ### heading."""
-    text = REFERENCE.read_text(encoding="utf-8")
-    body = text.split(f"### {title}\n", 1)[1].split("\n#", 1)[0]
-    return FIRST_CELL.findall(body)
-
-
-def failure_reasons() -> set[str]:
-    """The reason codes run_next passes to fail(), and the ones session_error() returns."""
-    tree = ast.parse(RUN_NEXT.read_text(encoding="utf-8"))
-    reasons: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "fail" and len(node.args) >= 2:
-            code = node.args[1]
-            if isinstance(code, ast.Constant) and isinstance(code.value, str):
-                reasons.add(code.value)
-        if isinstance(node, ast.FunctionDef) and node.name == "session_error":
-            for inner in ast.walk(node):
-                if isinstance(inner, ast.Constant) and isinstance(inner.value, str) and re.fullmatch(r"[a-z_]+", inner.value):
-                    reasons.add(inner.value)
-    return reasons
-
-
-def decisions() -> dict[str, set[str]]:
-    """Each decision policy.py can return, to the queue statuses it pairs with."""
-    tree = ast.parse(POLICY.read_text(encoding="utf-8"))
-    found: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "CompletionDecision":
-            keywords = {k.arg: k.value for k in node.keywords}
-            decision, status = keywords.get("decision"), keywords.get("queue_status")
-            if isinstance(decision, ast.Constant) and isinstance(status, ast.Constant):
-                found.setdefault(str(decision.value), set()).add(str(status.value))
-    return found
-
-
-def prompt_error_codes() -> set[str]:
-    text = RUN_NEXT.read_text(encoding="utf-8")
-    return set(re.findall(r'ConfigError\(\s*f?"([a-z]+(?:_[a-z0-9]+)+):', text))
-
-
 class EntryPointTests(unittest.TestCase):
     def test_every_command_has_a_section(self) -> None:
         documented = sections()
@@ -259,25 +216,6 @@ class ExitCodeTests(unittest.TestCase):
         self.assertTrue(is_entry_point("if __name__ == '__main__':\n    pass\n"))
         self.assertTrue(is_entry_point('if "__main__" == __name__:\n    pass\n'))
         self.assertFalse(is_entry_point('NAME = "__main__"\n'))
-
-
-class ErrorTableTests(unittest.TestCase):
-    def test_the_failure_reasons_match_run_next(self) -> None:
-        documented = {code for code, _ in table_after("Failure reasons")}
-        self.assertEqual(failure_reasons(), documented)
-
-    def test_the_decisions_match_policy(self) -> None:
-        rows = {code: rest for code, rest in table_after("Decisions")}
-        found = decisions()
-        self.assertEqual(set(found), set(rows))
-        for decision, statuses in found.items():
-            with self.subTest(decision=decision):
-                for status in statuses:
-                    self.assertIn(f"`{status}`", rows[decision])
-
-    def test_the_prompt_errors_match_run_next(self) -> None:
-        documented = {code for code, _ in table_after("Prompt and rules errors")}
-        self.assertEqual(prompt_error_codes(), documented)
 
 
 class LinkTests(unittest.TestCase):
