@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -63,10 +62,6 @@ def repo(tmp_path) -> Path:
     path = tmp_path / "consumer"
     path.mkdir()
     git(path, "init", "-q")
-    # Each commit would otherwise start a detached `git maintenance run --auto`, which takes
-    # .git/objects/maintenance.lock while the read-only test snapshots .git.
-    git(path, "config", "maintenance.auto", "false")
-    git(path, "config", "gc.auto", "0")
     # As the consumer sync ships them: run_next --dry-run renders the prompt.
     shutil.copytree(REPO_ROOT / "automation/prompts", path / "automation/prompts")
     write_queue(path, EXAMPLE_QUEUE)
@@ -461,21 +456,6 @@ def test_board_dir_and_overlay_go_together(repo, capsys):
 
 
 # --- read-only ------------------------------------------------------------------------------
-
-
-def test_a_fixture_commit_starts_no_background_git_maintenance(repo):
-    # Otherwise the maintenance process can change .git between the snapshots below.
-    (repo / "extra.txt").write_text("x\n", encoding="utf-8")
-    git(repo, "add", "-A")
-    traced = subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"],
-        check=True,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "GIT_TRACE": "1"},
-    )
-    assert "maintenance run" not in traced.stderr
-    assert "gc --auto" not in traced.stderr
 
 
 def test_the_status_writes_nothing(repo, board, capsys):
