@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from automation.supervisor import run_lanes, run_next
+from automation.tests import quiet_git
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 QUEUE = "automation/queue/slices.json"
@@ -332,6 +333,11 @@ def isolate_environment(monkeypatch: Any, state: Path) -> None:
         if name.startswith(("BOUNDROOM_", "REPO_AUTOMATION_", "OWLORY_", "OTEL_", "GIT_")):
             monkeypatch.delenv(name)
     for name, value in GIT_ENV.items():
+        monkeypatch.setenv(name, value)
+    # Removing every GIT_ variable also removed the suite's quiet-git settings; put them back.
+    quiet: dict[str, str] = {}
+    quiet_git.quiet(quiet)
+    for name, value in quiet.items():
         monkeypatch.setenv(name, value)
     state.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("XDG_STATE_HOME", str(state.resolve()))
