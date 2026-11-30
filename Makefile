@@ -18,6 +18,7 @@ reusable-check:
 	$(UV) run ty check automation Tools
 	$(UV) run python -m automation.schemas.generate --check
 	$(UV) run python automation/supervisor/settings_view.py --docs --check
+	$(UV) run python -m automation.vocabulary.generate --check
 	$(UV) run python -m pytest automation/tests -q $(PYTEST_PARALLEL)
 
 # A self-contained demo, no agent or API key: the supervisor rejects a handoff whose claims the

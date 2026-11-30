@@ -58,6 +58,7 @@ The [harness guide](https://github.com/raelldottin/boundroom/blob/main/automatio
 | `automation/context/memory.py` | Optional recall from, and export of, a granted Hindsight memory bank. |
 | `automation/context/swarm_wiki.py` | Runs the pinned Swarm Wiki compiler and records its evidence. |
 | `automation/schemas/` | The queue and handoff models, and the JSON Schemas generated from them. |
+| `automation/vocabulary/` | The controlled vocabulary of every status, proof level, decision, reason code and exit code, and the generator of the pages built from it ([glossary](glossary.md)). |
 | `automation/prompts/` | The base and slice prompts, and fragments for review and other manual runs. |
 | `Tools/boundroom-sync.sh` | Syncs, checks and reports a consumer's copy against a pinned release. |
 | `plugins/boundroom/` | Skills for Claude Code, Codex and Hermes that drive a repository's synced supervisor. It holds no supervisor code. |

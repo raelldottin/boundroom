@@ -2,7 +2,9 @@
 
 Every exit code the supervisor, its helper commands and the sync tool use, what each one means, and what to do. Scripts should branch on these codes and on the JSON reports, not on message text. The [compatibility policy](compatibility.md) says a code never gets a new meaning, even in a minor release.
 
-`automation/tests/test_operator_docs.py` reads each command's source and fails if it can exit with a code this page doesn't list, if this page lists a code it can't exit with, if a command-line entry point has no section here, or if a failure reason or decision below is missing.
+`automation/tests/test_operator_docs.py` reads each command's source and fails if it can exit with a code this page doesn't list, if this page lists a code it can't exit with, or if a command-line entry point has no section here.
+
+The tables of reason codes, decisions, prompt errors and refusals are generated from Boundroom's vocabulary, `automation/vocabulary/terms.json`, which the [glossary](glossary.md) lists in full. Edit a row there, then run `uv run python -m automation.vocabulary.generate`. `automation/tests/test_vocabulary.py` fails when the code can emit a code the vocabulary doesn't define, when the vocabulary defines one nothing emits, or when a code's exit code or queue status disagrees with the code.
 
 ## How to read a stop
 
@@ -37,6 +39,8 @@ A slice that runs past the policy's `handoff_timeout_seconds` is stopped by the 
 
 When a claimed slice fails under the supervisor, the failure report's `reason` says why, and the trace's decision span carries one of these codes.
 
+<!-- vocabulary:begin failure-reason -->
+
 | Reason code | Meaning |
 | --- | --- |
 | `agent_exit_nonzero` | The agent command exited with a code other than 0 or 124. |
@@ -47,9 +51,13 @@ When a claimed slice fails under the supervisor, the failure report's `reason` s
 | `handoff_slice_mismatch` | The handoff names a different slice from the one in progress. |
 | `git_error` | Git failed while the supervisor measured the slice after the session: listing dirty paths, listing the slice's commits or reading HEAD. Or HEAD no longer descends from the commit the slice started at. |
 
+<!-- vocabulary:end failure-reason -->
+
 ### Decisions
 
 Every judged slice gets one decision in its decision report. Only `continue` lets the run go on to the next slice.
+
+<!-- vocabulary:begin decision -->
 
 | Decision | Queue status | Meaning |
 | --- | --- | --- |
@@ -59,9 +67,13 @@ Every judged slice gets one decision in its decision report. Only `continue` let
 | `stop_blocked` | `blocked` | The handoff reported `blocked`. |
 | `stop_failed` | `failed` | The handoff reported `failed`, or the supervisor rejected it: a required validation missing or failed, a replay that failed, a path outside scope, or too many files changed. A path outside scope is one outside the slice's `allowed_paths`, or any supervisor-owned path, even inside them, apart from the slice's own handoff and an uncommitted change to the queue file that leaves what the slice's verdict depends on alone (its `queue_edits.protected` is empty; see [queue edits during a run](run-lanes.md#queue-edits-during-a-run)). |
 
+<!-- vocabulary:end decision -->
+
 ### Prompt and rules errors
 
 These stop `run_next` with exit 2 before it claims a slice, so the slice stays queued and no agent starts. `--dry-run` stops the same way. The message is `stop: ` and then the code.
+
+<!-- vocabulary:begin prompt-error -->
 
 | Code | Meaning |
 | --- | --- |
@@ -72,6 +84,8 @@ These stop `run_next` with exit 2 before it claims a slice, so the slice stays q
 | `runner_rules_not_utf8` | `automation/runner-rules.md` isn't UTF-8. |
 | `unknown_prompt_placeholder` | A prompt fragment uses a `__PLACEHOLDER__` the supervisor doesn't fill. |
 | `prompt_fragment_unreadable` | `automation/prompts/base.md` or `automation/prompts/slice.md` is missing, can't be read, or isn't UTF-8. |
+
+<!-- vocabulary:end prompt-error -->
 
 ## `automation/supervisor/run_lanes.py`
 
@@ -90,12 +104,16 @@ Runs slices as `run_next.py` does, each in its own lane worktree, several at onc
 
 A claimed slice fails with one of `run_next.py`'s [failure reasons](#failure-reasons), or with one of these, which only a lane records. A failing `lane_setup` command fails with `supervisor_error`, and so does an integration Git refuses for another reason: the repository moved off the branch, a fast-forward Git refuses, a merge that fails without a conflict (such as no commit identity), or a branch that something other than the run's own integrations moved while the lane ran, such as a person's commit.
 
+<!-- vocabulary:begin lane-failure-reason -->
+
 | Reason code | Meaning |
 | --- | --- |
 | `lane_uncommitted_changes` | The handoff said `done` and passed every check, but the lane's worktree had changes its runner didn't commit, apart from an untracked handoff. Integration takes commits, so they would be dropped. `run_next.py` records such a slice `done`. |
 | `lane_integration_conflict` | Another lane of the run landed while this one ran, and merging this lane's judged head onto the branch conflicts. Nothing was merged: the branch is where it was, and the kept worktree is back on its own branch. The reason lists the conflicting paths. |
 | `lane_integration_validation` | The lane's merge commit was made, but one of the queue's `policy.integration_validations` failed at it, timed out or couldn't start. The merge is undone: the branch never moved to it. The reason names the command and ends with the end of its output. For a [delegating slice](run-lanes.md#lane-plans-delegation-inside-a-slice) that lands by a fast-forward, the validations run at its final head instead, and the branch isn't moved. |
 | `lane_plan_invalid` | The slice's runner handed `run_lanes` a lane plan that breaks a plan rule: the slice has no `delegation`, the handoff isn't `done`, the plan breaks `lane-plan.schema.json`, a child path is unsafe, outside the slice's paths or on a supervisor-owned path, a child names a validation the slice doesn't, the children leave one of the slice's validations unrun, or exceed `max_children`, the run's budget or the file budget, or a dependency is unknown or circular. No child ran, and the report's `delegation.plan_refusal` lists each rule broken. Also: a revised plan that asks for a second revision, a child lane whose handoff holds a lane plan of its own, and a child whose paths reach a symbolic link when it starts. |
+
+<!-- vocabulary:end lane-failure-reason -->
 
 A delegating slice whose child lane fails fails too, with that child's reason code: one of the reasons above, or, when the gates judged the child failed or blocked, its decision, `stop_failed` or `stop_blocked`. The run exits with the child's code: the agent's own for `agent_exit_nonzero`, otherwise 2. A slice whose plan was refused exits 2, like any slice that fails under the supervisor. When every child is `done`, the slice's final check is a judged verdict, as `run_next` reports one: exit 0 whatever it says.
 
@@ -134,6 +152,19 @@ Judges a handoff for a slice finished outside `run_next.py` and prints the repor
 | 1 | The slice's queue status is `blocked` or `failed`, and the report was printed. A handoff that reports `blocked` or `failed` is rejected with that queue status, as `run_next.py` records it, and only a `done` handoff can be accepted. **Or**, with a traceback and no report, the command couldn't read an input, such as a missing or invalid handoff or queue, and reached no verdict. A rejected slice whose contract at `--base-sha` has `delegation` is one: its handoff may be a lane plan, which only `run_lanes.py` judges. | With a report, read its `decision` and `reason`. With a traceback, fix the input it names. |
 | 78 | Refused: run without `--dry-run` inside a supervised slice, or telemetry is required but can't be turned on. **Or** run without `--dry-run` while another supervised run holds the run lock, since a write to the queue then waits for no one. | Run again once `run_next.py` or `run_lanes.py` has finished. |
 
+### Evaluation decisions
+
+The report's `decision` is one of these.
+
+<!-- vocabulary:begin evaluation-decision -->
+
+| Decision | Queue status | Meaning |
+| --- | --- | --- |
+| `accept` | `done` | The handoff reported `done` and the historical handoff evaluation passed all checks. Without `--dry-run`, the slice's queue status becomes `done`. Only a `done` handoff can be accepted. |
+| `reject` | `blocked` or `failed` | The handoff reported `blocked` or `failed`, and is rejected with that queue status, as `run_next.py` records it. Or a gate rejected a `done` handoff, with queue status `failed`: a path outside the slice's `allowed_paths` at `--base-sha`, too many changed files, a missing or failed validation or replay, or a missing manual proof or proof level. The report's `reason` names the rejection. |
+
+<!-- vocabulary:end evaluation-decision -->
+
 ## `automation/supervisor/operator_status.py`
 
 Reports what the supervisor would do next. Writes nothing.
@@ -142,6 +173,25 @@ Reports what the supervisor would do next. Writes nothing.
 | --- | --- | --- |
 | 0 | Printed the report. | |
 | 1 | Printed the report, but couldn't read the queue, the board or Git, so it is incomplete. | Read the report's refusals. |
+
+### Refusals
+
+Each entry in the report's `refusals` has one of these codes and a message. The three that leave the report incomplete make the command exit 1, whatever other refusals it lists; the others leave its exit code at 0.
+
+<!-- vocabulary:begin refusal-code -->
+
+| Code | Exit code | Meaning |
+| --- | --- | --- |
+| `queue_unreadable` | 1 | The queue couldn't be loaded, so the report is incomplete. |
+| `board_inside_repository` |  | The board directory is inside the repository. Keep boards outside it. |
+| `board_unreadable` | 1 | The board couldn't be read, so the report is incomplete. |
+| `git_unavailable` | 1 | Git couldn't be run in the repository, so the report is incomplete. |
+| `active_slice` |  | The queue already has an `in_progress` slice, so `run_next.py` would refuse to start. |
+| `no_eligible_slice` |  | No queued slice is eligible: none is `queued` with its dependencies `done`. |
+| `dirty_outside_scope` |  | The repository is dirty outside the next slice's `allowed_paths`, so `run_next.py` would refuse to claim it. |
+| `no_agent_command` |  | No agent command template is configured. Pass `--agent-cmd` or set `policy.agent_command_template`. |
+
+<!-- vocabulary:end refusal-code -->
 
 ## `automation/supervisor/handoff_summary.py`
 
