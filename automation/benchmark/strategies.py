@@ -222,6 +222,9 @@ class StrategyResult:
     # verdict is read off the phases themselves.
     treatment_invalid_reason: Optional[str] = None
     treatment_invalid_phase: Optional[str] = None
+    # Lanes F and G only: the plan, its children and what they cost (``delegation.delegation_report``).
+    # Left out of ``to_dict`` when None, so lanes A-E record exactly what they recorded before.
+    delegation: Optional[dict[str, Any]] = None
 
     @property
     def treatment_validity(self) -> str:
@@ -246,7 +249,7 @@ class StrategyResult:
         return sum(1 for phase in self.phases if phase.returncode != 0 or phase.artifact_valid is False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        record = {
             "lane": self.lane,
             "returncode": self.returncode,
             "agent_invocations": self.agent_invocations,
@@ -263,6 +266,9 @@ class StrategyResult:
             "treatment_invalid_reason": self._invalid_reason(),
             "treatment_invalid_phase": self._invalid_phase(),
         }
+        if self.delegation is not None:
+            record["delegation"] = self.delegation
+        return record
 
     def _first_invalid_phase(self) -> Optional[PhaseResult]:
         return next((phase for phase in self.phases if phase.state == PHASE_TREATMENT_INVALID), None)
@@ -307,6 +313,9 @@ class ExecutionContext:
     # The clock every session is timed and the instance budget is spent against, in monotonic
     # seconds. Like the budget it measures, it is the same for every lane and never reaches the agent.
     clock: Callable[[], float] = time.monotonic
+    # Where a lane that runs child lanes (F, G) keeps their workspaces: beside the submission, in
+    # the run directory. None for every other lane, which never reads it.
+    lanes_dir: Optional[Path] = None
 
 
 class ExecutionStrategy(Protocol):
@@ -843,6 +852,20 @@ def run_phase(
     )
 
 
+def put_back_after(ctx: ExecutionContext, name: str, session: Callable[[], PhaseResult]) -> PhaseResult:
+    """Run a session that owes only an artifact or a handoff, then put back whatever else it changed in the workspace.
+
+    What it put back is recorded on its result as ``discarded``. The RPI phases before implement
+    and lanes F and G's planning session run this way.
+    """
+    archive = Path(ctx.control_dir) / name / _HELD_WORKSPACE
+    held = last_build.hold(ctx.workspace, archive, ARTIFACT_PHASE_MAY_CHANGE)
+    result = session()
+    result.discarded = last_build.put_back(ctx.workspace, RPI_DIR, archive, held, ARTIFACT_PHASE_MAY_CHANGE)
+    archive.unlink()
+    return result
+
+
 class _BudgetedRun:
     """Spend one instance-wide time budget across however many sessions a lane uses.
 
@@ -992,12 +1015,7 @@ class RpiStrategy:
         leaves in the workspace is work the next phase would inherit without the treatment
         handing it over - in runs 40784747377 and 41021760018, a finished program.
         """
-        archive = Path(ctx.control_dir) / name / _HELD_WORKSPACE
-        held = last_build.hold(ctx.workspace, archive, ARTIFACT_PHASE_MAY_CHANGE)
-        result = run.phase(name, prompt, data)
-        result.discarded = last_build.put_back(ctx.workspace, RPI_DIR, archive, held, ARTIFACT_PHASE_MAY_CHANGE)
-        archive.unlink()
-        return result
+        return put_back_after(ctx, name, lambda: run.phase(name, prompt, data))
 
     def _compact(
         self,
@@ -1132,19 +1150,37 @@ LANE_FACTORIES = {
     "E": lambda: RpiStrategy(compaction=True, jspace=jspace_module.resolve()),
 }
 
+
+def _delegation_lane(name: str, parallel: bool) -> ExecutionStrategy:
+    # Imported here: delegation.py builds on this module and on adapter.py, which imports this one.
+    from .delegation import DelegationStrategy
+
+    return DelegationStrategy(name, parallel=parallel)
+
+
+# Opt-in: run only when named, so a run that names no lanes runs A-E and records what it did before.
+LANE_FACTORIES["F"] = lambda: _delegation_lane("F", parallel=True)
+LANE_FACTORIES["G"] = lambda: _delegation_lane("G", parallel=False)
+
+# The default matrix. F and G are left out on purpose; see DELEGATION_LANES.
 ALL_LANES: tuple[str, ...] = ("A", "B", "C", "D", "E")
+# Benchmark lanes F and G (SPEC-014 RA-LANE-010): a planning session's lane plan, children in parallel or in series.
+DELEGATION_LANES: tuple[str, ...] = ("F", "G")
+KNOWN_LANES: tuple[str, ...] = (*ALL_LANES, *DELEGATION_LANES)
 
 
 def build_strategy(lane: str) -> ExecutionStrategy:
     try:
         return LANE_FACTORIES[lane]()
     except KeyError:
-        raise ValueError(f"Unknown lane {lane!r}; expected one of {', '.join(ALL_LANES)}") from None
+        raise ValueError(f"Unknown lane {lane!r}; expected one of {', '.join(KNOWN_LANES)}") from None
 
 
 __all__ = [
     "AGENT_TIMEOUT_RETURNCODE",
     "ALL_LANES",
+    "DELEGATION_LANES",
+    "KNOWN_LANES",
     "EXCLUDED_FROM_SUBMISSION",
     "LANE_CEILING_SECONDS",
     "PHASE_CEILING_SECONDS",
@@ -1175,6 +1211,8 @@ __all__ = [
     "build_strategy",
     "envelope",
     "phase_state",
+    "put_back_after",
     "read_artifact",
+    "run_phase",
     "workspace_instruction",
 ]

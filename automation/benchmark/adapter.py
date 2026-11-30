@@ -245,6 +245,8 @@ def _subprocess_runner(command: str, workspace: Path, env: Mapping[str, str], ti
 
 # Per-session agent reports, written next to the submission rather than into it.
 AGENT_SESSIONS_DIR = "agent-sessions"
+# Lanes F and G's child workspaces, one directory per child, next to the submission too.
+LANES_DIR = "lanes"
 # What the sandbox was proved to be, written next to the submission it produced.
 CLEANROOM_RECEIPT_FILENAME = "cleanroom.json"
 # Read by run_agent.sh: the image the model-facing tools run inside, or nothing at all.
@@ -737,6 +739,9 @@ class SupervisorAgentAdapter:
                 runner=runner,
                 agent_workspace=agent_workspace_for(self._cleanroom),
                 telemetry=self._telemetry,
+                # Only lanes F and G write here, one directory per child lane.
+                # Lanes F and G resolve it: a child's session runs inside its own workspace.
+                lanes_dir=out_tar.parent / LANES_DIR,
             )
         )
         if witness is not None and witness.violations:
