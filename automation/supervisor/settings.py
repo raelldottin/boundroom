@@ -390,6 +390,15 @@ SETTINGS: tuple[Setting, ...] = (
         default=False,
         flags=(_flag("run_lanes", "--reconcile"),),
     ),
+    Setting(
+        "recover",
+        "work source",
+        "advanced",
+        "Recover what a killed run_lanes left: keep each lane's work at a checkpoint ref, put slices that never "
+        "landed back in the queue, remove the lanes' worktrees, and run nothing.",
+        default=False,
+        flags=(_flag("run_lanes", "--recover"),),
+    ),
     # --- memory ---------------------------------------------------------------------------------
     Setting(
         "memory_config",

@@ -7,7 +7,8 @@ passes. No id, path, slice name, command or free text is ever a metric attribute
 spans, which are per run.
 
 Nothing here imports an SDK. ``telemetry.Telemetry.metric`` records through this catalogue, and
-only when telemetry is on.
+only when telemetry is on. An ``observable_gauge`` isn't recorded: ``telemetry.Telemetry.observe``
+registers a function that reads its value each time metrics are collected.
 """
 
 from __future__ import annotations
@@ -15,11 +16,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
-Kind = Literal["counter", "histogram"]
+Kind = Literal["counter", "histogram", "gauge", "observable_gauge"]
+# Kinds whose data point is one value; a histogram's is a distribution.
+SINGLE_VALUE_KINDS = ("counter", "gauge", "observable_gauge")
 
 OTHER = "other"
 
-ENTRIES = ("run_next", "evaluate_handoff", "sync", "benchmark")
+ENTRIES = ("run_next", "evaluate_handoff", "sync", "benchmark", "run_lanes")
 # How the process ended, not the slice's verdict: ok is exit 0, failed any other exit code,
 # refused a refusal the entry raised (the sync tool's), error an exception that escaped.
 OUTCOMES = ("ok", "failed", "refused", "error")
@@ -35,6 +38,11 @@ SESSION_OUTCOMES = ("ok", "nonzero", "timeout", "error")
 RUNNERS = ("auto", "claude", "codex", "hermes")
 BOOLEANS = ("true", "false")
 CHANGE_KINDS = ("synced", "removed")
+# A slice's own lane, or a child lane of a delegating slice (SPEC-014).
+LANE_KINDS = ("slice", "child")
+# What run_lanes decided for an eligible slice at one admission: admitted, or held and why. The
+# hold reasons are lane_admission.HoldReason's; test_lane_telemetry.py keeps the two the same.
+ADMISSION_RESULTS = ("admitted", "overlap", "held", "exclusive", "ceiling", "budget")
 # Every histogram is a duration, exported with these explicit bucket bounds in seconds, from a
 # quick refusal to a two-hour session. Logfire's default, an exponential histogram, is stored
 # only as a native histogram, which many Prometheus-compatible backends don't take (RA-ENT-010).
@@ -62,7 +70,9 @@ DURATION_BUCKETS_SECONDS = (
 class Instrument:
     name: str
     kind: Kind
-    unit: str  # UCUM: "1" for a count, "s" for seconds
+    # UCUM: "1" for a count, "s" for seconds, "{lane}" for a number of lanes. A Prometheus backend
+    # names a gauge of unit "1" ..._ratio, so the lane gauge's unit says what it counts instead.
+    unit: str
     description: str
     attributes: Mapping[str, tuple[str, ...]]
 
@@ -109,6 +119,29 @@ CATALOGUE: tuple[Instrument, ...] = (
         "1",
         "Files the sync tool wrote into a consumer or removed from it.",
         {"kind": CHANGE_KINDS},
+    ),
+    Instrument(
+        "boundroom.lanes.active",
+        "observable_gauge",
+        "{lane}",
+        # Read at each live export while the run lives (telemetry.Telemetry.start_live), and at
+        # the run's flush, when no lane is in flight any more and it reads 0.
+        "Lanes run_lanes has in flight now, by kind.",
+        {"kind": LANE_KINDS},
+    ),
+    Instrument(
+        "boundroom.lanes.peak",
+        "gauge",
+        "{lane}",
+        "The most lanes run_lanes had in flight at once during the run, by kind.",
+        {"kind": LANE_KINDS},
+    ),
+    Instrument(
+        "boundroom.lanes.admission",
+        "counter",
+        "1",
+        "run_lanes admissions: each admitted slice as its lane starts, and each slice held at each admission, by why.",
+        {"result": ADMISSION_RESULTS},
     ),
 )
 BY_NAME: dict[str, Instrument] = {instrument.name: instrument for instrument in CATALOGUE}

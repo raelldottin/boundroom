@@ -15,12 +15,13 @@ The plugin's `boundroom-run-lanes` skill runs it this way from a harness: a `--d
 
 ## Flags
 
-`run_lanes` takes every `run_next` flag, with the same meaning, and two more. The [settings reference](settings.md) lists them all.
+`run_lanes` takes every `run_next` flag, with the same meaning, and three more. The [settings reference](settings.md) lists them all.
 
 | Flag | What it does |
 | --- | --- |
 | `--max-lanes N` | Lowers the queue's `policy.max_lanes` for this run. It can't raise it: a value above the queue's exits 78, and one below 1 exits 64. |
 | `--reconcile` | Resolves the slices an interrupted run left `in_progress`, from the lane attempt records, then stops without running a slice. With `--dry-run`, it prints what it would record and changes nothing. |
+| `--recover` | Recovers what a killed run left: keeps each lane's work at a checkpoint ref, puts each slice that never landed back in the queue, removes the lanes' worktrees and branches, then stops. Run `run_lanes` again to continue. With `--dry-run`, it prints what it would do and changes nothing. See [Recovering from an interrupted run](#recovering-from-an-interrupted-run). |
 | `--board`, `--kanban-board` | Refused with exit 2. Board claims can't be renewed per lane yet (SPEC-014 "Board support"). |
 
 ## How many lanes run
@@ -141,7 +142,36 @@ The parent's decision report gains a `delegation` block: `plans` (the first plan
 | The slice it would run has `delegation` | refuses, exit 78, its dry run too | runs it |
 | The runner runs `git push` | as its profile allows | fails: [no push from a lane](#no-push-from-a-lane) |
 
-Telemetry is `run_next`'s: the same spans and metrics, recorded under the entry `run_next`, with each lane's spans kept apart from the others'. Lane spans and metrics come with RA-LANE-009, and `operator_status.py` doesn't list lanes yet either: while several lanes run, it reports the queue as failing its integrity check. `evaluate_handoff.py` reads a queue with several lanes' slices `in_progress`, each with an open attempt record.
+`evaluate_handoff.py` reads a queue with several lanes' slices `in_progress`, each with an open attempt record.
+
+## Telemetry and status
+
+With telemetry on, a run records `boundroom.run` (with `entry` `run_lanes`), then one `boundroom.lanes.run` span, then one `boundroom.lane` span per lane. Each lane span holds the spans `run_next` records for its slice. A child lane's span sits under its parent's, and holds the child's `boundroom.agent_session`. A delegating parent's revision session and manual-proof session each have a `boundroom.agent_session` of their own, with `purpose` `revision` or `proof`, under the parent's lane span. Every session gets the trace context and counts in `boundroom.agent_session.duration`, as a slice's does. Lane spans carry the slice, attempt, outcome, integration method and reason code, never a path: the lane root reads `<lane-root>` in every attribute. Every span and metric `run_lanes` shares with `run_next` says `entry=run_lanes`. A ceiling of one records the same spans. Telemetry stays off unless you turn it on ([SPEC-006](../architecture/agent-telemetry.md#lanes-run_lanes)).
+
+Three metrics are added:
+
+- `boundroom.lanes.active`: the lanes in flight **now**, by `kind` (`slice` or `child`).
+- `boundroom.lanes.peak`: the **most** lanes in flight at once during the run, by `kind`.
+- `boundroom.lanes.admission`: counts, by `result`, each admitted slice as its lane starts (`admitted`) and each slice held at each admission (`overlap`, `held`, `exclusive`, `ceiling` or `budget`).
+
+**Why the current count and the peak differ.** The current count is how many lanes run at the moment it is read. The peak is the most that ran at once during the run. They differ whenever lanes start and finish at different times: two lanes that overlapped for a minute leave a peak of 2 while the current count drops back to 1, then 0. Boundroom's other metrics are collected once, when the run ends, and by then no lane runs, so a current count read only then would always be 0. So `run_lanes` exports the two lane gauges while the run lives:
+
+- with an `otlp` destination, to the endpoint's `/v1/metrics` every 15 seconds and whenever a lane starts or ends, from a background thread that the final flush stops;
+- in `file` mode, by appending their points to the metrics file each time a lane starts or ends, each line marked `"live": true`. The value changes only then, so file mode needs no timer.
+
+The final flush then writes every metric as before, with `boundroom.lanes.active` at 0.
+
+`operator_status.py` has a `lanes` block for the JSON queue:
+
+- `run`: the run in progress, from the marker `run_lanes` keeps in the lane root while it runs: its id, pid, start time and the process's own start time (`process_start`: on Linux the start time in `/proc/<pid>/stat`, which a step of the clock doesn't move; elsewhere the system's own `ps -o lstart`). `in_progress` is false when the marker's pid names no process, or names one that started at another time: a pid the system gave to another process after the run was killed.
+- `in_flight`: the lanes of that run running now: its slice lanes, and its child lanes not yet judged.
+- `running`: that run's open attempts.
+- `unreconciled`: every other open attempt, such as those a killed run left.
+- `unreadable_records`: records that can't be read.
+- `held`: slices a lane in flight holds back, with the reason and the slice holding each. It is empty while no lane attempt is open.
+- `next_step`: `recover` when the run that left open attempts has stopped, so `run_lanes --recover` is what to run; `none` otherwise.
+
+Each attempt has its slice, attempt id, stage (`started`, `judged`, `integrating`, `landed` or `integration_refused`), worktree and whether it still exists, and branch, with its child lanes under it. The status reads the attempt records and the marker, places the lane root with read-only `git`, and reads when the marker's process started. It takes no lock and writes nothing. With lanes running, it loads the queue as `run_lanes` does, so several slices `in_progress` aren't a broken queue. `evaluate_handoff.py` still reports such a queue as failing its integrity check.
 
 ## Queue fields
 
@@ -184,6 +214,19 @@ A run that dies, for example by `kill -9`, can leave several slices `in_progress
 
 A child lane's record never decides its slice. Only the parent's own record holds the supervisor's final-check verdict, so a delegating parent becomes `done` only when that record shows the final check's `done` on a judged head that is already on the branch; a child's head, which lands only on the parent's lane branch, never counts. Reconcile closes each child's record with its parent's outcome, and removes a reconciled `done` parent's children's worktrees with its own. An interrupt stops the children's runners and a revision session with the lanes', records the parent `failed`, closes its children's records, and keeps every worktree.
 
+### Recovering a killed run, and continuing
+
+`run_lanes --recover` is reconcile for a run that was killed, when you want its slices run again rather than failed. It reuses reconcile's decisions and adds four things:
+
+1. **It stops the runners the killed run left.** Each runner leads its own process group, so a `kill -9` of the controller leaves it running. Every lane records its runner's process group and start time in its attempt record (`runner`), and `--recover` stops each one still alive (`SIGTERM`, then `SIGKILL` after 10 seconds) before it keeps anything, so nothing writes into a lane after its checkpoint. The report lists them under `recover.stopped_runners`.
+2. **It keeps each lane's work.** For every open attempt, apart from a slice that landed and its children judged `done`, it points `refs/boundroom/checkpoints/<run_id>/<slice_id>` at the lane's work: the worktree's head, plus anything it left uncommitted, committed on top from a temporary index without touching the worktree, and the lane branch's head as a second parent when the worktree had left it. A child lane's ref is `<run_id>/<parent_slice_id>.<child_id>`. Files Git ignores aren't kept. The attempt record gains a `checkpoint` field, `{"ref", "commit"}`. A lane with no commit and nothing uncommitted gets no ref. Every ref is checked before any is written, and a ref that already names another commit is never moved: the recovery stops with exit 2 instead.
+3. **It puts slices back in the queue.** A slice reconcile is sure never landed goes back to `queued` instead of `failed`: one never judged, or judged `done` when Git says its judged head isn't on the branch. Its records close as `queued` with the reason code `lane_recovered`, and that reason names each checkpoint. Everything else keeps reconcile's outcome: a slice that landed becomes `done`, and a slice whose verdict was never written, whose records are in doubt, or whose landing Git can't tell becomes `failed`, its reason saying the worktree was removed and where its work is kept.
+4. **It removes the lanes.** Every recovered attempt's handoff is copied beside `run_next`'s as `<name>.recovered.json`, evidence that no later step takes for the slice's handoff; then its worktree and lane branch are removed, as are any scratch merge worktrees. The run marker goes too. A lane is removed only when its checkpoint holds the branch's head, and only when the worktree is still exactly the checkpoint's tree, so nothing written after the checkpoint is lost. If one can't be removed, the report lists it under `kept_worktrees` with why, and `run_lanes` refuses to start until you deal with it. A recovery stopped midway, after closing the records, is finished by running `--recover` again: it removes the lanes an earlier recovery closed.
+
+Then run `run_lanes` to continue. The continued run starts each requeued slice afresh from the branch. The checkpoint holds the earlier attempt's work for a person to read or cherry-pick: `git log refs/boundroom/checkpoints/<run_id>/<slice_id>`. Delete a ref when you are done with it.
+
+`--recover` refuses with exit 2 while the run marker names a run that still lives, judged by the pid and the process's start time, and takes the run lock as any run does. `--recover --dry-run` prints the plan, the runners it would stop and the refs it would write, naming each lane branch's head and, with `uncommitted`, whether a real run would commit more on top, and changes nothing. `operator_status.py` says `next_step: recover` when it sees a stopped run's attempts.
+
 ## Exit codes
 
 See [exit codes](exit-codes.md#automationsupervisorrun_lanespy).
@@ -195,3 +238,5 @@ Each lane adds, to what `run_next` does for a slice: a `git worktree add` and, f
 A slice that delegates adds, for each child: a `git worktree add` from the parent's lane branch and, once the parent lands, its removal; the `lane_setup` commands; the child's runner; its judging, with the slice's validation replay; a fast-forward or merge in the parent's worktree; a context bundle built again from the queue; and a few attempt-record writes. The parent adds a read of its handoff after its session, a check for symbolic links along each planned path, at most one revision session, and, when it lands by a fast-forward, a scratch worktree with `lane_setup` and `integration_validations` at its final head. Every finished lane's handoff is also read once more, to look for a lane plan. All of it grows with the number of children, which `max_children` caps at 16, not with the queue's size.
 
 No push from a lane costs one `git remote` call per runner session, to list the remotes whose push URLs it replaces; its profile is built from the same settings, and its environment gains one variable.
+
+A run also writes and removes one small run marker in the lane root, and reads its own start time once. Each runner start also reads the runner's start time and rewrites its attempt record, a small durable write. With telemetry on, each lane adds one span, a child's two, and a revision or manual-proof session one, and each admission and lane start or end a metric point or two. In `file` mode each lane start or end also appends the two lane gauges' points to the metrics file. In `otlp` mode a background thread sends those two gauges every 15 seconds and on each change, a small HTTP request each, until the final flush. With telemetry off they cost a function call each. `operator_status.py` reads every attempt record in the lane root, checks whether each open attempt's worktree exists, and runs `ps` once for the marker's process, so its cost grows with the attempts the lane root keeps. `--recover` runs a few `git` commands per open attempt: a temporary-index commit, a ref, and a worktree and branch removal, which checks the worktree's tree once more. Each temporary index starts from the worktree's own, so only changed files are hashed again; the work grows with the attempts the killed run left and the files they changed.

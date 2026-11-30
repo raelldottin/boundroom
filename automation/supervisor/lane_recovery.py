@@ -35,6 +35,16 @@ This is a library. ``run_lanes`` (RA-LANE-005) calls it, and its ``--reconcile``
   lets the caller record their slices as failed (``record_interrupted`` does that for the JSON
   queue), and re-raises.
 
+Beside them (RA-LANE-009):
+
+- The **run marker** (``RunMarker``) names the run in progress, its pid and its process's start
+  time, so ``operator_status`` and ``recover`` can tell its lanes from attempts a killed run left
+  without taking the run lock, and a pid the system gave to another process reads as dead.
+- **Recover** (``recover``, ``decide_recover``) is reconcile for a killed run whose slices should
+  run again: each open attempt's work is kept at ``refs/boundroom/checkpoints/<run_id>/<slice_id>``
+  and recorded in its record's ``checkpoint``, and each slice reconcile is sure never landed goes
+  back to ``queued`` instead of ``failed``. ``run_lanes --recover`` then removes the lanes.
+
 Clock and paths are parameters: the pure parts take ``now`` and the lane root, and only the shell
 functions at the end touch Git, files, signals or processes.
 """
@@ -46,6 +56,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -53,7 +64,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Callable, Generator, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Generator, Mapping, Optional, Sequence
 
 from automation.supervisor import lane_workspace, policy, run_next
 
@@ -64,6 +75,17 @@ RECORD_FORMAT = "boundroom.lane-attempt/1"
 CHILD_RECORD_FORMAT = "boundroom.lane-child-attempt/1"
 ATTEMPTS_DIRNAME = ".attempts"
 RECORD_SUFFIX = ".json"
+# Beside the attempts directory while a run_lanes run is in progress (RunMarker). It starts with a
+# dot, as no attempt id does, so it can't collide with a worktree.
+RUN_MARKER = ".run.json"
+# Where process_start finds ps: macOS and most Linux systems put it in the first, others in the second.
+SYSTEM_PS = ("/bin/ps", "/usr/bin/ps")
+# The reason code a recovered slice's attempt record is closed with, its slice back in the queue.
+RECOVERED = "lane_recovered"
+# How reconcile's failed reasons end; recovery, which removes the worktree, says so instead.
+KEPT = " Its worktree, if any, is kept."
+# In every reason recovery writes, so a later run can tell the lanes it closed (recovered_leftovers).
+RECOVERED_BY = "run_lanes --recover"
 # What reconcile and an interrupt record for a slice whose outcome isn't known. It is the failure
 # reason run_next records for an error before the verdict (docs/reference/exit-codes.md).
 UNKNOWN_OUTCOME = "supervisor_error"
@@ -140,6 +162,14 @@ class Checkpoint:
 
 
 @dataclass(frozen=True)
+class Runner:
+    """A runner process the controller started, leading its own process group, and when it started."""
+
+    pid: int
+    process_start: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class AttemptRecord:
     slice_id: str
     attempt_id: str
@@ -157,8 +187,12 @@ class AttemptRecord:
     # Its slice_id is the parent's slice, and its integration_ref the parent's lane branch.
     parent_attempt_id: Optional[str] = None
     child_id: Optional[str] = None
-    # The ref that keeps the lane's commits when its slice didn't land (``checkpoint_ref``), if it made any.
+    # The ref that keeps the lane's commits when its slice didn't land (``checkpoint_ref``), if it made any,
+    # or where ``run_lanes --recover`` kept its work, uncommitted changes included, before removing its lane.
     checkpoint: Optional[Checkpoint] = None
+    # The runner the controller last started for the attempt: its process group and start time, so
+    # ``run_lanes --recover`` can stop one a killed controller left running.
+    runner: Optional[Runner] = None
 
     @property
     def is_open(self) -> bool:
@@ -301,6 +335,17 @@ def with_head(record: AttemptRecord, head: str) -> AttemptRecord:
     return replace(record, recorded_head=_sha(head, "recorded head"))
 
 
+def record_checkpoint_ref(record: AttemptRecord) -> str:
+    """``checkpoint_ref`` for the attempt *record* is: a child lane's slice part is its own slice id, ``<parent>.<child id>``."""
+    return checkpoint_ref(record.run_id, f"{record.slice_id}.{record.child_id}" if record.is_child else record.slice_id)
+
+
+def with_runner(record: AttemptRecord, runner: Runner) -> AttemptRecord:
+    """Record the runner the controller started for an open attempt."""
+    _still_open(record, "a runner")
+    return replace(record, runner=runner)
+
+
 def judged(record: AttemptRecord, head: str, queue_status: str, now: datetime) -> AttemptRecord:
     """Record the supervisor's verdict: the head it judged and the status it chose for the slice."""
     _still_open(record, "a verdict")
@@ -343,33 +388,37 @@ def closed(record: AttemptRecord, queue_status: str, reason: str, now: datetime)
 def to_json(record: AttemptRecord) -> dict[str, Any]:
     judgement, integration, closure = record.judgement, record.integration, record.closure
     child = {"parent_attempt_id": record.parent_attempt_id, "child_id": record.child_id} if record.is_child else {}
-    return child | {
-        "format": CHILD_RECORD_FORMAT if record.is_child else RECORD_FORMAT,
-        "slice_id": record.slice_id,
-        "attempt_id": record.attempt_id,
-        "run_id": record.run_id,
-        "base_sha": record.base_sha,
-        "worktree": str(record.worktree),
-        "branch": record.branch,
-        "integration_ref": record.integration_ref,
-        "started_at": record.started_at,
-        "recorded_head": record.recorded_head,
-        "judgement": None
-        if judgement is None
-        else {"head": judgement.head, "queue_status": judgement.queue_status, "judged_at": judgement.judged_at},
-        "integration": None
-        if integration is None
-        else {
-            "method": integration.method.value,
-            "started_at": integration.started_at,
-            "outcome": None if integration.outcome is None else integration.outcome.value,
-            "finished_at": integration.finished_at,
-        },
-        "closure": None
-        if closure is None
-        else {"queue_status": closure.queue_status, "reason": closure.reason, "closed_at": closure.closed_at},
-        "checkpoint": None if record.checkpoint is None else record.checkpoint.to_json(),
-    }
+    return (
+        child
+        | {
+            "format": CHILD_RECORD_FORMAT if record.is_child else RECORD_FORMAT,
+            "slice_id": record.slice_id,
+            "attempt_id": record.attempt_id,
+            "run_id": record.run_id,
+            "base_sha": record.base_sha,
+            "worktree": str(record.worktree),
+            "branch": record.branch,
+            "integration_ref": record.integration_ref,
+            "started_at": record.started_at,
+            "recorded_head": record.recorded_head,
+            "judgement": None
+            if judgement is None
+            else {"head": judgement.head, "queue_status": judgement.queue_status, "judged_at": judgement.judged_at},
+            "integration": None
+            if integration is None
+            else {
+                "method": integration.method.value,
+                "started_at": integration.started_at,
+                "outcome": None if integration.outcome is None else integration.outcome.value,
+                "finished_at": integration.finished_at,
+            },
+            "closure": None
+            if closure is None
+            else {"queue_status": closure.queue_status, "reason": closure.reason, "closed_at": closure.closed_at},
+            "checkpoint": None if record.checkpoint is None else record.checkpoint.to_json(),
+        }
+        | ({} if record.runner is None else {"runner": {"pid": record.runner.pid, "process_start": record.runner.process_start}})
+    )
 
 
 def _text(data: Mapping[str, Any], key: str) -> str:
@@ -459,10 +508,18 @@ def from_json(data: Any) -> AttemptRecord:
     checkpoint = (
         None if checkpoint_data is None else check_checkpoint(_text(checkpoint_data, "ref"), _text(checkpoint_data, "commit"))
     )
+    run_id = _text(data, "run_id")
+    runner_data = _section(data, "runner")
+    runner = None
+    if runner_data is not None:
+        pid, start = runner_data.get("pid"), runner_data.get("process_start")
+        if type(pid) is not int or pid <= 0 or not (start is None or isinstance(start, str)):
+            raise AttemptRecordError("runner must name a positive pid and a start time or null")
+        runner = Runner(pid, start)
     return AttemptRecord(
         slice_id=slice_id,
         attempt_id=attempt_id,
-        run_id=_text(data, "run_id"),
+        run_id=run_id,
         base_sha=_sha(_text(data, "base_sha"), "base"),
         worktree=worktree,
         branch=branch,
@@ -475,6 +532,7 @@ def from_json(data: Any) -> AttemptRecord:
         parent_attempt_id=parent_attempt_id,
         child_id=child_id,
         checkpoint=checkpoint,
+        runner=runner,
     )
 
 
@@ -502,6 +560,10 @@ class SliceResolution:
     reason: str
     attempt_ids: tuple[str, ...]
     worktrees: tuple[Path, ...]
+    # The supervisor is sure the slice's work never landed, so ``run_lanes --recover`` may put it
+    # back in the queue. False when it landed, when the records are in doubt or Git couldn't tell,
+    # and when the supervisor reached a verdict that was never written.
+    requeueable: bool = False
 
 
 @dataclass(frozen=True)
@@ -522,14 +584,15 @@ def _existing(facts: Sequence[AttemptFacts]) -> tuple[Path, ...]:
     return tuple(fact.record.worktree for fact in facts if fact.worktree_exists)
 
 
-def _failed(slice_id: str, reason: str, facts: Sequence[AttemptFacts]) -> SliceResolution:
+def _failed(slice_id: str, reason: str, facts: Sequence[AttemptFacts], *, requeueable: bool = False) -> SliceResolution:
     return SliceResolution(
         slice_id=slice_id,
         queue_status="failed",
         reason_code=UNKNOWN_OUTCOME,
-        reason=f"{reason} Its worktree, if any, is kept.",
+        reason=f"{reason}{KEPT}",
         attempt_ids=tuple(fact.record.attempt_id for fact in facts),
         worktrees=_existing(facts),
+        requeueable=requeueable,
     )
 
 
@@ -546,7 +609,7 @@ def resolve_slice(slice_id: str, facts: Sequence[AttemptFacts], records_in_doubt
     record = fact.record
     judgement = record.judgement
     if judgement is None:
-        return _failed(slice_id, f"The supervisor never judged attempt {record.attempt_id}.", facts)
+        return _failed(slice_id, f"The supervisor never judged attempt {record.attempt_id}.", facts, requeueable=True)
     if judgement.queue_status != "done":
         return _failed(
             slice_id,
@@ -555,16 +618,26 @@ def resolve_slice(slice_id: str, facts: Sequence[AttemptFacts], records_in_doubt
         )
     integration = record.integration
     if integration is not None and integration.outcome is IntegrationOutcome.REFUSED:
-        return _failed(slice_id, f"Integration of attempt {record.attempt_id} was refused.", facts)
+        landed = fact.judged_head_landed
+        return _failed(slice_id, f"Integration of attempt {record.attempt_id} was refused.", facts, requeueable=landed is False)
     if integration is not None and integration.outcome is None and integration.method is IntegrationMethod.MERGE:
-        return _failed(slice_id, f"The merge of attempt {record.attempt_id} started and was never recorded as finished.", facts)
+        return _failed(
+            slice_id,
+            f"The merge of attempt {record.attempt_id} started and was never recorded as finished.",
+            facts,
+            # Its fast-forward may have moved the branch before the crash: requeued only when Git says it didn't.
+            requeueable=fact.judged_head_landed is False,
+        )
     if fact.judged_head_landed is None:
         return _failed(
             slice_id, f"Git couldn't tell whether {record.integration_ref} contains judged head {judgement.head}.", facts
         )
     if not fact.judged_head_landed:
         return _failed(
-            slice_id, f"{record.integration_ref} doesn't contain judged head {judgement.head}, so it never landed.", facts
+            slice_id,
+            f"{record.integration_ref} doesn't contain judged head {judgement.head}, so it never landed.",
+            facts,
+            requeueable=True,
         )
     return SliceResolution(
         slice_id=slice_id,
@@ -616,6 +689,54 @@ def decide_reconcile(queue_data: dict, facts: Sequence[AttemptFacts], unreadable
         closures=tuple(closures),
         unreadable=tuple(item.path for item in unreadable),
     )
+
+
+def _kept_at(records: Mapping[str, AttemptRecord], slice_id: str) -> str:
+    kept = [
+        f"{record.checkpoint.ref} ({record.checkpoint.commit})"
+        for record in records.values()
+        if record.slice_id == slice_id and record.checkpoint is not None
+    ]
+    return "Its work is kept at " + ", ".join(kept) + "." if kept else "It left no work to keep."
+
+
+def decide_recover(plan: ReconcilePlan, records: Mapping[str, AttemptRecord], removed: Collection[str] = ()) -> ReconcilePlan:
+    """Reconcile's *plan* for ``run_lanes --recover``: each slice it is sure never landed goes back to ``queued``.
+
+    *records* are the open records by attempt id, with the checkpoints recovery made; *removed* the
+    slices whose lanes recovery removes. A requeued slice's reason, and every one of its records'
+    closures, say where its work is kept. A slice that stays ``failed`` but whose lanes are
+    removed says so too, instead of reconcile's "its worktree is kept". A landed slice is
+    reconcile's.
+    """
+    changed: dict[str, SliceResolution] = {}
+    for item in plan.slices:
+        where = _kept_at(records, item.slice_id)
+        if item.requeueable:
+            reason = (
+                f"The run stopped before attempt {', '.join(item.attempt_ids)} finished, and run_lanes --recover "
+                f"put the slice back in the queue. {where}"
+            )
+            changed[item.slice_id] = replace(item, queue_status="queued", reason_code=RECOVERED, reason=reason, worktrees=())
+        elif item.slice_id in removed:
+            reason = item.reason.removesuffix(KEPT) + f" run_lanes --recover removed its worktree. {where}"
+            changed[item.slice_id] = replace(item, reason=reason, worktrees=())
+    closures: list[RecordClosure] = []
+    for closure in plan.closures:
+        record = records.get(closure.attempt_id)
+        resolution = changed.get(record.slice_id) if record is not None else None
+        if record is not None and resolution is None and record.slice_id in removed:
+            # A record whose slice reconcile left alone, such as one the queue already records failed.
+            where = _kept_at(records, record.slice_id)
+            closures.append(replace(closure, reason=f"{closure.reason} {RECOVERED_BY} removed its worktree. {where}"))
+            continue
+        if record is None or resolution is None:
+            closures.append(closure)
+            continue
+        child = f"Child lane {record.child_id} of attempt {record.parent_attempt_id}; its slice: " if record.is_child else ""
+        closures.append(RecordClosure(closure.attempt_id, resolution.queue_status, child + _coded(resolution)))
+    slices = tuple(changed.get(item.slice_id, item) for item in plan.slices)
+    return ReconcilePlan(slices=slices, closures=tuple(closures), unreadable=plan.unreadable)
 
 
 def plan_report(plan: ReconcilePlan) -> dict[str, Any]:
@@ -789,6 +910,126 @@ def read_records(lane_root: Path) -> list[LoadedAttempt]:
     return loaded
 
 
+@dataclass(frozen=True)
+class RunMarker:
+    """The run whose open attempts a lane root holds now: its id, its process and when it started.
+
+    ``run_lanes`` writes it as a run starts and removes it as the run ends, so a marker whose
+    process is gone was left by a run that was killed. ``operator_status`` reads it to tell the
+    lanes of a run in progress from attempts an earlier run left unreconciled, without taking the
+    run lock, which would make a run starting just then refuse.
+    """
+
+    run_id: str
+    pid: int
+    started_at: str
+    # When the process started, as the system reports it (process_start). A process with the
+    # marker's pid but another start time is a different one the system gave the pid to later.
+    # None when the system wouldn't say, and then the pid alone decides.
+    process_start: Optional[str] = None
+
+
+def marker_live(marker: RunMarker, exists: bool, start: Optional[str]) -> bool:
+    """Whether the marker's run still lives, from whether its pid names a process and when that one started.
+
+    A pid reused by another process has another start time, so it reads as dead. When either start
+    time is unknown, the pid alone decides, the cautious answer for a recovery that must not run
+    beside a live run.
+    """
+    if not exists:
+        return False
+    return marker.process_start is None or start is None or start == marker.process_start
+
+
+def run_marker_path(lane_root: Path) -> Path:
+    return lane_root / RUN_MARKER
+
+
+def write_run_marker(lane_root: Path, marker: RunMarker) -> None:
+    lane_workspace.make_private_dirs(lane_root)
+    fields = {"run_id": marker.run_id, "pid": marker.pid, "started_at": marker.started_at, "process_start": marker.process_start}
+    _write_durably(run_marker_path(lane_root), json.dumps(fields, sort_keys=True) + "\n", ".run.")
+
+
+def read_run_marker(lane_root: Path) -> Optional[RunMarker]:
+    """The lane root's run marker, or None when it has none or it can't be read as one."""
+    try:
+        data = json.loads(run_marker_path(lane_root).read_text(encoding="utf-8"))
+        marker = RunMarker(data["run_id"], data["pid"], data["started_at"], data.get("process_start"))
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    valid = isinstance(marker.run_id, str) and isinstance(marker.started_at, str)
+    valid = valid and (marker.process_start is None or isinstance(marker.process_start, str))
+    return marker if valid and type(marker.pid) is int else None
+
+
+def process_alive(pid: int) -> bool:
+    """Whether a process *pid* exists. Signal 0 sends nothing; 0 and below would name a process group, so they're no process."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists, under another user
+    return True
+
+
+def proc_start(stat: str) -> Optional[str]:
+    """The start time in ``/proc/<pid>/stat``: field 22, clock ticks since boot, which no clock step moves."""
+    fields = stat.rpartition(")")[2].split()  # the command name, in parentheses, may hold spaces
+    return f"proc:{fields[19]}" if len(fields) > 19 and fields[19].isdigit() else None
+
+
+def process_start(pid: int) -> Optional[str]:
+    """When process *pid* started, as text that tells one process from a later one with its pid; None when unknown.
+
+    On Linux it is ``/proc/<pid>/stat``'s start time in clock ticks since boot, which a step of the
+    wall clock doesn't move. Elsewhere, macOS included, it is ``ps -o lstart=`` in the C locale and
+    UTC, from the system's own ``ps``, never one earlier on ``PATH``.
+    """
+    if pid <= 0:
+        return None
+    try:
+        return proc_start(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        pass  # no /proc, or no such process
+    ps = next((candidate for candidate in SYSTEM_PS if os.access(candidate, os.X_OK)), None)
+    if ps is None:
+        return None
+    try:
+        shown = subprocess.run(
+            [ps, "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"},
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    start = " ".join(shown.stdout.split())
+    return start if shown.returncode == 0 and start else None
+
+
+def run_alive(marker: RunMarker) -> bool:
+    """Whether the marker's run still lives: its pid names a process, and the one that started when the run did."""
+    exists = process_alive(marker.pid)
+    return marker_live(marker, exists, process_start(marker.pid) if exists and marker.process_start else None)
+
+
+def remove_run_marker(lane_root: Path, run_id: str) -> None:
+    """Remove the run marker if it is *run_id*'s. A failure is a warning: a marker left behind names a process that is gone."""
+    marker = read_run_marker(lane_root)
+    if marker is None or marker.run_id != run_id:
+        return
+    try:
+        run_marker_path(lane_root).unlink()
+    except OSError as error:
+        print(f"warning: couldn't remove the run marker in the lane root: {error}", file=sys.stderr)
+
+
 def open_slice_ids(attempts: Sequence[LoadedAttempt]) -> frozenset[str]:
     """The slices of the open records: those that may be ``in_progress`` beside each other."""
     return frozenset(item.slice_id for item in attempts if isinstance(item, AttemptRecord) and item.is_open)
@@ -886,6 +1127,159 @@ def reconcile(repo_root: Path, queue_path: Path, lane_root: Path, environ: Mappi
     plan = decide_reconcile(queue_data, gather_facts(repo_root, records, environ), unreadable)
     apply_plan(plan, queue_data, queue_path, lane_root, records, now)
     return plan
+
+
+class RecoverRefused(Exception):
+    """``run_lanes --recover`` won't run: the run it would recover still lives."""
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """What ``recover`` decided: the plan, the open records by attempt id with the checkpoints it made, and more.
+
+    ``stopped`` are the attempts whose leftover runner it stopped, or with ``applied`` false would
+    stop. In a dry run a checkpoint's commit is the lane branch's head, and ``uncommitted`` names
+    the attempts whose worktree holds changes a real run would commit on top.
+    """
+
+    plan: ReconcilePlan
+    records: dict[str, AttemptRecord]
+    marker: Optional[RunMarker]
+    applied: bool
+    stopped: tuple[str, ...] = ()
+    uncommitted: tuple[str, ...] = ()
+
+
+def to_preserve(plan: ReconcilePlan, records: Sequence[AttemptRecord]) -> list[AttemptRecord]:
+    """The open records whose work recovery keeps at a checkpoint, and whose lanes it then removes.
+
+    All but a landed slice's own record and its children judged ``done``: their worktrees go as
+    reconcile removes them, once the judged head is on the branch. A landed slice's child that
+    wasn't done is kept and removed as any other.
+    """
+    landed = {item.slice_id for item in plan.slices if item.queue_status == "done"}
+
+    def reconciled(record: AttemptRecord) -> bool:
+        if record.slice_id not in landed:
+            return False
+        return not record.is_child or (record.judgement is not None and record.judgement.queue_status == "done")
+
+    return [record for record in records if record.is_open and not reconciled(record)]
+
+
+def recovered_leftovers(records: Sequence[LoadedAttempt]) -> list[AttemptRecord]:
+    """Closed records a recovery closed. The caller removes any whose worktree or branch is still there: a recovery stopped short."""
+    return [
+        record
+        for record in records
+        if isinstance(record, AttemptRecord) and record.closure is not None and RECOVERED_BY in record.closure.reason
+    ]
+
+
+def runner_live(runner: Runner, exists: bool, start: Optional[str]) -> bool:
+    """Whether a recorded runner still runs, by the same rule as ``marker_live``."""
+    return marker_live(RunMarker("", runner.pid, "", runner.process_start), exists, start)
+
+
+def live_runners(records: Sequence[AttemptRecord]) -> list[AttemptRecord]:
+    """The open records whose recorded runner's process group still runs: a killed controller leaves its runners."""
+    live = []
+    for record in records:
+        if record.is_open and record.runner is not None:
+            exists = process_alive(record.runner.pid)
+            start = process_start(record.runner.pid) if exists and record.runner.process_start else None
+            if runner_live(record.runner, exists, start):
+                live.append(record)
+    return live
+
+
+def stop_runner(runner: Runner, grace_seconds: float, *, clock: Callable[[], float] = time.monotonic) -> None:
+    """Stop the process group a recorded runner leads: ``SIGTERM``, then ``SIGKILL`` once *grace_seconds* pass."""
+    lane_workspace.signal_group(runner.pid, signal.SIGTERM)
+    deadline = clock() + grace_seconds
+    while clock() < deadline and lane_workspace.group_alive(runner.pid):
+        time.sleep(lane_workspace.GROUP_POLL_SECONDS)
+    lane_workspace.signal_group(runner.pid, signal.SIGKILL)
+
+
+def checkpoint_message(record: AttemptRecord) -> str:
+    who = (
+        f"child lane {record.child_id} of attempt {record.parent_attempt_id}"
+        if record.is_child
+        else f"attempt {record.attempt_id}"
+    )
+    return f"Boundroom checkpoint: what {who} of slice {record.slice_id} left uncommitted when its run stopped"
+
+
+def recover(
+    repo_root: Path, queue_path: Path, lane_root: Path, environ: Mapping[str, str], *, now: datetime, apply: bool = True
+) -> Recovery:
+    """Recover what a stopped run left: reconcile, keeping work at checkpoints and putting slices back in the queue.
+
+    It refuses while the run marker names a run that still lives. A runner the killed controller
+    left running is stopped first, so nothing writes into a lane after its checkpoint. Then each
+    open attempt, but a landed slice's (``to_preserve``), gets its work kept at
+    ``refs/boundroom/checkpoints/<run_id>/<slice_id>``: the lane branch's commits, plus any change
+    left uncommitted, committed from a temporary index without touching the worktree. Every ref is
+    checked before any is written, and a ref is only created, or moved from the commit its own
+    record names. The record is rewritten with that ``checkpoint``, still open. Then reconcile's
+    plan, turned by ``decide_recover``, is applied as reconcile applies its own: queue first, then
+    records. The caller removes the worktrees afterwards, and on a later run removes what a
+    recovery stopped short of (``recovered_leftovers``). A crash before the records close leaves
+    them open, and running it again makes the same checkpoints. Without *apply*, nothing is
+    written, no runner is stopped and no checkpoint is made.
+
+    The caller holds ``runner_profile.run_lock``.
+    """
+    marker = read_run_marker(lane_root)
+    if marker is not None and run_alive(marker):
+        raise RecoverRefused(f"run {marker.run_id} (pid {marker.pid}) still runs; only a run that stopped can be recovered")
+    loaded = read_records(lane_root)
+    queue_data = load_queue_to_reconcile(queue_path)
+    open_records = [item for item in loaded if isinstance(item, AttemptRecord) and item.is_open]
+    unreadable = [item for item in loaded if isinstance(item, UnreadableAttempt)]
+    leftover = live_runners(open_records)
+    if apply:
+        for record in leftover:
+            assert record.runner is not None
+            stop_runner(record.runner, DEFAULT_STOP_GRACE_SECONDS)
+    plan = decide_reconcile(queue_data, gather_facts(repo_root, open_records, environ), unreadable)
+    preserved = to_preserve(plan, open_records)
+    refs: dict[str, str] = {}
+    for record in preserved:
+        try:
+            ref = record_checkpoint_ref(record)
+        except AttemptRecordError as error:
+            raise RecoverRefused(f"attempt {record.attempt_id} can't be given a checkpoint ref: {error}") from error
+        if ref in refs.values():
+            raise RecoverRefused(f"two attempts would share checkpoint ref {ref}; recover them by hand")
+        refs[record.attempt_id] = ref
+    by_id = {record.attempt_id: record for record in open_records}
+    uncommitted: list[str] = []
+    for record in preserved:
+        if apply:
+            commit = lane_workspace.preserve(
+                repo_root, record.worktree, record.branch, record.base_sha, environ, checkpoint_message(record)
+            )
+            if commit is None:
+                continue  # neither a commit nor a change to keep
+            previous = record.checkpoint.commit if record.checkpoint is not None else None
+            lane_workspace.set_ref(repo_root, refs[record.attempt_id], commit, environ, previous=previous)
+            by_id[record.attempt_id] = checkpointed(record, Checkpoint(refs[record.attempt_id], commit))
+            write_record(lane_root, by_id[record.attempt_id])
+            continue
+        # What a dry run can say without writing an object: the branch's head, and whether more is uncommitted.
+        head, dirty = lane_workspace.work_head(repo_root, record.worktree, record.branch, environ)
+        if dirty:
+            uncommitted.append(record.attempt_id)
+        if head is not None and (head != record.base_sha or dirty):
+            by_id[record.attempt_id] = checkpointed(record, Checkpoint(refs[record.attempt_id], head))
+    decided = decide_recover(plan, by_id, {record.slice_id for record in preserved})
+    if apply:
+        apply_plan(decided, queue_data, queue_path, lane_root, list(by_id.values()), now)
+        if marker is not None:
+            remove_run_marker(lane_root, marker.run_id)  # its run is over, and its attempts are now closed
+    return Recovery(decided, by_id, marker, apply, tuple(item.attempt_id for item in leftover), tuple(uncommitted))
 
 
 def check_start(queue_data: dict, lane_root: Path) -> Optional[Refusal]:

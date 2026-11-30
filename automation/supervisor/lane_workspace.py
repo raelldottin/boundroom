@@ -491,3 +491,136 @@ def retain_or_remove(
     _git(repo_root, environ, "worktree", "remove", str(path))
     _git(repo_root, environ, "branch", "-D", workspace.branch)
     return LaneEnd(removed=True, path=path, branch=workspace.branch)
+
+
+# ---------------------------------------------------------------------------
+# Recovery: keep a stopped attempt's work at a checkpoint, then remove its lane (RA-LANE-009)
+# ---------------------------------------------------------------------------
+
+# Who a checkpoint commit names when the repository names no one: the supervisor, never a person.
+CHECKPOINT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Boundroom recovery",
+    "GIT_AUTHOR_EMAIL": "boundroom-recovery@localhost",
+    "GIT_COMMITTER_NAME": "Boundroom recovery",
+    "GIT_COMMITTER_EMAIL": "boundroom-recovery@localhost",
+}
+
+
+def group_alive(pid: int) -> bool:
+    """Whether the process group *pid* leads has a member left."""
+    return _group_alive(pid)
+
+
+def branch_head(repo_root: Path, branch: str, environ: Mapping[str, str]) -> Optional[str]:
+    """The commit lane branch *branch* is at, or None when it doesn't exist."""
+    result = _run_git(repo_root, environ, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _worktree_tree(worktree: Path, head: str, environ: Mapping[str, str]) -> str:
+    """The tree of *head* with what *worktree* left uncommitted, written from a temporary index.
+
+    The temporary index starts as a copy of the worktree's own, so ``git add`` rehashes only what
+    changed; the worktree, its index and its branch are untouched. Files Git ignores aren't in it.
+    """
+    with tempfile.TemporaryDirectory(prefix="boundroom-checkpoint-") as scratch:
+        index = Path(scratch) / "index"
+        own = Path(_git(worktree, environ, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        env = dict(environ) | {"GIT_INDEX_FILE": str(index)}
+        if own.is_file():
+            index.write_bytes(own.read_bytes())
+        else:
+            _git(worktree, env, "read-tree", head)
+        _git(worktree, env, "add", "--all", "--", ".")
+        return _git(worktree, env, "write-tree")
+
+
+def _commit(worktree: Path, environ: Mapping[str, str], tree: str, parents: Sequence[str], message: str) -> str:
+    """A commit of *tree* on *parents*, unsigned, naming the repository's identity or else the supervisor's."""
+    named = all(
+        _run_git(worktree, environ, "var", ident).returncode == 0 for ident in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")
+    )
+    env = dict(environ) if named else dict(environ) | CHECKPOINT_IDENTITY
+    arguments = [argument for parent in parents for argument in ("-p", parent)]
+    return _git(worktree, env, "commit-tree", "--no-gpg-sign", tree, *arguments, "-m", message)
+
+
+def preserve(
+    repo_root: Path, worktree: Path, branch: str, base_sha: str, environ: Mapping[str, str], message: str
+) -> Optional[str]:
+    """The commit that keeps a stopped attempt's work, or None when it has none to keep.
+
+    That is the worktree's head with what it left uncommitted committed on top, and, when the lane
+    branch's head isn't already in it (a worktree left on a detached head), the branch's head as a
+    second parent, so the commit holds both. With no worktree, the branch's head alone. None when
+    that is still *base_sha*, or when neither the worktree nor the branch exists.
+    """
+    tip = branch_head(repo_root, branch, environ)
+    if not worktree.is_dir():
+        return None if tip is None or tip == base_sha else tip
+    head = _git(worktree, environ, "rev-parse", "--verify", "HEAD^{commit}")
+    tree = _worktree_tree(worktree, head, environ)
+    unchanged = tree == _git(worktree, environ, "rev-parse", f"{head}^{{tree}}")
+    behind = tip is not None and tip != head and not is_ancestor(repo_root, tip, head, environ)
+    if unchanged and not behind:
+        return None if head == base_sha else head
+    return _commit(worktree, environ, tree, [head, *([tip] if behind and tip else [])], message)
+
+
+def work_head(repo_root: Path, worktree: Path, branch: str, environ: Mapping[str, str]) -> tuple[Optional[str], bool]:
+    """For a dry run, read without writing: the lane branch's head, and whether its worktree holds uncommitted changes."""
+    dirty = worktree.is_dir() and bool(
+        _git(worktree, environ, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
+    )
+    return branch_head(repo_root, branch, environ), dirty
+
+
+def set_ref(repo_root: Path, ref: str, commit: str, environ: Mapping[str, str], *, previous: Optional[str] = None) -> None:
+    """Point *ref* at *commit*: create it, or move it from *previous*, the commit its own record named.
+
+    A ref that already names another commit is refused, so one attempt's checkpoint never
+    replaces another's. One that already names *commit* is left, as when a recovery runs again.
+    """
+    if _run_git(repo_root, environ, "check-ref-format", ref).returncode != 0:
+        raise LaneRefused(f"{ref!r} is not a valid ref name")
+    check_full_sha(commit, "checkpoint commit")
+    # --no-deref: a symbolic ref a runner planted at that name is replaced, never followed to the branch it names.
+    if _run_git(repo_root, environ, "update-ref", "--no-deref", ref, commit, previous or "").returncode == 0:
+        return
+    existing = _run_git(repo_root, environ, "rev-parse", "--verify", "--quiet", ref).stdout.strip()
+    if existing != commit:
+        raise LaneRefused(f"refusing to point {ref} at {commit}: it names {existing or 'nothing it can read'}")
+
+
+def remove_preserved(repo_root: Path, workspace: LaneWorkspace, environ: Mapping[str, str], *, kept_at: Optional[str]) -> LaneEnd:
+    """Remove a stopped attempt's worktree and branch, once commit *kept_at* holds its work.
+
+    It refuses unless the worktree is directly under the lane root and the branch is the lane's
+    own; unless *kept_at* contains the branch's head, when the branch has commits beyond its base;
+    and unless the worktree, its uncommitted changes included, is still exactly *kept_at*'s tree,
+    so nothing written after the checkpoint is lost. With no *kept_at*, the worktree must hold
+    nothing uncommitted. The worktree is removed with ``--force``; files Git ignores go with it.
+    A directory Git doesn't list as a worktree is left, and the result says so (``removed`` false).
+    """
+    root, listed = _root_and_worktrees(repo_root, environ)
+    path = Path(os.path.normpath(workspace.path))
+    if path.resolve() != path or path.parent != root:
+        raise LaneRefused(f"refusing to remove {workspace.path}: it is not a lane worktree directly under {root}")
+    if workspace.branch != lane_branch(workspace.slice_id, workspace.attempt_id):
+        raise LaneRefused(f"refusing to delete branch {workspace.branch!r}: it is not this lane's branch")
+    head = branch_head(repo_root, workspace.branch, environ)
+    if head is not None and head != workspace.base_sha:
+        if kept_at is None or not is_ancestor(repo_root, head, kept_at, environ):
+            raise LaneRefused(f"refusing to remove {path}: no checkpoint holds {workspace.branch}'s head {head}")
+    listed_here = any(listed_path == path for listed_path, _, _ in listed)
+    if listed_here:
+        current = _git(path, environ, "rev-parse", "--verify", "HEAD^{commit}")
+        tree = _worktree_tree(path, current, environ)
+        expected = _git(repo_root, environ, "rev-parse", f"{kept_at or current}^{{tree}}")
+        if tree != expected:
+            what = "it changed after its checkpoint" if kept_at else "it holds uncommitted changes no checkpoint keeps"
+            raise LaneRefused(f"refusing to remove {path}: {what}")
+        _git(repo_root, environ, "worktree", "remove", "--force", str(path))
+    if head is not None:
+        _git(repo_root, environ, "branch", "-D", workspace.branch)
+    return LaneEnd(removed=listed_here or not path.exists(), path=path, branch=workspace.branch)

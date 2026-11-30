@@ -151,11 +151,11 @@ def options(parser) -> set[str]:
 
 
 def test_run_lanes_takes_every_run_next_flag_and_the_lane_flags():
-    assert options(run_lanes.build_parser()) == options(run_next.build_parser()) | {"--max-lanes", "--reconcile"}
+    assert options(run_lanes.build_parser()) == options(run_next.build_parser()) | {"--max-lanes", "--reconcile", "--recover"}
 
 
 def test_run_nexts_command_line_is_unchanged():
-    assert not {"--max-lanes", "--reconcile"} & options(run_next.build_parser())
+    assert not {"--max-lanes", "--reconcile", "--recover"} & options(run_next.build_parser())
     defaults = run_lanes.parse_args([])
     assert defaults.max_lanes is None and defaults.reconcile is False
 

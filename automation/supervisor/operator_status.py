@@ -16,8 +16,16 @@ itself before it runs, so run it with ``PYTHONDONTWRITEBYTECODE=1`` to leave no 
 at all. It selects with the supervisor's own functions
 (``policy.select_next_slice`` and ``policy.blocked_slice_reports``, as ``run_next.py --dry-run
 --include-blocked`` does), and projects a board with ``kanban_projection``. Its only
-subprocesses are the read-only ``git`` calls in ``policy.git_head`` and ``policy.git_dirty_paths``.
-It never starts or advances a slice.
+subprocesses are the read-only ``git`` calls in ``policy.git_head`` and ``policy.git_dirty_paths``,
+and ``git rev-parse --git-common-dir`` and ``git worktree list`` to place the lane root. It never
+starts or advances a slice.
+
+Its ``lanes`` block (SPEC-014 RA-LANE-009, JSON queue only) lists the lanes of a ``run_lanes`` run
+in progress with their worktrees, the attempts a stopped run left unreconciled, and the slices a
+lane in flight holds back. It reads the lane root's attempt records and the run marker
+``run_lanes`` keeps there, and asks whether the marker's process is alive with signal 0, which
+sends nothing. It takes no lock, so a run starting meanwhile is never refused. A lane root that
+can't be placed is reported in the block; one that doesn't exist yet has nothing to list.
 
 Its ``telemetry`` block says what telemetry a run started now would use (SPEC-006 RA-TEL-013):
 the mode, the destination's kind, capture and runner levels, the offline switch, the operator's
@@ -41,8 +49,9 @@ if __name__ == "__main__":
 import argparse
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -51,6 +60,9 @@ if str(REPO_ROOT) not in sys.path:
 from automation.supervisor import (
     egress,
     kanban_projection,
+    lane_admission,
+    lane_recovery,
+    lane_workspace,
     local_board,
     policy,
     run_next,
@@ -150,14 +162,19 @@ def load_work(
     overlay: Optional[Path],
     reader: _Reader,
     refusals: list[dict[str, str]],
+    lane_slice_ids: Collection[str] = (),
 ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
-    """Where slices come from, and the queue document run_next would select from."""
+    """Where slices come from, and the queue document run_next would select from.
+
+    *lane_slice_ids* are the slices of open lane attempts, which the JSON queue may hold
+    ``in_progress`` beside each other while a run of several lanes is in progress (SPEC-014).
+    """
     if board_dir is None or overlay is None:
         path = repo_root / queue
         mode: dict[str, Any] = {"kind": "queue", "queue": reader.display(path)}
         reader.read(path)
         try:
-            return mode, policy.load_queue(path)
+            return mode, policy.load_queue(path, lane_slice_ids=lane_slice_ids)
         except (ValueError, policy.ConfigError) as error:  # load_queue reports an invalid queue as ValueError
             refusals.append(_refusal("queue_unreadable", str(error)))
             return mode, None
@@ -225,6 +242,146 @@ def telemetry_status(
     }
 
 
+@dataclass(frozen=True)
+class LaneFacts:
+    """What the lane root holds (SPEC-014 RA-LANE-009), read without a write, a lock or a Git change."""
+
+    lane_root: Optional[Path] = None
+    error: Optional[str] = None  # why the lane root couldn't be placed or read
+    records: tuple[lane_recovery.LoadedAttempt, ...] = ()
+    marker: Optional[lane_recovery.RunMarker] = None
+    run_alive: bool = False  # the marker's process is alive
+    existing: frozenset[Path] = frozenset()  # the open attempts' worktrees that exist
+
+
+def read_lanes(repo_root: Path, environ: Mapping[str, str]) -> LaneFacts:
+    """The lane root's attempt records and run marker. Missing is normal: a repository whose lanes never ran has none.
+
+    It places the lane root as ``run_lanes`` does, with read-only ``git rev-parse`` and ``git
+    worktree list``, and reads files. It takes no lock, so a run starting meanwhile isn't refused.
+    """
+    try:
+        root = lane_workspace.lane_root(repo_root, environ)
+    except lane_workspace.LaneWorkspaceError as error:
+        return LaneFacts(error=str(error))
+    try:
+        # Newer Pythons read a directory they can't search as missing, which would list nothing silently.
+        for directory in (root, lane_recovery.attempts_dir(root)):
+            if directory.is_dir() and not os.access(directory, os.R_OK | os.X_OK):
+                return LaneFacts(root, f"cannot read {directory}: permission denied")
+        records = tuple(lane_recovery.read_records(root))
+        marker = lane_recovery.read_run_marker(root)
+        existing = frozenset(
+            item.worktree
+            for item in records
+            if isinstance(item, lane_recovery.AttemptRecord) and item.is_open and item.worktree.is_dir()
+        )
+    except OSError as error:  # a lane root this user can't search
+        return LaneFacts(root, f"cannot read the lane root: {error.strerror or error}")
+    # The marker's pid must name a live process that started when the run did: a reused pid reads as dead.
+    return LaneFacts(root, None, records, marker, marker is not None and lane_recovery.run_alive(marker), existing)
+
+
+def attempt_stage(record: lane_recovery.AttemptRecord) -> str:
+    """How far an open attempt got, by its record: started, judged, integrating, landed or integration_refused."""
+    if record.judgement is None:
+        return "started"
+    if record.integration is None:
+        return "judged"
+    if record.integration.outcome is None:
+        return "integrating"
+    return "landed" if record.integration.outcome is lane_recovery.IntegrationOutcome.LANDED else "integration_refused"
+
+
+# What the summary says when a run stopped and left attempts (``next_step`` is ``recover``).
+RECOVER_HINT = (
+    "the run that left them stopped: run 'run_lanes --recover' to keep each lane's work at a checkpoint ref "
+    "and put its slice back in the queue, then 'run_lanes' to continue"
+)
+# The holds a lane in flight causes. A slice waiting only for a free lane or the run's budget isn't held by a lane.
+LANE_HOLDS = frozenset({"overlap", "held", "exclusive"})
+
+
+def lane_status(facts: LaneFacts, queue_data: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """The ``lanes`` block, from the lane root's facts and the queue. Pure: it reads nothing itself.
+
+    - ``running``: the open attempts of the run in progress, the one whose marker names a live process.
+    - ``in_flight``: how many lanes of each kind the run in progress has running now: its slice
+      lanes, and its child lanes not yet judged. ``boundroom.lanes.active`` counts a child until
+      its verdict, so a child that failed before it was judged still counts here.
+    - ``unreconciled``: every other open attempt, such as one a killed run left; ``run_lanes
+      --recover`` keeps their work and puts their slices back in the queue, ``run_lanes
+      --reconcile`` resolves them as failed, and ``run_lanes`` refuses to start until one has.
+    - ``held``: eligible slices a lane in flight holds back, with the reason ``lane_admission``
+      gives and the slice that holds each.
+    - ``next_step``: ``recover`` when a run stopped and left attempts, ``none`` otherwise.
+
+    A child lane's attempt is listed under its parent's. Paths are the worktrees' own.
+    """
+    open_records = [item for item in facts.records if isinstance(item, lane_recovery.AttemptRecord) and item.is_open]
+    parents = {record.attempt_id for record in open_records if not record.is_child}
+    live = facts.marker.run_id if facts.marker is not None and facts.run_alive else None
+
+    def attempt(record: lane_recovery.AttemptRecord) -> dict[str, Any]:
+        shown: dict[str, Any] = {"slice_id": record.slice_id}
+        if record.is_child:
+            shown |= {"child_id": record.child_id, "parent_attempt_id": record.parent_attempt_id}
+        shown |= {
+            "attempt_id": record.attempt_id,
+            "stage": attempt_stage(record),
+            "started_at": record.started_at,
+            "worktree": str(record.worktree),
+            "worktree_exists": record.worktree in facts.existing,
+            "branch": record.branch,
+        }
+        if not record.is_child:
+            shown["children"] = [attempt(child) for child in open_records if child.parent_attempt_id == record.attempt_id]
+        return shown
+
+    # A child whose parent's record is closed or unreadable is listed on its own.
+    listed = [record for record in open_records if not record.is_child or record.parent_attempt_id not in parents]
+    held = []
+    # Only lanes hold slices back: with no open lane attempt, an in_progress slice is run_next's, and
+    # the refusals already say so.
+    if queue_data is not None and parents:
+        # Holds a lane causes don't depend on the ceiling or the budget, so any valid limits do.
+        admission = lane_admission.admit(queue_data, [], lane_admission.Limits(ceiling=1, budget=0))
+        held = [
+            {"slice_id": hold.slice_id, "reason": hold.reason, "held_by": hold.held_by}
+            for hold in admission.held
+            if hold.reason in LANE_HOLDS
+        ]
+    live_records = [record for record in open_records if record.run_id == live]
+    unreconciled = [attempt(record) for record in listed if record.run_id != live]
+    return {
+        "lane_root": None if facts.lane_root is None else str(facts.lane_root),
+        "error": facts.error,
+        "run": None
+        if facts.marker is None
+        else {
+            "run_id": facts.marker.run_id,
+            "pid": facts.marker.pid,
+            "started_at": facts.marker.started_at,
+            "process_start": facts.marker.process_start,
+            "in_progress": facts.run_alive,
+        },
+        "in_flight": {
+            "slice": sum(1 for record in live_records if not record.is_child),
+            # A child's record stays open until its parent's slice is recorded: it runs until it is judged.
+            "child": sum(1 for record in live_records if record.is_child and record.judgement is None),
+        },
+        "running": [attempt(record) for record in listed if record.run_id == live],
+        "unreconciled": unreconciled,
+        "next_step": "recover" if unreconciled and live is None else "none",
+        "unreadable_records": [
+            {"path": str(item.path), "error": item.error}
+            for item in facts.records
+            if isinstance(item, lane_recovery.UnreadableAttempt)
+        ],
+        "held": held,
+    }
+
+
 def collect(
     repo_root: Path,
     queue: str = DEFAULT_QUEUE,
@@ -236,9 +393,13 @@ def collect(
     """The operator status document. Reads files and runs read-only git; writes nothing."""
     reader = _Reader(repo_root)
     refusals: list[dict[str, str]] = []
+    environ = os.environ if environ is None else environ
     version = read_version(repo_root, reader)
     sync_pin = read_sync_pin(repo_root, reader)
-    mode, queue_data = load_work(repo_root, queue, board_dir, overlay, reader, refusals)
+    # Lanes work with the JSON queue only (SPEC-014), so a board has none to list.
+    lanes = read_lanes(repo_root, environ) if board_dir is None or overlay is None else None
+    lane_slices = () if lanes is None else lane_recovery.open_slice_ids(lanes.records)
+    mode, queue_data = load_work(repo_root, queue, board_dir, overlay, reader, refusals, lane_slices)
 
     head: Optional[str] = None
     dirty: Optional[list[str]] = None
@@ -307,7 +468,8 @@ def collect(
         "blocked_slices": blocked,
         "waiting_on_dependencies": waiting,
         "refusals": refusals,
-        "telemetry": telemetry_status(queue_data, os.environ if environ is None else environ, operator_file),
+        "lanes": None if lanes is None else lane_status(lanes, queue_data),
+        "telemetry": telemetry_status(queue_data, environ, operator_file),
         "provenance": {
             "repo_root": str(repo_root),
             "git_head": head,
@@ -367,6 +529,8 @@ def render_text(status: dict[str, Any]) -> str:
             lines.extend(f"  {safe(line)}" for line in rest)
     else:
         lines.append("run_next would refuse: nothing")
+    if status.get("lanes") is not None:  # none with a board, or in a document from before lanes
+        lines.extend(render_lanes(status["lanes"]))
     lines.append(render_telemetry(status["telemetry"]))
     provenance = status["provenance"]
     clean = provenance["worktree_clean"]
@@ -374,6 +538,42 @@ def render_text(status: dict[str, Any]) -> str:
     lines.append(f"provenance: HEAD {provenance['git_head'] or 'unknown'}, worktree {state}")
     lines.append("read: " + (", ".join(safe(path) for path in provenance["files_read"]) or "nothing"))
     return "\n".join(lines) + "\n"
+
+
+def render_lanes(block: dict[str, Any]) -> list[str]:
+    """The lanes block for a person: a line when there is nothing to say, a few more when there is."""
+    if block["error"]:
+        return [f"lanes: unknown ({safe(block['error'])})"]
+    run = block["run"]
+    if run is None or not run["in_progress"]:
+        lines = ["lanes: no run_lanes run in progress"]
+    else:
+        counts = block["in_flight"]
+        lines = [
+            f"lanes: run {safe(run['run_id'])} in progress (pid {run['pid']}), "
+            f"{counts['slice']} running now, {counts['child']} child lanes"
+        ]
+
+    def attempt(item: dict[str, Any], label: str, indent: str = "") -> None:
+        where = safe(item["worktree"]) + ("" if item["worktree_exists"] else " (missing)")
+        name = f"child {safe(item['child_id'])} of {safe(item['slice_id'])}" if "child_id" in item else safe(item["slice_id"])
+        lines.append(f"{indent}- {label}: {name}, attempt {safe(item['attempt_id'])}, {item['stage']}, worktree {where}")
+        for child in item.get("children", []):
+            attempt(child, label, indent + "  ")
+
+    for item in block["running"]:
+        attempt(item, "running")
+    for item in block["unreconciled"]:
+        attempt(item, "unreconciled")
+    for item in block["unreadable_records"]:
+        lines.append(f"- unreadable record: {safe(item['path'])}: {safe(item['error'])}")
+    if block["unreconciled"] or block["unreadable_records"]:
+        lines.append(
+            f"  {RECOVER_HINT if block['next_step'] == 'recover' else lane_recovery.RECONCILE_HINT + ' once no run is in progress'}"
+        )
+    for hold in block["held"]:
+        lines.append(f"- held: {safe(hold['slice_id'])} ({hold['reason']}, by {safe(hold['held_by'])})")
+    return lines
 
 
 def render_telemetry(block: dict[str, Any]) -> str:

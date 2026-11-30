@@ -35,6 +35,7 @@ TOP_LEVEL_KEYS = {
     "blocked_slices",
     "waiting_on_dependencies",
     "refusals",
+    "lanes",
     "telemetry",
     "provenance",
 }

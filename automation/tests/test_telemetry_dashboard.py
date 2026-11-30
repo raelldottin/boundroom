@@ -41,6 +41,8 @@ SELECTOR = re.compile(r"(boundroom_[a-z_]+)\{([^}]*)\}")
 MATCHER = re.compile(r'^([a-z_]+)(=~|!=|=)"([^"]*)"$')
 LAST_OVER = r"last_over_time\((boundroom_[a-z_]+\{[^}]*\})\[\$__(?:range|interval)\]\)"
 SUM = re.compile(r"^sum(?: by \(([a-z_, ]+)\) )?\(" + LAST_OVER + r"\)$")
+# The lane gauge holds each run's peak, so its panel takes the highest, not the sum.
+MAX = re.compile(r"^max by \(([a-z_, ]+)\) \(" + LAST_OVER + r"\)$")
 QUANTILE = re.compile(r"^histogram_quantile\((0\.\d+), (sum by \(le, [a-z_]+\) \(" + LAST_OVER + r"\))\)$")
 RATIO = re.compile(r"^(sum\(" + LAST_OVER + r"\)) / (sum\(" + LAST_OVER + r"\))$")
 
@@ -115,6 +117,16 @@ def summed(by: str | None, selector: str, series: list[Series]) -> Vector:
     return dict(groups)
 
 
+def maxed(by: str, selector: str, series: list[Series]) -> Vector:
+    """max by (...) (last_over_time(selector[...]))."""
+    keys = [key.strip() for key in by.split(",")]
+    groups: Vector = {}
+    for _, labels, value in selects(selector, series):
+        key = tuple((name, labels.get(name, "")) for name in keys)
+        groups[key] = max(groups.get(key, value), value)
+    return groups
+
+
 def quantile(q: float, buckets: Vector) -> dict[tuple[tuple[str, str], ...], float]:
     """Prometheus' histogram_quantile: linear interpolation inside the bucket that holds the rank."""
     by_group: dict[tuple[tuple[str, str], ...], list[tuple[float, float]]] = defaultdict(list)
@@ -144,6 +156,8 @@ def quantile(q: float, buckets: Vector) -> dict[tuple[tuple[str, str], ...], flo
 def evaluate(expr: str, series: list[Series]) -> dict[Any, float]:
     if match := SUM.fullmatch(expr):
         return summed(match.group(1), match.group(2), series)
+    if match := MAX.fullmatch(expr):
+        return maxed(match.group(1), match.group(2), series)
     if match := QUANTILE.fullmatch(expr):
         inner = SUM.fullmatch(match.group(2))
         assert inner
@@ -211,6 +225,18 @@ class TestTheDashboard:
         sessions = [session for run in runs for session in run.sessions]
         average = sum(seconds for _, _, seconds in sessions) / len(sessions)
         assert evaluate(by_title["Average session"], series) == {(): pytest.approx(average)}
+        peaks: dict[str, int] = {}
+        for run in runs:
+            for kind, count in run.peaks.items():
+                peaks[kind] = max(peaks.get(kind, 0), count)
+        assert evaluate(by_title["Most lanes at once"], series) == {(("kind", kind),): float(n) for kind, n in peaks.items()}
+        running: dict[str, int] = {}
+        for run in runs:
+            for kind, count in run.active.items():
+                running[kind] = running.get(kind, 0) + count
+        assert evaluate(by_title["Lanes running"], series) == {(("kind", kind),): float(n) for kind, n in running.items()}
+        admitted = sum(run.admissions.get("admitted", 0) for run in runs)
+        assert evaluate(by_title["Lane admission"], series)[(("result", "admitted"),)] == float(admitted)
 
 
 class TestTheSample:
