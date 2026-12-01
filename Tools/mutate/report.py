@@ -56,6 +56,7 @@ class Outcome:
     tests: int = 0
     duration: float = 0.0
     timeout: float | None = None
+    rerun: bool = False  # timed out on a machine that had slowed down, and ran again with a longer limit
 
 
 # What a baseline entry records for each module.
@@ -231,6 +232,7 @@ def module_report(
                 "tests": outcome.tests,
                 "duration": round(outcome.duration, 3),
                 "timeout": outcome.timeout,
+                "rerun": outcome.rerun,
             }
             for outcome in outcomes
         ],

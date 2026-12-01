@@ -33,7 +33,6 @@ from .runner import (
     PathGuard,
     copy_project,
     make_path_guard,
-    run_tests,
     tail,
     write_mutant,
 )
@@ -112,15 +111,32 @@ def _modules(args: argparse.Namespace, root: Path, baseline: dict[str, Any]) -> 
     return modules
 
 
-def confirm_timeout(mutant_timeout: float, unmutated_seconds: float, timeout_factor: float) -> float:
-    """The limit for rerunning a mutant's tests without it, to confirm a kill.
+def mutant_timeout(min_timeout: float, timeout_factor: float, tests_seconds: float, unmutated_seconds: float | None) -> float:
+    """The limit for one run of a mutant's tests.
 
-    A mutant's run stops at its first failing test (``-x``), but the confirming rerun has to
-    run every selected test. Its limit is twice the mutant's, and at least twice the factor
-    times what the same selection took unmutated in this run, so a busy machine slows the
-    rerun without turning a kill into ``unreliable``.
+    ``timeout_factor`` times how long those tests take, and at least ``min_timeout``. How long
+    they take is the longer of their own time in the coverage run and the wall-clock time of the
+    whole selection's unmutated run, when there has been one: starting Python and collecting the
+    tests is part of every run, and on a busy machine it can be most of it.
     """
-    return round(max(2 * mutant_timeout, 2 * timeout_factor * unmutated_seconds), 1)
+    baseline = max(tests_seconds, unmutated_seconds or 0.0)
+    return round(max(min_timeout, timeout_factor * baseline), 1)
+
+
+# The selection check and the unmutated recheck run every selected test, where a mutant's run
+# stops at its first failure, so they get this many times a mutant's limit.
+CHECK_ROOM = 2
+
+
+def timeout_stands(limit: float, recheck_seconds: float) -> bool:
+    """Whether a mutant's timeout at ``limit`` counts, now that its tests pass unmutated in ``recheck_seconds``.
+
+    It counts while the tests alone use at most half the limit: a mutant that behaved like the
+    code it replaced would have finished with time to spare. Past that, the machine has slowed
+    down enough since the limit was set to explain the timeout, and a bit of timing noise
+    between runs is not enough to get there.
+    """
+    return 2 * recheck_seconds <= limit
 
 
 def order_tests(module: str, tests: set[str] | frozenset[str], durations: dict[str, float]) -> list[str]:
@@ -146,8 +162,11 @@ class Measurement:
         allowlist: list[dict[str, Any]],
         on_report: Callable[[dict[str, Any]], None],
         not_code: Sequence[str] = (),
+        run_tests: Callable[..., runner.RunResult] | None = None,
     ) -> None:
         self.args = args
+        # The one seam to pytest, so a test can stand in for a slow machine.
+        self.run_tests = run_tests or runner.run_tests
         self.root = root
         self.modules = modules
         self.allowlist = allowlist
@@ -281,9 +300,11 @@ class Measurement:
     def _lines(mutant: Mutant) -> set[int]:
         return {*range(mutant.line, mutant.end_line + 1), mutant.statement_line}
 
-    def _timeout(self, tests: list[str], mapping: CoverageMap) -> float:
-        baseline = sum(mapping.durations.get(test, 0.0) for test in tests)
-        return round(max(self.args.min_timeout, self.args.timeout_factor * baseline), 1)
+    def _timeout(self, tests: list[str], mapping: CoverageMap, unmutated_seconds: float | None = None) -> float:
+        if unmutated_seconds is None and tuple(tests) in self.selections:
+            unmutated_seconds = self.selections[tuple(tests)].duration
+        tests_seconds = sum(mapping.durations.get(test, 0.0) for test in tests)
+        return mutant_timeout(self.args.min_timeout, self.args.timeout_factor, tests_seconds, unmutated_seconds)
 
     def _check_selections(
         self, module: str, selections: list[list[str]], mapping: CoverageMap, copies: CopyPool, state: Path
@@ -303,10 +324,11 @@ class Measurement:
             copy = copies.get()
             try:
                 log = state / f"{copy.name}.unmutated.log"
-                result = run_tests(
+                result = self.run_tests(
                     copy,
                     list(tests),
-                    timeout=self._timeout(list(tests), mapping),
+                    # No unmutated run of these tests has been timed yet: give it the recheck's room.
+                    timeout=CHECK_ROOM * self._timeout(list(tests), mapping),
                     log=log,
                     guard=self._guard(),
                     pytest_args=self.args.pytest_args,
@@ -351,28 +373,38 @@ class Measurement:
         timeout = self._timeout(tests, mapping)
         copy = copies.get()
         unmutated_passes = None
+        rerun = False
         try:
             write_mutant(copy, module, mutated)
             log = state / f"{copy.name}.log"
-            result = run_tests(copy, tests, timeout=timeout, log=log, guard=self._guard(), pytest_args=self.args.pytest_args)
-            write_mutant(copy, module, source)
+            result = self.run_tests(copy, tests, timeout=timeout, log=log, guard=self._guard(), pytest_args=self.args.pytest_args)
             if result.timed_out or result.returncode != 0:
                 # Trust the kill only if the same tests pass without the mutant right now.
-                unmutated = self.selections[tuple(tests)].duration
-                again = run_tests(
+                write_mutant(copy, module, source)
+                again = self.run_tests(
                     copy,
                     tests,
-                    timeout=confirm_timeout(timeout, unmutated, self.args.timeout_factor),
+                    timeout=CHECK_ROOM * timeout,
                     log=log,
                     guard=self._guard(),
                     pytest_args=self.args.pytest_args,
                 )
                 unmutated_passes = not again.timed_out and again.returncode == 0
+                if result.timed_out and unmutated_passes and not timeout_stands(timeout, again.duration):
+                    # A timeout counts as a kill, so it has to come from the mutant, not from a
+                    # machine that slowed down after the limit was set: run the mutant again with
+                    # the limit the tests' time now gives.
+                    rerun = True
+                    timeout = max(timeout, self._timeout(tests, mapping, unmutated_seconds=again.duration))
+                    write_mutant(copy, module, mutated)
+                    result = self.run_tests(
+                        copy, tests, timeout=timeout, log=log, guard=self._guard(), pytest_args=self.args.pytest_args
+                    )
         finally:
             write_mutant(copy, module, source)
             copies.put(copy)
         status = report.outcome_status(result.returncode, result.timed_out, unmutated_passes)
-        return report.Outcome(mutant, status, tests=len(tests), duration=result.duration, timeout=timeout)
+        return report.Outcome(mutant, status, tests=len(tests), duration=result.duration, timeout=timeout, rerun=rerun)
 
     def _guard(self) -> PathGuard:
         assert self.guard is not None
