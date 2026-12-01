@@ -230,6 +230,6 @@ def meets(achieved: str, required: str) -> bool:
     """
     if not required:
         return True
-    if achieved not in PROOF_LADDER:
+    if not achieved or achieved not in PROOF_LADDER:  # "not achieved" first: an empty list isn't hashable
         return False
     return PROOF_LADDER[achieved] >= PROOF_LADDER.get(required, 0)

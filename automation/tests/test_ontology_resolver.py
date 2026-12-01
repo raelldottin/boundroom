@@ -276,6 +276,11 @@ class MeetsTest(unittest.TestCase):
             with self.subTest(achieved=achieved):
                 self.assertIs(False, resolver.meets(achieved, "doc-only"))
 
+    def test_an_empty_achieved_value_of_any_type_meets_nothing_required(self) -> None:
+        for achieved in ("", None, [], {}):
+            with self.subTest(achieved=achieved):
+                self.assertIs(False, resolver.meets(achieved, "doc-only"))  # ty: ignore[invalid-argument-type]
+
     def test_an_unknown_required_level_ranks_as_the_lowest(self) -> None:
         self.assertIs(True, resolver.meets("doc-only", "bogus"))
         self.assertIs(False, resolver.meets("bogus", "bogus"))

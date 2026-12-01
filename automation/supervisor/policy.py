@@ -64,31 +64,19 @@ class CompletionDecision:
     missing_proof_level: bool = False
 
 
-_PROOF_LEVELS: tuple[str, ...] = (
-    "doc-only",
-    "domain-tested",
-    "build-tested",
-    "running-app-smoke",
-    "flow-verified",
-    "screenshot-verified",
-    "device-verified",
-    "testflight-verified",
-)
-PROOF_LADDER = {level: rank for rank, level in enumerate(_PROOF_LEVELS)}
+# The proof ladder, each level's rank from 0 (doc-only). It comes from the vocabulary through the
+# generated automation/ontology/ladder.py, so it can't drift from terms.json.
+PROOF_LADDER = resolver.PROOF_LADDER
 
 
 def meets_proof_level(achieved: str, required: str) -> bool:
-    """Whether *achieved* is at or above *required* on ``PROOF_LADDER``.
+    """Whether *achieved* is at or above *required* on ``PROOF_LADDER``: ``resolver.meets``.
 
     Nothing required is always met, and an achieved level off the ladder never meets anything. An
     unknown *required* level ranks as ``doc-only``, so any known level meets it: the queue schema
     keeps an unknown level out of a validated queue.
     """
-    if not required:
-        return True
-    if not achieved or achieved not in PROOF_LADDER:
-        return False
-    return PROOF_LADDER[achieved] >= PROOF_LADDER.get(required, 0)
+    return resolver.meets(achieved, required)
 
 
 def verified_commits(head: str, handoff_commit_parent: Optional[str]) -> set[str]:

@@ -490,6 +490,11 @@ class ProofLadderEquivalenceTest(Equivalence):
         cases = ((achieved, required) for achieved in self.LEVELS for required in self.LEVELS)
         self.assertAgree(cases, legacy_meets_proof_level, policy.meets_proof_level, resolver.meets)
 
+    def test_an_empty_value_of_another_type_is_judged_as_before(self) -> None:
+        for achieved in (None, [], {}):
+            with self.subTest(achieved=achieved):
+                self.assertIs(legacy_meets_proof_level(achieved, "doc-only"), resolver.meets(achieved, "doc-only"))  # ty: ignore[invalid-argument-type]
+
     def test_the_ladders_are_one(self) -> None:
         self.assertEqual(LEGACY_PROOF_LADDER, policy.PROOF_LADDER)
         self.assertEqual(LEGACY_PROOF_LADDER, resolver.PROOF_LADDER)
