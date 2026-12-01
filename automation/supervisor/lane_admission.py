@@ -40,6 +40,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Sequence
 
+from automation.ontology import resolver
 from automation.supervisor import policy
 
 HoldReason = Literal["overlap", "held", "exclusive", "ceiling", "budget"]
@@ -98,16 +99,9 @@ class Admission:
 
 
 def paths_overlap(first: Sequence[str], second: Sequence[str]) -> bool:
-    # An empty list claims the whole repository. So does ".", which path_matches_prefix already
-    # treats as a prefix of every path.
-    if not first or not second:
-        return True
-    folded_first, folded_second = [one.casefold() for one in first], [other.casefold() for other in second]
-    return any(
-        policy.path_matches_prefix(one, other) or policy.path_matches_prefix(other, one)
-        for one in folded_first
-        for other in folded_second
-    )
+    """Whether two lanes' allowed paths overlap: ``resolver.overlaps``, which folds case and reads an
+    empty list, or a ``.`` entry, as the whole repository."""
+    return resolver.overlaps(first, second)
 
 
 def eligible_slices(queue_data: dict[str, Any], running_slice_ids: Sequence[str] = ()) -> list[dict[str, Any]]:
