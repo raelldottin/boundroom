@@ -48,6 +48,7 @@ These assets are reusable or intended to become reusable with light parameteriza
 - `automation/prompts/`: base, slice, and review prompt fragments.
 - `automation/schemas/`: the Pydantic contract models (`models.py`) and the JSON Schemas generated from them.
 - `automation/vocabulary/`: the controlled vocabulary (`terms.json`) that the harness guide's proof ladder is generated from, and its generator.
+- `automation/ontology/`: the control-plane model (`model.json`) and the pure resolver the supervisor's path, dependency and proof-level rules call.
 - `automation/examples/`: starter queue and handoff payloads for new repositories.
 - `automation/README.md`: harness behavior and operator model.
 - `automation/tests/test_harness.py`: core supervisor and context-builder regression coverage.

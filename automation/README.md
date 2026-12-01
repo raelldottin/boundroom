@@ -31,6 +31,7 @@ These files are part of Boundroom, which is under the GNU General Public License
 - `automation/supervisor/` owns queue selection, schema validation, stop policy, and fresh-run launching.
 - `automation/schemas/` owns the queue and handoff contracts: `models.py` is canonical, the `*.schema.json` files are generated from it.
 - `automation/vocabulary/` owns the vocabulary: `terms.json` defines every status, proof level, decision, reason code and exit code, and the proof ladder below is generated from it.
+- `automation/ontology/` owns the control-plane model: `model.json` declares its classes and properties, and `resolver.py` answers its relations (path containment, lane overlap, dependency closure and cycles, the proof ladder) for the supervisor, which imports it.
 - `automation/examples/` provides reference payloads without mutating the live queue.
 
 ## Prompt Package
