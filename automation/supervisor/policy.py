@@ -648,25 +648,25 @@ def scope_violations(
     worktree during the run and found as it wrote them: ``run_next``'s queue file, which a claim
     rewrites. The supervisor never commits, so a caller passes them for uncommitted paths only.
 
-    Ownership ignores case and ``..`` steps, so ``Automation/Queue/x`` and ``docs/../automation/queue/x``
-    are still the supervisor's, and a path that leaves the repository is out of scope. Git never
-    reports such paths; a handoff's own lists may.
+    Ownership ignores case and ``..`` steps (``resolver.in_owned``), so ``Automation/Queue/x`` and
+    ``docs/../automation/queue/x`` are still the supervisor's, and a path that leaves the repository is
+    out of scope. Git never reports such paths; a handoff's own lists may. Allowed paths are read
+    exactly, against the resolved path (``resolver.in_allowed``).
     """
     own_handoff = normalize_repo_path(handoff) if handoff else None
     written = {normalize_repo_path(path).casefold() for path in supervisor_writes}
-    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
     violations: set[str] = set()
     for path in changed_paths:
         normalized = normalize_repo_path(path)
         if normalized == own_handoff:
             continue
-        resolved = _resolved_repo_path(normalized)
-        if _under_owned(resolved, owned) or resolved != normalized and _under_owned(normalized, owned):
+        if resolver.in_owned(supervisor_owned_paths, path):
             if normalized.casefold() not in written:
                 violations.add(normalized)
             continue
+        resolved = _resolved_repo_path(normalized)
         outside = resolved == ".." or resolved.startswith(("../", "/"))
-        if outside or not any(path_matches_prefix(resolved, prefix) for prefix in allowed_paths):
+        if outside or not resolver.in_allowed(allowed_paths, resolved):
             violations.add(normalized)
     return sorted(violations)
 
