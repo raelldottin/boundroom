@@ -20,6 +20,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from automation.ontology import resolver
+
 
 def _without_logfire_plugin() -> None:
     """Keep pydantic from importing Logfire just because it is installed (SPEC-006 UD-1).
@@ -134,13 +136,10 @@ class RepositoryTelemetry(Contract):
 def owned_entry_prefix(entry: str) -> str:
     """A supervisor-owned entry as the path prefix it owns: ``a/``, ``a/**``, ``a/*`` and ``a`` are all ``a``.
 
-    ``policy.owned_entry_prefix`` is this function. An entry that owns the whole repository comes out as ``.``.
+    ``policy.owned_entry_prefix`` is this function, and both are ``resolver.owned_prefix``. An entry that
+    owns the whole repository comes out as ``.``.
     """
-    prefix = PurePosixPath(entry.strip()).as_posix()
-    while prefix.endswith(("/**", "/*")):
-        prefix = prefix[: prefix.rindex("/")]
-    # A bare glob, "**" or "*", is everything under the repository, as "a/**" is everything under "a".
-    return PurePosixPath(prefix.strip()).as_posix() if prefix not in ("", "*", "**") else "."
+    return resolver.owned_prefix(entry)
 
 
 def outside_repository(entry: str) -> bool:
