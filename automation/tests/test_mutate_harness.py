@@ -227,7 +227,9 @@ WRONG_TEXT = {**EXACT_ENTRY, "line": 6, "original": "age >= 18", "mutant": "age 
 WRONG_LINE = {**EXACT_ENTRY, "line": 7, "original": "age >= 18", "mutant": "age > 18", "reason": "wrong line"}
 
 # Long enough for a mutant's pytest run, and the unmutated recheck (twice this), while the suite's
-# xdist workers share the CPUs: at 5s, CI runs timed out mutants the toy's tests do kill.
+# xdist workers share the CPUs: at 5s, CI runs timed out mutants the toy's tests do kill. A busier
+# machine than that no longer needs a longer floor: a mutant that times out only because the
+# machine slowed down runs again with a longer limit (SlowMachineTests).
 MIN_TIMEOUT = 15.0
 
 
@@ -543,8 +545,9 @@ class ToyProjectTests(unittest.TestCase):
     def test_an_endless_loop_is_a_timeout_within_the_bound_and_leaves_no_process(self) -> None:
         (looping,) = [m for m in self.report("logic.py")["mutants"] if m["line"] == 17 and m["operator"] == "number_zero"]
         self.assertEqual("timeout", looping["status"])
-        self.assertEqual(MIN_TIMEOUT, looping["timeout"])
-        self.assertLess(looping["duration"], MIN_TIMEOUT + 5)
+        # The floor, or more when the machine is slow enough that its tests need it (SlowMachineTests).
+        self.assertGreaterEqual(looping["timeout"], MIN_TIMEOUT)
+        self.assertLess(looping["duration"], looping["timeout"] + 5)
         pids = [int(pid) for path in self.pids.iterdir() for pid in path.read_text().split()]
         self.assertGreater(len(pids), 2)  # the coverage run and each mutant run of test_countdown
         deadline = time.monotonic() + 5
@@ -773,17 +776,136 @@ class RunIsolationTests(unittest.TestCase):
         self.assertEqual([[name, "run", "two words", "a\nb"] for name in runner.GUARDED_COMMANDS], self.guard.calls())
 
 
-class ConfirmTimeoutTests(unittest.TestCase):
-    def test_the_confirming_rerun_gets_room_for_the_whole_selection_on_a_busy_machine(self) -> None:
+class MutantTimeoutTests(unittest.TestCase):
+    def test_the_limit_counts_the_whole_run_not_only_the_tests_own_time(self) -> None:
         table = {
-            # (the mutant's limit, the unmutated selection's seconds, timeout factor) -> the rerun's limit
-            (30.0, 1.0, 3.0): 60.0,  # twice the mutant's limit
-            (30.0, 20.0, 3.0): 120.0,  # twice the factor times the selection's own time
-            (5.0, 0.0, 3.0): 10.0,
+            # (--min-timeout, factor, the tests' own seconds, the selection's unmutated run) -> the mutant's limit
+            (15.0, 3.0, 0.01, 1.0): 15.0,  # the floor
+            (15.0, 3.0, 0.01, 8.0): 24.0,  # starting Python and collecting the tests is part of every run
+            (15.0, 3.0, 9.0, 8.0): 27.0,  # the tests' own time, when that is longer
+            (15.0, 3.0, 9.0, None): 27.0,  # no unmutated run yet: the selection check itself
         }
-        for (limit, seconds, factor), expected in table.items():
-            with self.subTest(limit=limit, seconds=seconds):
-                self.assertEqual(expected, cli.confirm_timeout(limit, seconds, factor))
+        for (floor, factor, tests, unmutated), expected in table.items():
+            with self.subTest(tests=tests, unmutated=unmutated):
+                self.assertEqual(expected, cli.mutant_timeout(floor, factor, tests, unmutated))
+
+
+SLOW_SOURCE = "def seven():\n    return 7\n"
+
+
+class FakeMachine:
+    """Stands in for pytest on a machine where every run takes ``seconds``.
+
+    Under the mutant the tests pass, fail, or never end, as ``behaviour`` says; without it
+    they pass. Each call is recorded as (the mutant was on disk, the limit it was given).
+    """
+
+    def __init__(self, seconds: float, behaviour: str) -> None:
+        self.seconds = seconds
+        self.behaviour = behaviour
+        self.calls: list[tuple[bool, float]] = []
+
+    def __call__(
+        self, copy: Path, tests: list[str], *, timeout: float, log: Path, guard: object, pytest_args: object = ()
+    ) -> runner.RunResult:
+        mutated = (copy / "m.py").read_text(encoding="utf-8") != SLOW_SOURCE
+        self.calls.append((mutated, timeout))
+        takes = float("inf") if mutated and self.behaviour == "endless" else self.seconds
+        if takes > timeout:
+            return runner.RunResult(None, timeout, True, log)
+        return runner.RunResult(1 if mutated and self.behaviour == "fails" else 0, takes, False, log)
+
+
+class SlowMachineTests(unittest.TestCase):
+    """A timeout counts as a kill, so it must come from the mutant, not from a machine that slowed down.
+
+    The selection took 1s unmutated when it was checked, so a mutant's limit is the 4s floor.
+    """
+
+    TESTS = ["tests/test_m.py::test_seven"]
+
+    def measure(self, machine: FakeMachine) -> tuple[cli.Measurement, runner.CopyPool, Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        root = base / "project"
+        root.mkdir()
+        (root / "m.py").write_text(SLOW_SOURCE, encoding="utf-8")
+        state = base / "state"
+        state.mkdir()
+        args = cli.parse_args(["--root", str(root), "--min-timeout", "4", "--timeout-factor", "3", "m.py"])
+        measurement = cli.Measurement(args, root, ["m.py"], [], lambda _report: None, run_tests=machine)
+        measurement.guard = runner.make_path_guard(state)
+        return measurement, runner.CopyPool(root, state, 1, {"m.py": SLOW_SOURCE}), state
+
+    def judge(self, seconds: float, behaviour: str, selection: float = 1.0) -> tuple[report.Outcome, list[tuple[bool, float]]]:
+        machine = FakeMachine(seconds, behaviour)
+        measurement, copies, state = self.measure(machine)
+        measurement.selections[tuple(self.TESTS)] = runner.RunResult(0, selection, False, state / "selection.log")
+        (mutant,) = [m for m in generate_mutants(SLOW_SOURCE) if m.operator == "number_zero"]
+        mapping = runner.CoverageMap(durations={self.TESTS[0]: 0.01})
+        outcome = measurement._run_one("m.py", SLOW_SOURCE, mutant, self.TESTS, mapping, copies, state)
+        return outcome, machine.calls
+
+    def test_a_mutant_that_timed_out_only_because_the_machine_slowed_is_run_again(self) -> None:
+        # Every run now takes 6s: past the 4s limit, yet the tests pass unmutated in 6s, so the
+        # mutant runs again with the limit that 6s gives (3 x 6), and its real outcome counts.
+        for behaviour, status in (("passes", "survived"), ("fails", "killed"), ("endless", "timeout")):
+            with self.subTest(behaviour=behaviour):
+                outcome, calls = self.judge(6.0, behaviour)
+                self.assertEqual(status, outcome.status)
+                self.assertEqual([(True, 4.0), (False, 8.0), (True, 18.0)], calls)
+                self.assertEqual((18.0, True), (outcome.timeout, outcome.rerun))
+
+    def test_a_timeout_on_a_machine_as_fast_as_when_measured_is_not_run_again(self) -> None:
+        outcome, calls = self.judge(1.0, "endless")
+        self.assertEqual(("timeout", 4.0, False), (outcome.status, outcome.timeout, outcome.rerun))
+        self.assertEqual([(True, 4.0), (False, 8.0)], calls)
+
+    def test_a_timeout_stands_while_the_tests_alone_use_at_most_half_the_limit(self) -> None:
+        for seconds, expected in (
+            (2.0, [(True, 4.0), (False, 8.0)]),  # exactly half of 4s
+            (2.1, [(True, 4.0), (False, 8.0), (True, 6.3)]),  # past half: rerun with 3 x 2.1
+        ):
+            with self.subTest(seconds=seconds):
+                outcome, calls = self.judge(seconds, "endless")
+                self.assertEqual("timeout", outcome.status)
+                self.assertEqual(expected, calls)
+
+    def test_timing_noise_between_runs_does_not_rerun_a_real_timeout(self) -> None:
+        # The selection took 10s, so the limit is 30s; the recheck's 10.1s is noise, not a slowdown.
+        outcome, calls = self.judge(10.1, "endless", selection=10.0)
+        self.assertEqual(("timeout", 30.0, False), (outcome.status, outcome.timeout, outcome.rerun))
+        self.assertEqual([(True, 30.0), (False, 60.0)], calls)
+
+    def test_a_selection_check_gets_the_rechecks_room(self) -> None:
+        # Nothing has timed these tests unmutated yet, so a 6s run must fit: twice the 4s floor.
+        machine = FakeMachine(6.0, "passes")
+        measurement, copies, state = self.measure(machine)
+        mapping = runner.CoverageMap(durations={self.TESTS[0]: 0.01})
+        self.assertEqual(set(), measurement._check_selections("m.py", [self.TESTS], mapping, copies, state))
+        self.assertEqual([(False, 8.0)], machine.calls)
+
+    def test_a_failure_inside_the_limit_is_a_kill_however_slow_the_tests_are_now(self) -> None:
+        outcome, calls = self.judge(3.5, "fails")
+        self.assertEqual(("killed", 4.0), (outcome.status, outcome.timeout))
+        self.assertEqual([(True, 4.0), (False, 8.0)], calls)
+
+    def test_a_timeout_whose_recheck_runs_out_of_time_too_is_unreliable_and_not_run_again(self) -> None:
+        outcome, calls = self.judge(10.0, "passes")
+        self.assertEqual("unreliable", outcome.status)
+        self.assertEqual([(True, 4.0), (False, 8.0)], calls)
+
+    def test_the_first_limit_counts_the_selections_whole_unmutated_run(self) -> None:
+        # The tests' own time is 0.01s, but the selection took 2.5s to run unmutated: 3 x 2.5.
+        outcome, calls = self.judge(1.0, "passes", selection=2.5)
+        self.assertEqual(("survived", 7.5), (outcome.status, outcome.timeout))
+        self.assertEqual([(True, 7.5)], calls)
+
+    def test_a_mutant_that_finishes_in_time_runs_once(self) -> None:
+        outcome, calls = self.judge(1.0, "passes")
+        self.assertEqual("survived", outcome.status)
+        self.assertEqual([(True, 4.0)], calls)
 
 
 class ImportTimeSelectionTests(unittest.TestCase):
