@@ -31,7 +31,7 @@ from __future__ import annotations
 import posixpath
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Optional
 
 from automation.ontology.ladder import PROOF_LEVELS
 
@@ -199,13 +199,23 @@ def cycles(queue: Mapping[str, Any]) -> list[tuple[str, ...]]:
     return sorted(found, key=lambda cycle: order[cycle[0]])
 
 
+def _record(queue: Mapping[str, Any], slice_id: str) -> Optional[Mapping[str, Any]]:
+    """The first record with *slice_id*, or None."""
+    return next((record for record in queue["slices"] if record["slice_id"] == slice_id), None)
+
+
 def waiting_on(queue: Mapping[str, Any], depends_on: Iterable[str]) -> tuple[str, ...]:
     """The dependencies in *depends_on* that aren't ``done`` in *queue*, in order, as written.
 
-    A dependency the queue doesn't hold isn't done.
+    A dependency the queue doesn't hold isn't done. Each dependency is looked up on its own, so a
+    slice with no dependencies costs nothing and one with *d* costs *d* scans, as eligibility always has.
     """
-    records = _records(queue)
-    return tuple(dependency for dependency in depends_on if dependency not in records or records[dependency]["status"] != "done")
+    waiting: list[str] = []
+    for dependency in depends_on:
+        record = _record(queue, dependency)
+        if record is None or record["status"] != "done":
+            waiting.append(dependency)
+    return tuple(waiting)
 
 
 def blocked_by(queue: Mapping[str, Any], slice_id: str) -> tuple[str, ...]:
@@ -214,7 +224,7 @@ def blocked_by(queue: Mapping[str, Any], slice_id: str) -> tuple[str, ...]:
     Empty when every dependency is done, which is when the slice's dependencies are satisfied, or when
     the queue doesn't hold *slice_id*.
     """
-    record = _records(queue).get(slice_id)
+    record = _record(queue, slice_id)
     return waiting_on(queue, record["depends_on"]) if record is not None else ()
 
 

@@ -417,11 +417,8 @@ def active_slice(queue_data: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def dependencies_satisfied(slice_record: dict[str, Any], queue_data: dict[str, Any]) -> bool:
-    for dependency in slice_record["depends_on"]:
-        dependency_record = find_slice(queue_data, dependency)
-        if dependency_record is None or dependency_record["status"] != "done":
-            return False
-    return True
+    """Whether every slice *slice_record* depends on is ``done``: ``resolver.waiting_on`` names none."""
+    return not resolver.waiting_on(queue_data, slice_record["depends_on"])
 
 
 def slice_is_eligible(slice_record: dict[str, Any], queue_data: dict[str, Any]) -> bool:
