@@ -25,6 +25,14 @@
       "template": false
     },
     {
+      "source": "automation/.gitignore",
+      "destination": "automation/.gitignore",
+      "kind": "file",
+      "preserve_executable": false,
+      "delete_stale": false,
+      "template": true
+    },
+    {
       "source": "automation/benchmark",
       "destination": "automation/benchmark",
       "kind": "directory",
