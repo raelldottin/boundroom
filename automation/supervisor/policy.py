@@ -7,11 +7,12 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ValidationError
 
+from automation.ontology import resolver
 from automation.schemas import models
 from automation.schemas.models import Handoff, SliceQueue
 
@@ -580,15 +581,13 @@ def git_committed_paths(repo_root: Path, base_sha: str) -> list[str]:
 
 
 def normalize_repo_path(path: str) -> str:
-    return PurePosixPath(path.strip()).as_posix()
+    """*path* as every path rule reads it: ``resolver.normalize``."""
+    return resolver.normalize(path)
 
 
 def path_matches_prefix(path: str, prefix: str) -> bool:
-    normalized_path = normalize_repo_path(path)
-    normalized_prefix = normalize_repo_path(prefix)
-    if normalized_prefix == ".":
-        return True
-    return normalized_path == normalized_prefix or normalized_path.startswith(f"{normalized_prefix}/")
+    """Whether *path* is *prefix* or under it, exactly as written: ``resolver.in_allowed`` with one prefix."""
+    return resolver.in_allowed((prefix,), path)
 
 
 def out_of_scope_paths(
