@@ -1469,6 +1469,90 @@ class SyncedDocLinkTests(unittest.TestCase):
         self.assertEqual([], broken, "link to the file on GitHub instead, as the consumer may not get it")
 
 
+class SyncedBytecodeTests(unittest.TestCase):
+    """Running the synced supervisor leaves the consumer clean, whatever the consumer's own .gitignore.
+
+    Python writes bytecode beside every module the supervisor imports. A consumer that doesn't
+    ignore __pycache__ would see it as changes outside the next slice's scope, and every run
+    would stop as dirty (found by the RA-LANE-011 canary). The synced copy carries its own ignore
+    rule, so the scope gate itself stays as strict as it is.
+    """
+
+    QUEUE = {
+        "version": 1,
+        "policy": {
+            "consecutive_autonomous_limit": 1,
+            "handoff_timeout_seconds": 900,
+            "agent_command_template": "automation/supervisor/run_agent.sh --repo-root {repo_root} --prompt-file {prompt_file} --context-file {context_file} --handoff-file {handoff_file} --slice-id {slice_id}",
+            "supervisor_owned_paths": ["automation/queue/slices.json", "automation/handoffs/"],
+        },
+        "slices": [
+            {
+                "slice_id": "write-note",
+                "title": "Write a note",
+                "status": "queued",
+                "priority": 10,
+                "domain": "notes",
+                "allowed_paths": ["notes/"],
+                "required_validations": ["git diff --check"],
+                "depends_on": [],
+                "max_files_changed": 1,
+                "notes": "Write notes/a.md.",
+            }
+        ],
+    }
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.consumer = Path(tmp.name) / "consumer"
+        self.consumer.mkdir()
+        # Bytecode on, written beside the modules, as in a consumer's own shell.
+        self.env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "consumer@example.com")
+        self.git("config", "user.name", "Consumer")
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(["git", "-C", str(self.consumer), *args], capture_output=True, text=True, env=self.env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result.stdout
+
+    def sync(self) -> None:
+        result = subprocess.run(
+            [str(SYNC_TOOL), "--sync", "--source", str(REPO_ROOT), "--target", str(self.consumer)]
+            + ["--allow-unverified-source", "--omit", "benchmark", "--runtime-python", sys.executable],
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_a_dry_run_in_a_consumer_that_ignores_nothing_is_not_refused_as_dirty(self) -> None:
+        (self.consumer / "README.md").write_text("# consumer\n", encoding="utf-8")
+        self.sync()
+        queue = self.consumer / "automation" / "queue" / "slices.json"
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(json.dumps(self.QUEUE, indent=2), encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "adopt boundroom")
+        self.assertFalse((self.consumer / ".gitignore").exists())  # the consumer's own rules ignore nothing
+
+        command = [sys.executable, "automation/supervisor/run_next.py", "--queue", str(queue), "--single-slice", "--dry-run"]
+        run = subprocess.run(command, cwd=self.consumer, capture_output=True, text=True, env=self.env)
+
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+        self.assertTrue(list((self.consumer / "automation" / "supervisor").glob("__pycache__/*.pyc")))  # bytecode was written
+        self.assertEqual("", self.git("status", "--porcelain", "--untracked-files=all"))
+
+    def test_a_consumers_own_automation_gitignore_is_kept(self) -> None:
+        own = self.consumer / "automation" / ".gitignore"
+        own.parent.mkdir(parents=True)
+        own.write_text("local-scratch/\n", encoding="utf-8")
+        self.sync()
+        self.assertEqual("local-scratch/\n", own.read_text(encoding="utf-8"))
+
+
 class OptionalImportTests(unittest.TestCase):
     """A synced module's imports of optional packages are marked for the consumer's type checker."""
 
