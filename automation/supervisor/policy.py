@@ -594,18 +594,20 @@ def out_of_scope_paths(
     dirty_paths: list[str], allowed_paths: list[str], supervisor_owned_paths: list[str], handoff: Optional[str] = None
 ) -> list[str]:
     """Paths outside the slice's allowed paths and the supervisor's own. The run's *handoff* is never
-    out of scope, wherever its directory is."""
+    out of scope, wherever its directory is.
+
+    Both lists are read as allowed paths are (``resolver.in_allowed``): exactly, so a supervisor-owned
+    ``a/**`` here is the literal prefix ``a/**``, unlike ``scope_violations``' ownership.
+    """
     own_handoff = normalize_repo_path(handoff) if handoff else None
-    unexpected: list[str] = []
-    for path in dirty_paths:
-        if normalize_repo_path(path) == own_handoff:
-            continue
-        if any(path_matches_prefix(path, prefix) for prefix in supervisor_owned_paths):
-            continue
-        if any(path_matches_prefix(path, prefix) for prefix in allowed_paths):
-            continue
-        unexpected.append(path)
-    return sorted(set(unexpected))
+    unexpected = {
+        path
+        for path in dirty_paths
+        if normalize_repo_path(path) != own_handoff
+        and not resolver.in_allowed(supervisor_owned_paths, path)
+        and not resolver.in_allowed(allowed_paths, path)
+    }
+    return sorted(unexpected)
 
 
 def owned_entry_prefix(entry: str) -> str:
