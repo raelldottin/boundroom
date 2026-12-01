@@ -220,6 +220,15 @@ class CyclesTest(unittest.TestCase):
         ties = queue(("A", "queued", ["C", "B"]), ("B", "queued", ["A"]), ("C", "queued", ["A"]))
         self.assertEqual([("A", "C", "A")], resolver.cycles(ties))  # depends_on order breaks a tie
 
+    def test_cycles_are_ordered_by_their_first_slice_not_the_next_one(self) -> None:
+        crossed = queue(("P", "queued", ["Z"]), ("A", "queued", ["B"]), ("B", "queued", ["A"]), ("Z", "queued", ["P"]))
+        self.assertEqual([("P", "Z", "P"), ("A", "B", "A")], resolver.cycles(crossed))
+
+    def test_self_dependencies_inside_a_larger_cycle_report_the_part_once(self) -> None:
+        # One strongly connected part, reported once by its shortest cycle through A: A's own loop.
+        both = queue(("A", "queued", ["B", "A"]), ("B", "queued", ["A", "B"]))
+        self.assertEqual([("A", "A")], resolver.cycles(both))
+
     def test_unknown_dependencies_and_repeated_ids_are_left_to_the_integrity_check(self) -> None:
         self.assertEqual([], resolver.cycles(queue(("A", "queued", ["missing"]))))
         twice = queue(("A", "queued", []), ("A", "queued", ["A"]))
