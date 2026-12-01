@@ -68,7 +68,7 @@ POLICY: dict[str, Any] = {
     "supervisor_owned_paths": [QUEUE, "automation/handoffs/"],
 }
 
-SUPERVISOR_DIRS = ("automation/supervisor", "automation/schemas", "automation/context")
+SUPERVISOR_DIRS = ("automation/supervisor", "automation/schemas", "automation/context", "automation/ontology")
 EVALUATE_HANDOFF = "automation/supervisor/evaluate_handoff.py"
 
 
