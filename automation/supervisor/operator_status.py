@@ -57,6 +57,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from automation.ontology import resolver
 from automation.supervisor import (
     egress,
     kanban_projection,
@@ -450,12 +451,9 @@ def collect(
         ]
         for record in queue_data["slices"]:
             if record["status"] == "queued" and not policy.dependencies_satisfied(record, queue_data):
-                unmet = [
-                    dependency
-                    for dependency in record["depends_on"]
-                    if (policy.find_slice(queue_data, dependency) or {}).get("status") != "done"
-                ]
-                waiting.append({"slice_id": record["slice_id"], "waiting_on": unmet})
+                waiting.append(
+                    {"slice_id": record["slice_id"], "waiting_on": list(resolver.waiting_on(queue_data, record["depends_on"]))}
+                )
 
     return {
         "schema": SCHEMA,
