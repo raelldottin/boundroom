@@ -197,7 +197,11 @@
       "rdfs:comment": "A slice waits for each slice it depends on to be done.",
       "rdfs:domain": "br:Slice",
       "rdfs:range": "br:Slice",
-      "br:axioms": ["transitive", "acyclic: a cycle is reported by resolver.cycles; RA-ONT-003 refuses one that reaches a waiting slice"],
+      "br:axioms": [
+        "transitive: resolver.closure gives the transitive reading",
+        "eligibility reads only the direct edges: a slice may run once each slice it names is done, whatever those slices depend on (policy.dependencies_satisfied)",
+        "acyclic: a cycle is reported by resolver.cycles; RA-ONT-003 refuses one that reaches a waiting slice"
+      ],
       "br:resolver": ["closure", "cycles"],
       "br:assumedBy": ["policy.dependencies_satisfied", "policy.slice_is_eligible", "policy.validate_queue_integrity"]
     },
@@ -205,13 +209,13 @@
       "@id": "br:blocks",
       "@type": ["owl:ObjectProperty"],
       "rdfs:label": "blocks",
-      "rdfs:comment": "A slice blocks each slice that depends on it until it is done.",
+      "rdfs:comment": "A slice blocks each slice that depends on it. The edge is the inverse of depends_on and lasts as long as it; whether it still holds a slice back depends on the blocking slice's status, which resolver.blocked_by reads.",
       "rdfs:domain": "br:Slice",
       "rdfs:range": "br:Slice",
       "owl:inverseOf": "br:depends_on",
       "br:axioms": [
         "inverse of depends_on, so transitive as it is",
-        "derived, never recorded: resolver.blocked_by and resolver.waiting_on give the direct edges still in force, the dependencies not yet done"
+        "derived, never recorded: resolver.blocked_by(queue, X) gives the slices that block X and aren't done yet (X's direct dependencies not yet done), and resolver.waiting_on does the same for a list of dependencies"
       ],
       "br:resolver": ["blocked_by", "waiting_on"],
       "br:assumedBy": ["policy.dependencies_satisfied", "operator_status waiting_on_dependencies", "policy.blocked_slice_reports"]
@@ -224,7 +228,7 @@
       "rdfs:domain": "br:PathScope",
       "rdfs:range": "xsd:string",
       "br:axioms": [
-        "transitive and reflexive over prefixes: a prefix contains itself and every path under it, never a sibling",
+        "a prefix contains itself and every path under it, never a sibling; a path under a path under a prefix is under the prefix",
         "a . or blank prefix contains every path",
         "allowed paths: exact, and an empty list contains nothing (the queue schema refuses one)",
         "supervisor-owned paths: casefold and .. resolved, and both the spelled and the resolved path count; a bare glob owns everything",
@@ -264,7 +268,7 @@
     },
     {
       "@id": "br:meets",
-      "@type": ["owl:ObjectProperty", "owl:TransitiveProperty", "owl:ReflexiveProperty"],
+      "@type": ["owl:ObjectProperty", "owl:TransitiveProperty"],
       "rdfs:label": "meets",
       "rdfs:comment": "A proof level meets every level at or below it on the ladder.",
       "rdfs:domain": "br:ProofLevel",
@@ -272,6 +276,7 @@
       "br:order": "vocabulary:proof-level",
       "br:axioms": [
         "a total order: the vocabulary's proof-level members, lowest first, generated into automation/ontology/ladder.py",
+        "every proof level meets itself (not declared owl:ReflexiveProperty, which with this domain would make every individual a proof level)",
         "nothing required is always met; a level off the ladder meets nothing; an unknown required level ranks lowest"
       ],
       "br:resolver": ["meets"],

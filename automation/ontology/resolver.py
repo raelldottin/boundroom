@@ -31,9 +31,11 @@ from __future__ import annotations
 import posixpath
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from automation.ontology.ladder import PROOF_LEVELS
+
+_S = TypeVar("_S", bound=Iterable[str])
 
 PROOF_LADDER: dict[str, int] = {level: rank for rank, level in enumerate(PROOF_LEVELS)}
 
@@ -45,6 +47,13 @@ def normalize(path: str) -> str:
     return PurePosixPath(path.strip()).as_posix()
 
 
+def _scope(scope: _S) -> _S:
+    """*scope*, refused if it is one string: iterated, ``"./src"`` would be the prefixes ``.``, ``/``, ``s``..., and ``.`` contains every path."""
+    if isinstance(scope, str):
+        raise TypeError(f"a scope is a list of paths, not one string: {scope!r}")
+    return scope
+
+
 def _under(path: str, prefix: str) -> bool:
     return prefix == "." or path == prefix or path.startswith(f"{prefix}/")
 
@@ -52,7 +61,7 @@ def _under(path: str, prefix: str) -> bool:
 def in_allowed(scope: Iterable[str], path: str) -> bool:
     """Whether *path* is inside one of the allowed-path prefixes in *scope*, exactly as written."""
     normalized = normalize(path)
-    return any(_under(normalized, normalize(prefix)) for prefix in scope)
+    return any(_under(normalized, normalize(prefix)) for prefix in _scope(scope))
 
 
 def owned_prefix(entry: str) -> str:
@@ -74,7 +83,7 @@ def in_owned(owned: Iterable[str], path: str) -> bool:
     and ``docs/../automation/queue/x`` are both under ``automation/queue``. The spelled path is
     normalized again before it is resolved, as the scope gate has always done.
     """
-    prefixes = [owned_prefix(entry).casefold() for entry in owned]
+    prefixes = [owned_prefix(entry).casefold() for entry in _scope(owned)]
     spelled = normalize(path)
     resolved = posixpath.normpath(normalize(spelled))
     return any(_under(candidate.casefold(), prefix) for candidate in (resolved, spelled) for prefix in prefixes)
@@ -85,6 +94,7 @@ def overlaps(first: Collection[str], second: Collection[str]) -> bool:
 
     An empty scope claims the whole repository, as a ``.`` prefix does.
     """
+    first, second = _scope(first), _scope(second)
     if not first or not second:
         return True
     folded_first = [normalize(one.casefold()) for one in first]

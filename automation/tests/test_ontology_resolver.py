@@ -138,6 +138,21 @@ class InOwnedTest(unittest.TestCase):
         self.assertIs(False, resolver.in_owned(["x/y"], "x/ /"))
 
 
+class ScopeArgumentTest(unittest.TestCase):
+    def test_a_bare_string_as_a_scope_is_refused_rather_than_read_letter_by_letter(self) -> None:
+        # Read as an iterable, "./src" would be the prefixes ".", "/", "s", ...: "." contains everything.
+        calls = (
+            lambda: resolver.in_allowed("./src", "anything"),
+            lambda: resolver.in_owned("automation/queue", "anything"),
+            lambda: resolver.overlaps("src", ["docs"]),
+            lambda: resolver.overlaps(["docs"], "src"),
+            lambda: resolver.overlaps([], "src"),  # an empty first scope doesn't skip the check of the second
+        )
+        for call in calls:
+            with self.assertRaisesRegex(TypeError, "a scope is a list of paths, not one string"):
+                call()
+
+
 class OverlapsTest(unittest.TestCase):
     def test_two_scopes_overlap_when_a_prefix_of_one_contains_a_prefix_of_the_other(self) -> None:
         self.assertIs(True, resolver.overlaps(["docs/", "src/a/"], ["tests/", "src/"]))
