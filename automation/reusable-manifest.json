@@ -98,6 +98,14 @@
       "template": false
     },
     {
+      "source": "automation/ontology",
+      "destination": "automation/ontology",
+      "kind": "directory",
+      "preserve_executable": false,
+      "delete_stale": true,
+      "template": false
+    },
+    {
       "source": "automation/tests/test_harness.py",
       "destination": "automation/tests/test_harness.py",
       "kind": "file",

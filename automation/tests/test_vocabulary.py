@@ -516,7 +516,7 @@ class PageTests(unittest.TestCase):
 
     def test_every_generated_page_exists_here(self) -> None:
         # The generator leaves out a page a repository doesn't have, as a consumer lacks docs/reference/.
-        for page in (*generate.PAGES, generate.GLOSSARY):
+        for page in (*generate.PAGES, generate.GLOSSARY, generate.LADDER):
             with self.subTest(page=page):
                 self.assertTrue((REPO_ROOT / page).is_file())
 
@@ -758,6 +758,22 @@ class GeneratedPageTests(unittest.TestCase):
             self.assertEqual(generate.stale(VOCABULARY, root), ["automation/README.md: out of date"])
             self.assertEqual(generate.write(VOCABULARY, root), (["automation/README.md"], []))
             self.assertFalse((root / generate.GLOSSARY).exists())
+
+    def test_the_proof_ladder_module_is_generated_and_its_drift_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / generate.LADDER
+            module.parent.mkdir(parents=True)
+            self.assertEqual(generate.stale(VOCABULARY, root), [f"{generate.LADDER}: missing"])
+            self.assertEqual(generate.write(VOCABULARY, root), ([generate.LADDER], []))
+            self.assertEqual(generate.stale(VOCABULARY, root), [])
+            namespace: dict[str, Any] = {}
+            exec(module.read_text(encoding="utf-8"), namespace)
+            self.assertEqual(namespace["PROOF_LEVELS"], tuple(generate.codes(VOCABULARY, "proof-level")))
+            reordered = planted(lambda v: v["concepts"].reverse())
+            self.assertEqual(generate.stale(reordered, root), [f"{generate.LADDER}: out of date"])
+            module.write_text(module.read_text(encoding="utf-8").replace('    "doc-only",\n', "", 1), encoding="utf-8")
+            self.assertEqual(generate.stale(VOCABULARY, root), [f"{generate.LADDER}: out of date"])
 
     def test_unreadable_terms_are_reported_not_raised(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

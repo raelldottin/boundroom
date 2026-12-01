@@ -56,6 +56,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Collection, Mapping, Optional, Sequence
 
 from automation.context import build_context
+from automation.ontology import resolver
 from automation.schemas.models import LanePlan
 from automation.supervisor import lane_admission, policy
 
@@ -305,7 +306,7 @@ def check_plan(
             if problem:
                 problems.append(f"child {child.child_id}: {problem}")
                 continue
-            if not any(policy.path_matches_prefix(path, prefix) for prefix in parent_paths):
+            if not resolver.in_allowed(parent_paths, path):
                 problems.append(f"child {child.child_id}: allowed path {path!r} is not inside the slice's allowed paths")
             owned = _owned_overlap(path, supervisor_owned_paths)
             if owned is not None:

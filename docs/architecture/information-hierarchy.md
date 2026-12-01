@@ -125,7 +125,7 @@ The drift test, `automation/tests/test_vocabulary.py`, runs both ways. It reads 
 - every code the source can produce is a term;
 - every term in a code scheme is one the source can produce, or is marked as a synonym or a retired term.
 
-`policy._PROOF_LEVELS` repeats `models.ProofLevel`. RA-ONT-001 checks the model's list against the vocabulary; RA-ONT-002 makes the policy's ladder come from the same place, or proves it equal.
+`policy._PROOF_LEVELS` repeated `models.ProofLevel`. RA-ONT-001 checks the model's list against the vocabulary; RA-ONT-002 removed `_PROOF_LEVELS` and makes the policy's ladder come from the vocabulary, through the generated `automation/ontology/ladder.py`.
 
 **Measured.** *Drift caught*: the slice's own tests seed each kind of drift into a temporary copy (a new reason code in the source, a term no source uses, a reordered proof ladder, an edited generated table) and assert the check fails on each. A check that passes a seeded drift is a failed slice.
 
@@ -178,6 +178,43 @@ The proof ladder is modelled as an order, with each level meeting every level be
 - `meets(achieved, required)` over the vocabulary's proof ladder.
 
 Callers move onto the resolver one at a time. Before a caller switches, an equivalence test runs the old function and the resolver over generated inputs (paths with `.`, `..`, doubled and trailing slashes, case variants, `**` suffixes, empty lists) and requires the same answers. The old function is removed only after that.
+
+### What RA-ONT-002 built
+
+- **The model**, `automation/ontology/model.json`: plain JSON with a JSON-LD `@context`, one node per class and property. Each class names its standard superclass (`prov:Activity`, `prov:Entity`, `prov:SoftwareAgent`, `prov:Person`, `skos:Concept`), its identity, and with `br:concept` the vocabulary concept it is. Each `br:` property has its domain, range, OWL traits, axioms, the resolver functions that answer it, and the code that relied on it before. It adds four classes the tables above imply: `RunNextSession`, `SliceLane`, `AllowedPaths` and `SupervisorOwnedPaths`, and `ProofLevel` for `meets`. `automation/tests/test_ontology_model.py` checks it against this spec's tables and hierarchies, against the vocabulary both ways (every concept it names exists, and each of the vocabulary's control-plane nouns it covers is named by exactly one class), and against the resolver both ways. Planted drift of each kind fails the check.
+- **The resolver**, `automation/ontology/resolver.py`, standard library only, with no file, network, subprocess, clock or environment access (a test reads its imports). Besides the functions listed above it exposes `normalize` (how every rule reads a path), `owned_prefix` (a supervisor-owned entry as the prefix it owns) and `waiting_on` (which of a list of dependencies aren't `done`). `blocked_by(queue, slice_id)` answers the `blocks` edges still in force: the slice's direct dependencies that aren't `done`, in `depends_on` order, unknown ids included. `cycles` reports each strongly connected part of the dependency graph that holds a cycle once, as its shortest cycle through its first slice in queue order, in time linear in slices plus edges (two depth-first passes, then one breadth-first walk per part, none recursive). Nothing calls `cycles` or `closure` yet: RA-ONT-003 puts `cycles` into the queue's integrity check.
+- **The ladder**, `automation/ontology/ladder.py`, is generated from `terms.json` by `python -m automation.vocabulary.generate`, whose `--check` in `make reusable-check` fails when they differ. `policy._PROOF_LEVELS` is gone; `policy.PROOF_LADDER` is the resolver's. No supervisor path reads `terms.json` at run time. `models.ProofLevel` stays a `Literal`, because the schema generator and the type checker read it, and a test holds it equal to the ladder.
+- **Equivalence**, `automation/tests/test_ontology_equivalence.py`, keeps a verbatim copy of each old function as it was at 175612a, so the check outlives the switch: the live function, the old copy and the resolver must agree. Inputs are hand-picked paths (every pair of 39, including `x/ /`, `docs\y`, `İ`, `ß`, `ẞ`, `ﬁ` and `ς`) and 3,000 seeded random combinations per relation; queues are generated with repeated ids, self-dependencies and unknown dependencies.
+- **Shipping.** The sync manifest ships `automation/ontology/`, which the supervisor now imports. The reject demo copies it with the supervisor it runs; a consumer's older copy of the demo, which the sync never updates, reports that it is older than the synced supervisor and exits 2.
+
+| Caller | Relation | Switched | Why |
+| --- | --- | --- | --- |
+| `policy.normalize_repo_path` | `normalize` | yes | Same answer on every input. |
+| `policy.path_matches_prefix` | `in_allowed` with one prefix | yes | Same answer. The name stays: the benchmark and tests import it. |
+| `policy.out_of_scope_paths` | `in_allowed`, for allowed and supervisor-owned entries alike | yes | Same answer. It reads owned entries as allowed paths (exact case, `a/**` literal), unlike `scope_violations`; that was already so, and its docstring now says it. |
+| `policy.scope_violations` | `in_owned`, then `in_allowed` on the resolved path | yes | Same answer. The handoff and supervisor-write exceptions stay in the caller. |
+| `models.owned_entry_prefix` (and `policy.owned_entry_prefix`) | `owned_prefix` | yes | Same answer. The names stay for the queue schema and the policy. |
+| `lane_admission.paths_overlap` | `overlaps` | yes | Same answer. The name stays for `run_lanes` and tests. |
+| `lane_plan.check_plan`: a child's path inside the slice's | `in_allowed` | yes | Same answer. |
+| `policy.meets_proof_level`, `policy.PROOF_LADDER`, `policy._PROOF_LEVELS` | `meets` and the generated ladder | yes | Same answer, including for an empty non-string value. `_PROOF_LEVELS` is removed. |
+| `policy.dependencies_satisfied` | `waiting_on` names none | yes | Same answer, on records the queue holds and ones it doesn't. |
+| `operator_status` `waiting_on_dependencies` | `waiting_on` | yes | Same answer. |
+| `policy.owned_digests` (with `_under_owned`, `_resolved_repo_path`) | `in_owned` | no | Difference 2 below. |
+| `lane_plan._owned_overlap` (with its helper `_overlaps`) | `overlaps`, per owned entry | no | Difference 1 below. |
+| `runner_profile._owned_prefix` | `owned_prefix` | no | Difference 3 below. |
+| `runner_profile._covers` | `in_allowed` | no | Difference 4 below. |
+| `models.ProofLevel` | the ladder | no | A static `Literal` type; tests hold it equal. |
+| `policy.blocked_slice_reports` | none | no | It reports `blocked` and `deferred` slices by status and entry condition, not a dependency relation. |
+| `lane_plan._cycle`, `local_board`'s link check | `cycles` | no | Other graphs (a plan's children, a board's links), and each names the first cycle it finds in a refusal message, which `cycles` would word differently ("What stays true" 7). |
+
+The differences, for the owner to decide. Each is pinned by a test that sweeps generated inputs, finds differences only in the class named, and checks a witness:
+
+1. **`lane_plan._owned_overlap` folds case with `lower`, the resolver and lane admission with `casefold`.** They differ where the two folds differ: `ß`, `ẞ`, `ﬁ`, `ς`. A child path is ASCII (`lane_plan._PATH`), but a supervisor-owned entry may not be: for the child path `strasse/x` and the owned entry `Straße/`, the plan check finds no overlap and the resolver finds one; likewise `file` and `ﬁle`. Neither choice is documented as deliberate; `casefold` refuses more, and equates `ß` with `ss`, which a case-insensitive file system may not.
+2. **`policy.owned_digests` hashes a path only when its resolved form is supervisor-owned**; the scope gate also counts the spelled form. For `automation/queue/../../src/x` and the owned entry `automation/queue`, the scope gate calls the path owned and `owned_digests` doesn't hash it. Its paths come from Git, which never reports `..`, so this is unreachable today and looks incidental.
+3. **`runner_profile._owned_prefix` keeps a single-star glob.** `automation/handoffs/*` stays `automation/handoffs/*` there (the resolver gives `automation/handoffs`), and so do `a/**/*`, `*` and `**`; `/` becomes `.` there and stays `/` in the resolver, and whitespace components differ. The queue schema refuses `*`, `**` and `/`, but not `a/*`. With the owned entry `automation/handoffs/*`, `_covers` doesn't see the handoff under it, so the runner profile denies `Edit(automation/handoffs/*)` whole, and that deny beats the allow rule for the runner's own handoff (`automation/handoffs/` and `automation/handoffs/**` are denied file by file, sparing it). This looks unintended: `owned_prefix`'s docstring says `a/*` owns all of `a` so the scope gate never owns less than that deny rule.
+4. **`runner_profile._covers` takes the handoff path as given**; `in_allowed` normalizes it. `_covers("automation/handoffs", "./automation/handoffs/h.json")` is false, `in_allowed` true. The supervisor passes a normalized repository-relative path, so this is unreachable today.
+
+Two things found on the way. `normalize` is not idempotent on a whitespace-only component: `a/ /` normalizes to `a/ `, and that to `a`. The scope gate normalizes twice before resolving `..`, and `in_owned` keeps exactly that, since stripping each component would change `in_allowed`'s answers. And the vocabulary's `attempt` is a lane's attempt record, with `lane` as its broader term, while this model's `Attempt` is broader than `Lane` (a `run_next` session is one too): the model names `lane` for `Lane` and leaves `Attempt` without a concept, so the vocabulary may want a term for the broader sense.
 
 ### Cycles in the queue (RA-ONT-003)
 

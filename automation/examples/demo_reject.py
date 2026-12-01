@@ -19,7 +19,7 @@ Run it from the repository root::
     uv run python automation/examples/demo_reject.py   # anywhere Boundroom is synced
 
 The supervisor it runs is this checkout's: the demo copies ``automation/supervisor``,
-``automation/schemas`` and ``automation/context`` into the temporary repository, because
+``automation/schemas``, ``automation/context`` and ``automation/ontology`` into the temporary repository, because
 ``evaluate_handoff.py`` treats the repository it sits in as the one it evaluates. Nothing in
 this checkout changes. The temporary directory is removed afterwards unless ``--keep`` is given.
 
@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
-SUPERVISOR_DIRS = ("automation/supervisor", "automation/schemas", "automation/context")
+SUPERVISOR_DIRS = ("automation/supervisor", "automation/schemas", "automation/context", "automation/ontology")
 EVALUATE_HANDOFF = "automation/supervisor/evaluate_handoff.py"
 HANDOFF_SCHEMA = "automation/schemas/handoff.schema.json"
 QUEUE_SCHEMA = "automation/schemas/slice.schema.json"

@@ -7,11 +7,12 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ValidationError
 
+from automation.ontology import resolver
 from automation.schemas import models
 from automation.schemas.models import Handoff, SliceQueue
 
@@ -63,31 +64,19 @@ class CompletionDecision:
     missing_proof_level: bool = False
 
 
-_PROOF_LEVELS: tuple[str, ...] = (
-    "doc-only",
-    "domain-tested",
-    "build-tested",
-    "running-app-smoke",
-    "flow-verified",
-    "screenshot-verified",
-    "device-verified",
-    "testflight-verified",
-)
-PROOF_LADDER = {level: rank for rank, level in enumerate(_PROOF_LEVELS)}
+# The proof ladder, each level's rank from 0 (doc-only). It comes from the vocabulary through the
+# generated automation/ontology/ladder.py, so it can't drift from terms.json.
+PROOF_LADDER = resolver.PROOF_LADDER
 
 
 def meets_proof_level(achieved: str, required: str) -> bool:
-    """Whether *achieved* is at or above *required* on ``PROOF_LADDER``.
+    """Whether *achieved* is at or above *required* on ``PROOF_LADDER``: ``resolver.meets``.
 
     Nothing required is always met, and an achieved level off the ladder never meets anything. An
     unknown *required* level ranks as ``doc-only``, so any known level meets it: the queue schema
     keeps an unknown level out of a validated queue.
     """
-    if not required:
-        return True
-    if not achieved or achieved not in PROOF_LADDER:
-        return False
-    return PROOF_LADDER[achieved] >= PROOF_LADDER.get(required, 0)
+    return resolver.meets(achieved, required)
 
 
 def verified_commits(head: str, handoff_commit_parent: Optional[str]) -> set[str]:
@@ -428,11 +417,8 @@ def active_slice(queue_data: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def dependencies_satisfied(slice_record: dict[str, Any], queue_data: dict[str, Any]) -> bool:
-    for dependency in slice_record["depends_on"]:
-        dependency_record = find_slice(queue_data, dependency)
-        if dependency_record is None or dependency_record["status"] != "done":
-            return False
-    return True
+    """Whether every slice *slice_record* depends on is ``done``: ``resolver.waiting_on`` names none."""
+    return not resolver.waiting_on(queue_data, slice_record["depends_on"])
 
 
 def slice_is_eligible(slice_record: dict[str, Any], queue_data: dict[str, Any]) -> bool:
@@ -580,33 +566,33 @@ def git_committed_paths(repo_root: Path, base_sha: str) -> list[str]:
 
 
 def normalize_repo_path(path: str) -> str:
-    return PurePosixPath(path.strip()).as_posix()
+    """*path* as every path rule reads it: ``resolver.normalize``."""
+    return resolver.normalize(path)
 
 
 def path_matches_prefix(path: str, prefix: str) -> bool:
-    normalized_path = normalize_repo_path(path)
-    normalized_prefix = normalize_repo_path(prefix)
-    if normalized_prefix == ".":
-        return True
-    return normalized_path == normalized_prefix or normalized_path.startswith(f"{normalized_prefix}/")
+    """Whether *path* is *prefix* or under it, exactly as written: ``resolver.in_allowed`` with one prefix."""
+    return resolver.in_allowed((prefix,), path)
 
 
 def out_of_scope_paths(
     dirty_paths: list[str], allowed_paths: list[str], supervisor_owned_paths: list[str], handoff: Optional[str] = None
 ) -> list[str]:
     """Paths outside the slice's allowed paths and the supervisor's own. The run's *handoff* is never
-    out of scope, wherever its directory is."""
+    out of scope, wherever its directory is.
+
+    Both lists are read as allowed paths are (``resolver.in_allowed``): exactly, so a supervisor-owned
+    ``a/**`` here is the literal prefix ``a/**``, unlike ``scope_violations``' ownership.
+    """
     own_handoff = normalize_repo_path(handoff) if handoff else None
-    unexpected: list[str] = []
-    for path in dirty_paths:
-        if normalize_repo_path(path) == own_handoff:
-            continue
-        if any(path_matches_prefix(path, prefix) for prefix in supervisor_owned_paths):
-            continue
-        if any(path_matches_prefix(path, prefix) for prefix in allowed_paths):
-            continue
-        unexpected.append(path)
-    return sorted(set(unexpected))
+    unexpected = {
+        path
+        for path in dirty_paths
+        if normalize_repo_path(path) != own_handoff
+        and not resolver.in_allowed(supervisor_owned_paths, path)
+        and not resolver.in_allowed(allowed_paths, path)
+    }
+    return sorted(unexpected)
 
 
 def owned_entry_prefix(entry: str) -> str:
@@ -647,25 +633,25 @@ def scope_violations(
     worktree during the run and found as it wrote them: ``run_next``'s queue file, which a claim
     rewrites. The supervisor never commits, so a caller passes them for uncommitted paths only.
 
-    Ownership ignores case and ``..`` steps, so ``Automation/Queue/x`` and ``docs/../automation/queue/x``
-    are still the supervisor's, and a path that leaves the repository is out of scope. Git never
-    reports such paths; a handoff's own lists may.
+    Ownership ignores case and ``..`` steps (``resolver.in_owned``), so ``Automation/Queue/x`` and
+    ``docs/../automation/queue/x`` are still the supervisor's, and a path that leaves the repository is
+    out of scope. Git never reports such paths; a handoff's own lists may. Allowed paths are read
+    exactly, against the resolved path (``resolver.in_allowed``).
     """
     own_handoff = normalize_repo_path(handoff) if handoff else None
     written = {normalize_repo_path(path).casefold() for path in supervisor_writes}
-    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
     violations: set[str] = set()
     for path in changed_paths:
         normalized = normalize_repo_path(path)
         if normalized == own_handoff:
             continue
-        resolved = _resolved_repo_path(normalized)
-        if _under_owned(resolved, owned) or resolved != normalized and _under_owned(normalized, owned):
+        if resolver.in_owned(supervisor_owned_paths, path):
             if normalized.casefold() not in written:
                 violations.add(normalized)
             continue
+        resolved = _resolved_repo_path(normalized)
         outside = resolved == ".." or resolved.startswith(("../", "/"))
-        if outside or not any(path_matches_prefix(resolved, prefix) for prefix in allowed_paths):
+        if outside or not resolver.in_allowed(allowed_paths, resolved):
             violations.add(normalized)
     return sorted(violations)
 
