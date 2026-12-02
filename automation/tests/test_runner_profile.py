@@ -236,7 +236,7 @@ class ChoiceTests(unittest.TestCase):
         both = {"BOUNDROOM_CLAUDE_PERMISSION_MODE": "acceptEdits", "BOUNDROOM_CLAUDE_PROFILE": "edits"}
         self.assertTrue(rp.configured({}, both))
         self.assertTrue(rp.configured({"runner_profile": "edits"}, {"BOUNDROOM_CLAUDE_PERMISSION_MODE": "acceptEdits"}))
-        # The pre-0.3.0 name keeps working until v0.6.0, as its deprecation warning says.
+        # The pre-0.3.0 name keeps working until v0.7.0, as its deprecation warning says.
         self.assertFalse(rp.configured({}, {"REPO_AUTOMATION_CLAUDE_PERMISSION_MODE": "bypassPermissions"}))
 
     def test_the_ceiling_flag_wins_over_its_variable(self) -> None:

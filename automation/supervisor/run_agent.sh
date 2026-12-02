@@ -5,7 +5,7 @@ set -euo pipefail
 # honoured when its new name is unset, so an operator's existing settings keep working; when both
 # are set, the new name wins. SPEC-009 RA-ENT-002: each legacy name warns, and legacy_removal
 # stops reading them. Keep it equal to LEGACY_ENV_REMOVAL in settings.py.
-legacy_removal="v0.6.0"
+legacy_removal="v0.7.0"
 legacy_warning() {
   local legacy_name="$1" new_name="$2"
   if [[ -n "${!new_name+x}" ]]; then
@@ -64,7 +64,7 @@ Runner selection:
 
 Legacy OWLORY_CODEX_BIN and each REPO_AUTOMATION_* name from before 0.3.0 are
 honoured when the BOUNDROOM_* name is unset, with a deprecation warning, until
-v0.6.0. The supervisor still exports REPO_AUTOMATION_SUPERVISOR_* and
+v0.7.0. The supervisor still exports REPO_AUTOMATION_SUPERVISOR_* and
 OWLORY_SUPERVISOR_* until then.
 USAGE
 }
@@ -266,7 +266,7 @@ export REPO_AUTOMATION_SUPERVISOR_SLICE_ID="$slice_id"
 export OWLORY_SUPERVISOR_CONTEXT_FILE="$context_file"
 export OWLORY_SUPERVISOR_HANDOFF_FILE="$handoff_file"
 export OWLORY_SUPERVISOR_SLICE_ID="$slice_id"
-# The REPO_AUTOMATION_SUPERVISOR_* and OWLORY_SUPERVISOR_* exports above end in v0.6.0
+# The REPO_AUTOMATION_SUPERVISOR_* and OWLORY_SUPERVISOR_* exports above end in v0.7.0
 # (SPEC-009 RA-ENT-002). A runner should read BOUNDROOM_SUPERVISOR_*.
 
 cd "$repo_root"

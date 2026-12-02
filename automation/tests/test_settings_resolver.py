@@ -318,9 +318,9 @@ class ChainTests(unittest.TestCase):
 
 class LegacyWarningTests(unittest.TestCase):
     def test_legacy_env_warnings_table(self) -> None:
-        runner = "warning: REPO_AUTOMATION_AGENT_RUNNER is deprecated and stops working in v0.6.0; use BOUNDROOM_AGENT_RUNNER"
-        codex = "warning: REPO_AUTOMATION_CODEX_BIN is deprecated and stops working in v0.6.0; use BOUNDROOM_CODEX_BIN."
-        owlory = "warning: OWLORY_CODEX_BIN is deprecated and stops working in v0.6.0; use BOUNDROOM_CODEX_BIN."
+        runner = "warning: REPO_AUTOMATION_AGENT_RUNNER is deprecated and stops working in v0.7.0; use BOUNDROOM_AGENT_RUNNER"
+        codex = "warning: REPO_AUTOMATION_CODEX_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_CODEX_BIN."
+        owlory = "warning: OWLORY_CODEX_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_CODEX_BIN."
         cases: list[tuple[str, dict[str, str], list[str]]] = [
             ("nothing set", {}, []),
             ("a legacy name alone", {"REPO_AUTOMATION_AGENT_RUNNER": "hermes"}, [runner + "."]),

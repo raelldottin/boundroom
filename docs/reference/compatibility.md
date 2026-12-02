@@ -47,11 +47,11 @@ When the old and the new name are both set, the new one wins, and the warning sa
 
 | What | Replacement | Warns | Stops working |
 | --- | --- | --- | --- |
-| The `REPO_AUTOMATION_*` variables an operator sets, from before 0.3.0 | The `BOUNDROOM_*` variable of the same setting | Yes, from `run_next.py` and `run_agent.sh` | v0.6.0 |
-| `OWLORY_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Yes, from `run_next.py` and `run_agent.sh` | v0.6.0 |
-| `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*`, which the supervisor sets for its runner | `BOUNDROOM_SUPERVISOR_*` | No; documented in the upgrade guide | v0.6.0 |
-| The manifest key `allow_owlory_specific`, which no longer opts out of anything | None: remove the key | Yes, from `Tools/boundroom-sync.sh` | v0.6.0 |
+| The `REPO_AUTOMATION_*` variables an operator sets, from before 0.3.0 | The `BOUNDROOM_*` variable of the same setting | Yes, from `run_next.py` and `run_agent.sh` | v0.7.0 |
+| `OWLORY_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Yes, from `run_next.py` and `run_agent.sh` | v0.7.0 |
+| `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*`, which the supervisor sets for its runner | `BOUNDROOM_SUPERVISOR_*` | No; documented in the upgrade guide | v0.7.0 |
+| The manifest key `allow_owlory_specific`, which no longer opts out of anything | None: remove the key | Yes, from `Tools/boundroom-sync.sh` | v0.7.0 |
 | `Tools/repo-automation-sync.sh` | `Tools/boundroom-sync.sh` | A notice that it was renamed, every time it runs | Not decided |
 | The lock name `automation/repo-automation.lock` | `automation/boundroom.lock` | No; renaming it is the consumer owner's change | Not decided |
 
-The deprecations in the first four rows first ship in v0.5.0, with a warning where the table says so. No release before it carried them, so step 3 moved their removal from v0.5.0 to v0.6.0.
+The deprecations in the first four rows first ship in v0.5.0, with a warning where the table says so. No release before it carried them, so step 3 moved their removal from v0.5.0 to v0.6.0. The owner then kept them through v0.6.0 (2026-12-02), so the supervisor variables, which can't warn, aren't removed in the same release that ships supervised lanes; they stop working in v0.7.0.

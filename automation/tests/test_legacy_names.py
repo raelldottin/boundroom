@@ -1,4 +1,4 @@
-"""Legacy variable names warn before v0.6.0 stops reading them (SPEC-009 RA-ENT-002)."""
+"""Legacy variable names warn before v0.7.0 stops reading them (SPEC-009 RA-ENT-002)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from automation.supervisor import run_next, settings
-from automation.tests.test_compatibility_policy import sync_deprecated_keys
+from automation.tests.test_compatibility_policy import current_version, sync_deprecated_keys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UPGRADING = REPO_ROOT / "docs/workflows/upgrading.md"
@@ -42,6 +42,17 @@ def legacy_removal_versions(text: str) -> list[str]:
     return [version for line in text.splitlines() if OLD_NAMES.search(line) for version in removal_versions(line)]
 
 
+def unpublished_notes(changelog: str) -> str:
+    """The changelog's Unreleased section and the current version's: the notes a release still publishes.
+
+    Older sections are notes already published with their release, so a later change of the removal
+    release doesn't rewrite them.
+    """
+    current = "{}.{}.{}".format(*current_version())
+    sections = changelog.split("\n## ")
+    return "\n".join(part for part in sections[1:] if part.startswith(("Unreleased", f"{current} ")))
+
+
 def operator_legacy_names() -> dict[str, str]:
     """Every legacy name an operator might set, mapped to its replacement."""
     return {
@@ -62,7 +73,7 @@ class LegacyEnvWarningTests(unittest.TestCase):
         for name, replacement in operator_legacy_names().items():
             with self.subTest(name=name):
                 self.assertEqual(
-                    [f"warning: {name} is deprecated and stops working in v0.6.0; use {replacement}."],
+                    [f"warning: {name} is deprecated and stops working in v0.7.0; use {replacement}."],
                     settings.legacy_env_warnings({name: "x"}),
                 )
 
@@ -104,7 +115,7 @@ class LegacyEnvWarningTests(unittest.TestCase):
                 code = run_next.main(["--dry-run", "--queue", str(queue)], repo_root=Path(directory), environ=environ)
         self.assertEqual(0, code)
         self.assertEqual(
-            "warning: REPO_AUTOMATION_HERMES_BIN is deprecated and stops working in v0.6.0; use BOUNDROOM_HERMES_BIN.",
+            "warning: REPO_AUTOMATION_HERMES_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_HERMES_BIN.",
             stderr.getvalue().splitlines()[0],
         )
         self.assertEqual("stop: no eligible queued slice found.\n", stdout.getvalue())
@@ -121,9 +132,21 @@ class UpgradeGuideTests(unittest.TestCase):
         """Each page that tells a reader when the old names stop working moves with settings.py."""
         for page in REMOVAL_PAGES:
             with self.subTest(page=page):
-                found = legacy_removal_versions((REPO_ROOT / page).read_text(encoding="utf-8"))
+                text = (REPO_ROOT / page).read_text(encoding="utf-8")
+                found = legacy_removal_versions(unpublished_notes(text) if page == "CHANGELOG.md" else text)
                 self.assertTrue(found, f"{page} no longer says when the old names stop working")
                 self.assertEqual({settings.LEGACY_ENV_REMOVAL}, set(found))
+
+    def test_only_the_unpublished_changelog_notes_are_held_to_the_current_removal_release(self) -> None:
+        current = "{}.{}.{}".format(*current_version())
+        changelog = (
+            "# Changelog\n\n## Unreleased\n\n- a\n\n"
+            f"## {current} (2026-01-01)\n\n- b\n\n## 0.0.1 (2025-01-01)\n\n- `OWLORY_CODEX_BIN` stops working in v9.9.0.\n"
+        )
+        notes = unpublished_notes(changelog)
+        self.assertIn("- a", notes)
+        self.assertIn("- b", notes)
+        self.assertNotIn("v9.9.0", notes)
 
     def test_the_removal_pattern_skips_other_releases(self) -> None:
         self.assertEqual(["v9.9.0"], removal_versions("It stops working in v9.9.0. Releases up to v0.4.0 have none."))
