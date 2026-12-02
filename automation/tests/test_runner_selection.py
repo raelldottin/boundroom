@@ -38,15 +38,19 @@ LOGIN = ("/usr/bin/login", "/usr/bin/login -fpl someone")
 
 
 class RunnerSelectionTests(unittest.TestCase):
-    def run_wrapper(self, ancestry: list[tuple[str, str]], runner: Optional[str] = None, **extra_env: str):
+    def run_wrapper(
+        self, ancestry: list[tuple[str, str]], runner: Optional[str] = None, repo: Optional[Path] = None, **extra_env: str
+    ):
         """Run the wrapper under ``ancestry`` with every agent CLI absent.
 
         Each runner's branch names its own missing CLI, so the stderr says which runner was
-        selected without any agent being launched.
+        selected without any agent being launched. ``repo`` is the repository root to pass;
+        by default a directory with a ``.git`` directory.
         """
         temp = Path(tempfile.mkdtemp(prefix="runner-selection-"))
-        repo = temp / "repo"
-        (repo / ".git").mkdir(parents=True)
+        if repo is None:
+            repo = temp / "repo"
+            (repo / ".git").mkdir(parents=True)
         (temp / "prompt.md").write_text("prompt", encoding="utf-8")
         (temp / "context.json").write_text("{}", encoding="utf-8")
         tree = temp / "tree.tsv"
@@ -141,6 +145,23 @@ class RunnerSelectionTests(unittest.TestCase):
             with self.subTest(runner=runner):
                 self.assertSelected(runner, self.run_wrapper([SHELL, LOGIN], runner=runner))
                 self.assertSelected(runner, self.run_wrapper([], runner=runner))
+
+    def test_a_linked_worktree_is_a_git_checkout(self) -> None:
+        """A supervised lane runs in a linked worktree, whose ``.git`` is a file (RA-LANE-011 found this)."""
+        temp = Path(tempfile.mkdtemp(prefix="linked-worktree-"))
+        main, lane = temp / "main", temp / "lane"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "init", "-q", str(main)], check=True)
+        subprocess.run([*git, "-C", str(main), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", "-b", "lane", str(lane)], check=True)
+        self.assertTrue((lane / ".git").is_file())
+        self.assertSelected("claude", self.run_wrapper([SHELL, LOGIN], runner="claude", repo=lane))
+
+    def test_a_root_without_git_is_still_refused(self) -> None:
+        bare = Path(tempfile.mkdtemp(prefix="not-a-checkout-"))
+        result = self.run_wrapper([SHELL, LOGIN], runner="claude", repo=bare)
+        self.assertEqual(66, result.returncode, result.stderr)
+        self.assertIn("Repo root is not a Git checkout", result.stderr)
 
     def test_headless_without_an_explicit_runner_fails_closed_even_with_every_cli_installed(self) -> None:
         """The old `auto` picked Codex here because it was on PATH. There is no original agent."""

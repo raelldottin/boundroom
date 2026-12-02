@@ -225,7 +225,8 @@ if [[ -z "$repo_root" ]] || [[ "$sandbox_probe" == "0" &&
   exit 64
 fi
 
-if [[ ! -d "$repo_root/.git" ]]; then
+# -e, not -d: in a linked worktree, such as a supervised lane's, .git is a file naming the real one.
+if [[ ! -e "$repo_root/.git" ]]; then
   echo "Repo root is not a Git checkout: $repo_root" >&2
   exit 66
 fi
