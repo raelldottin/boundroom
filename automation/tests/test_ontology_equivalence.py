@@ -10,17 +10,19 @@ suffixes, empty lists, ``.`` meaning everything, absolute paths, whitespace comp
 variants including ``ß``, ``ẞ``, ``ﬁ``, ``ς`` and ``İ``, whose ``lower`` and ``casefold`` differ or
 agree) and seeded random combinations of them. Standard library only.
 
-Callers that were not switched, because their answers differ, are pinned the same way: they agree
-with the resolver everywhere except on a stated class of inputs, and a witness input shows both
-answers. ``docs/architecture/information-hierarchy.md`` lists each one for the owner to decide.
+Four callers gave different answers on some inputs, and the owner chose the resolver's (#349). They are
+pinned the same way: the live caller agrees with the resolver everywhere, its legacy copy everywhere
+except on a stated class of inputs, and a witness input shows both answers.
+``docs/architecture/information-hierarchy.md`` lists each one.
 """
 
 from __future__ import annotations
 
 import posixpath
 import random
+import tempfile
 import unittest
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Collection, Iterator, Optional, Sequence
 
 from automation.ontology import resolver
@@ -533,85 +535,112 @@ class DependencyEquivalenceTest(Equivalence):
                 self.assertEqual(expected, resolver.blocked_by(queue, slice_id), (queue, slice_id))
 
 
-# --- Callers not switched: where and how they differ ----------------------------------------------
+# --- Callers changed to the resolver: live == resolver, and the legacy copy differed only as named ---
 
 
-class NotSwitchedTest(Equivalence):
-    """Each caller left as it is agrees with the resolver except on the inputs named, which the owner decides."""
+class ChangedCallerTest(Equivalence):
+    """Callers whose answers changed when they moved onto the resolver (the owner's decision on #349).
+
+    Each live caller agrees with the resolver on every input. Its legacy copy agrees too, except on a
+    stated class of inputs, and a witness shows the old answer and the new one.
+    """
 
     def sweep(self, cases: Iterator[tuple[Any, ...]], old: Any, new: Any, differs: Any) -> int:
         """*old* and *new* agree on every case *differs* doesn't flag; returns how many cases differed."""
         differed = 0
         for case in cases:
-            same = old(*case) == new(*case)
-            if not same:
+            if old(*case) != new(*case):
                 differed += 1
                 self.assertTrue(differs(*case), f"an unlisted difference: {case!r}: {old(*case)!r} != {new(*case)!r}")
         return differed
 
-    def test_lane_plans_owned_overlap_folds_with_lower_not_casefold(self) -> None:
-        def old(path: str, owned: list[str]) -> bool:
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.empty = Path(directory.name) / "repo"
+        self.empty.mkdir()
+
+    def test_lane_plans_owned_overlap_folds_case_as_the_scope_gate_does(self) -> None:
+        def live(path: str, owned: list[str]) -> bool:
             return lane_plan._owned_overlap(path, owned) is not None
 
         def new(path: str, owned: list[str]) -> bool:
             return any(resolver.overlaps([path], [resolver.owned_prefix(entry)]) for entry in owned)
 
+        def old(path: str, owned: list[str]) -> bool:
+            return legacy_owned_overlap(path, owned) is not None
+
         def differs(path: str, owned: list[str]) -> bool:
-            return has_case_trap(path, *owned)
+            return has_case_trap(path, *owned)  # lower() and casefold() differ: ß, ẞ, ﬁ, ς
 
         rng = random.Random(SEED + 8)
         cases = [(random_path(rng), random_owned(rng)) for _ in range(RANDOM_CASES)]
-        self.assertAgree(iter(cases), lambda p, o: legacy_owned_overlap(p, o) is not None, old)
+        self.assertAgree(iter(cases), live, new)
         self.assertGreater(self.sweep(iter(cases), old, new, differs), 0)
-        # A child path is ASCII (lane_plan._PATH), but a supervisor-owned entry may not be.
-        self.assertIsNone(lane_plan._owned_overlap("strasse/x", ["Straße/"]))
-        self.assertTrue(resolver.overlaps(["strasse/x"], [resolver.owned_prefix("Straße/")]))
-        self.assertIsNone(lane_plan._owned_overlap("file", ["ﬁle"]))
-        self.assertTrue(resolver.overlaps(["file"], ["ﬁle"]))
+        self.assertEqual(
+            (None, "Straße/"),
+            (legacy_owned_overlap("strasse/x", ["Straße/"]), lane_plan._owned_overlap("strasse/x", ["Straße/"])),
+        )
+        self.assertEqual((None, "ﬁle"), (legacy_owned_overlap("file", ["ﬁle"]), lane_plan._owned_overlap("file", ["ﬁle"])))
 
-    def test_owned_digests_hashes_by_the_resolved_path_alone(self) -> None:
+    def test_owned_digests_takes_a_path_the_scope_gate_calls_owned_by_either_spelling(self) -> None:
+        def live(path: str, owned: list[str]) -> bool:
+            return policy.normalize_repo_path(path) in policy.owned_digests(self.empty, [path], owned)
+
+        def new(path: str, owned: list[str]) -> bool:
+            return resolver.in_owned(owned, path)
+
         def differs(path: str, owned: list[str]) -> bool:
+            # Only the spelled path is owned: the legacy copy looked at the resolved path alone.
             spelled = legacy_normalize_repo_path(path)
             return legacy_under_owned(spelled, [legacy_owned_entry_prefix(entry).casefold() for entry in owned])
 
         rng = random.Random(SEED + 9)
         cases = [(random_path(rng), random_owned(rng)) for _ in range(RANDOM_CASES)]
         cases += [(path, list(OWNED_ENTRIES[:2])) for path in HAND_PATHS]
-        self.assertGreater(self.sweep(iter(cases), legacy_owned_digest_selects, lambda p, o: resolver.in_owned(o, p), differs), 0)
+        self.assertAgree(iter(cases), live, new)
+        self.assertGreater(self.sweep(iter(cases), legacy_owned_digest_selects, new, differs), 0)
         owned = ["automation/queue"]
-        self.assertFalse(legacy_owned_digest_selects("automation/queue/../../src/x", owned))
-        self.assertTrue(resolver.in_owned(owned, "automation/queue/../../src/x"))
+        witness = "automation/queue/../../src/x"
+        self.assertEqual((False, True), (legacy_owned_digest_selects(witness, owned), live(witness, owned)))
 
-    def test_the_runner_profiles_owned_prefix_keeps_single_star_globs_and_reads_the_root_as_everything(self) -> None:
-        def differs(entry: str) -> bool:
+    def test_the_runner_profile_spares_the_handoff_under_the_prefix_the_scope_gate_owns(self) -> None:
+        def live(entry: str, handoff: str) -> bool:
+            # In an empty repository a spared entry walks no files, so it leaves no deny rule.
+            return runner_profile._owned_denies([entry], handoff, self.empty) == []
+
+        def new(entry: str, handoff: str) -> bool:
+            prefix, target = resolver.owned_prefix(entry), posixpath.normpath(resolver.normalize(handoff))
+            outside = posixpath.isabs(prefix) or posixpath.normpath(prefix).split("/")[0] == ".."
+            return bool(handoff) and not outside and resolver.in_allowed([prefix], target)
+
+        def old(entry: str, handoff: str) -> bool:
+            return bool(handoff) and legacy_covers(legacy_runner_owned_prefix(entry), handoff)
+
+        def differs(entry: str, handoff: str) -> bool:
+            # The legacy copy kept a single-star glob, read "/" as everything, kept whitespace
+            # components, and took the handoff as spelled; the resolver does none of these.
             normal = legacy_normalize_repo_path(entry)
-            return "*" in normal or normal in ("/", "//") or any(part.strip() != part for part in normal.split("/"))
+            glob = "*" in normal or normal in ("/", "//") or any(part.strip() != part for part in normal.split("/"))
+            outside = posixpath.isabs(normal) or posixpath.normpath(normal).split("/")[0] == ".."
+            return glob or outside or posixpath.normpath(legacy_normalize_repo_path(handoff)) != handoff
 
-        entries = [(entry,) for entry in OWNED_ENTRIES] + [(p,) for pair in path_pairs() for p in pair]
-        self.assertAgree(iter(entries), legacy_runner_owned_prefix, runner_profile._owned_prefix)
-        self.assertGreater(self.sweep(iter(entries), runner_profile._owned_prefix, resolver.owned_prefix, differs), 0)
+        rng = random.Random(SEED + 10)
+        cases = [
+            (rng.choice(OWNED_ENTRIES) if rng.random() < 0.5 else random_path(rng), random_path(rng)) for _ in range(RANDOM_CASES)
+        ]
+        cases += [(entry, handoff) for entry in OWNED_ENTRIES for handoff in HAND_PATHS]
+        self.assertAgree(iter(cases), live, new)
+        self.assertGreater(self.sweep(iter(cases), old, new, differs), 0)
         witnesses = {
-            "automation/handoffs/*": ("automation/handoffs/*", "automation/handoffs"),
-            "**": ("**", "."),
-            "*": ("*", "."),
-            "a/**/*": ("a/**/*", "a"),
-            "/": (".", "/"),
+            ("automation/handoffs/*", "automation/handoffs/h.json"): (False, True),
+            ("automation/handoffs", "./automation/handoffs/h.json"): (False, True),
+            ("automation/handoffs", "docs/../automation/handoffs/h.json"): (False, True),
+            ("a/**/*", "a/b/h.json"): (False, True),
         }
-        for entry, (old, new) in witnesses.items():
-            with self.subTest(entry=entry):
-                self.assertEqual((old, new), (runner_profile._owned_prefix(entry), resolver.owned_prefix(entry)))
-
-    def test_the_runner_profiles_covers_takes_the_handoff_path_as_given(self) -> None:
-        def new(prefix: str, path: str) -> bool:
-            return resolver.in_allowed([prefix], path)
-
-        def differs(prefix: str, path: str) -> bool:
-            return legacy_normalize_repo_path(prefix) != prefix or legacy_normalize_repo_path(path) != path
-
-        self.assertAgree(path_pairs(), legacy_covers, runner_profile._covers)
-        self.assertGreater(self.sweep(path_pairs(), runner_profile._covers, new, differs), 0)
-        self.assertFalse(runner_profile._covers("automation/handoffs", "./automation/handoffs/h.json"))
-        self.assertTrue(resolver.in_allowed(["automation/handoffs"], "./automation/handoffs/h.json"))
+        for (entry, handoff), answers in witnesses.items():
+            with self.subTest(entry=entry, handoff=handoff):
+                self.assertEqual(answers, (old(entry, handoff), live(entry, handoff)))
 
     def test_normalize_is_not_idempotent_on_whitespace_components(self) -> None:
         # Not a difference between a caller and the resolver, but why in_owned normalizes twice.

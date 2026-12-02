@@ -157,15 +157,10 @@ def path_problem(path: str) -> Optional[str]:
     return None
 
 
-def _overlaps(first: str, second: str) -> bool:
-    return policy.path_matches_prefix(first, second) or policy.path_matches_prefix(second, first)
-
-
 def _owned_overlap(path: str, supervisor_owned_paths: Sequence[str]) -> Optional[str]:
-    """The supervisor-owned entry *path* overlaps, compared without case, or None."""
-    folded = path.lower()
+    """The supervisor-owned entry *path* overlaps, ignoring case as the scope gate does (``resolver.overlaps``), or None."""
     for entry in supervisor_owned_paths:
-        if _overlaps(folded, policy.owned_entry_prefix(entry).lower()):
+        if resolver.overlaps((path,), (resolver.owned_prefix(entry),)):
             return entry
     return None
 

@@ -241,7 +241,7 @@
         "policy.scope_violations",
         "policy.owned_digests",
         "lane_plan.check_plan",
-        "runner_profile._covers"
+        "runner_profile._owned_denies"
       ]
     },
     {

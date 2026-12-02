@@ -26,8 +26,10 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Generator, Iterable, Iterator, Mapping, Optional
+
+from automation.ontology import resolver
 
 PROFILES = ("parent", "bounded", "edits", "unbounded", "custom")
 # Ordered by what runs without anyone's approval.
@@ -271,20 +273,6 @@ def _resolve_parent(parent_mode: Optional[str], reasons: list[str]) -> str:
 # --- the slice allowlist --------------------------------------------------------------------------
 
 
-def _owned_prefix(entry: str) -> str:
-    """A supervisor-owned entry as the path prefix the policy matches (``a/``, ``a/**`` and ``a`` alike)."""
-    prefix = PurePosixPath(entry.strip()).as_posix()  # drops "./" and doubled slashes, as policy.py does
-    while prefix.endswith("/**"):
-        prefix = prefix[:-3]
-    prefix = prefix.rstrip("/")  # only "/" and "//" still end in one: PurePosixPath dropped the rest
-    # As policy.normalize_repo_path reads it, so "./automation/handoffs/" covers the handoff too.
-    return PurePosixPath(prefix).as_posix() if prefix else "."
-
-
-def _covers(prefix: str, path: str) -> bool:
-    return prefix == "." or path == prefix or path.startswith(f"{prefix}/")
-
-
 def _owned_denies(owned: list[str], handoff: Optional[str], repo_root: Optional[Path]) -> list[str]:
     """Deny rules for the supervisor-owned paths, leaving the runner's own handoff writable.
 
@@ -292,11 +280,20 @@ def _owned_denies(owned: list[str], handoff: Optional[str], repo_root: Optional[
     example queue's ``automation/handoffs/``, would deny the handoff too. Such an entry is denied
     file by file instead: every file already under it except the handoff. Without the repository
     root the files can't be listed, so the entry stays denied whole: closed, not open.
+
+    An entry is read as the prefix the scope gate owns (``resolver.owned_prefix``): ``a/``, ``a/**``
+    and ``a/*`` are all ``a``. The handoff is read as the policy reads a path, with ``..`` resolved,
+    so ``./a/h.json`` and ``b/../a/h.json`` are ``a/h.json``. Case is compared exactly, unlike the
+    scope gate's ownership test: the walk's paths are spelled as the entry is, and the handoff is
+    spared only when its spelling is one of them.
     """
+    target = posixpath.normpath(resolver.normalize(handoff)) if handoff else None
     deny: list[str] = []
     for entry in owned:
-        prefix = _owned_prefix(entry)
-        if not handoff or not _covers(prefix, handoff) or repo_root is None:
+        prefix = resolver.owned_prefix(entry)
+        # An entry outside the repository (the queue schema refuses one) is never walked: denied whole.
+        outside = posixpath.isabs(prefix) or posixpath.normpath(prefix).split("/")[0] == ".."
+        if target is None or repo_root is None or outside or not resolver.in_allowed((prefix,), target):
             deny.append(f"Edit({entry})")
             continue
         base = repo_root / prefix  # pathlib drops a "." component, so "." walks the whole repository
@@ -305,7 +302,7 @@ def _owned_denies(owned: list[str], handoff: Optional[str], repo_root: Optional[
             subdirectories[:] = sorted(name for name in subdirectories if name != ".git")  # .git is denied whole
             for name in sorted(files):
                 relative = (Path(directory) / name).relative_to(repo_root).as_posix()
-                if relative != handoff:
+                if relative != target:
                     deny.append(f"Edit({relative})")
     return deny
 

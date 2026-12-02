@@ -427,6 +427,51 @@ class SliceSettingsTests(TempCase):
         deny = rp.slice_settings(SLICE, policy, choose("bounded"), handoff, root)["permissions"]["deny"]
         self.assertEqual(["Edit(automation/handoffs/a.json)", "Edit(automation/handoffs/sub/b.json)", *self.FIXED_DENIES], deny)
 
+    def test_a_single_star_owned_glob_over_the_handoff_is_denied_file_by_file(self) -> None:
+        # The scope gate reads automation/handoffs/* as all of automation/handoffs (resolver.owned_prefix).
+        # Denied whole, Edit(automation/handoffs/*) beat the allow rule for the runner's own handoff.
+        handoff = "automation/handoffs/h.json"
+        root = self.tmp / "repo"
+        for name in ("automation/handoffs/a.json", "automation/handoffs/sub/b.json", handoff, "src/app.py"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("{}", encoding="utf-8")
+        policy = {"supervisor_owned_paths": ["automation/handoffs/*"]}
+        deny = rp.slice_settings(SLICE, policy, choose("bounded"), handoff, root)["permissions"]["deny"]
+        self.assertEqual(["Edit(automation/handoffs/a.json)", "Edit(automation/handoffs/sub/b.json)", *self.FIXED_DENIES], deny)
+
+    def test_a_handoff_spelled_with_dot_slash_or_dot_dot_is_still_the_handoff(self) -> None:
+        # As the policy reads paths: ./automation/handoffs/h.json and docs/../automation/handoffs/h.json name
+        # automation/handoffs/h.json, so the owned directory is denied file by file and the handoff is spared.
+        root = self.tmp / "repo"
+        for name in ("automation/handoffs/a.json", "automation/handoffs/h.json"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("{}", encoding="utf-8")
+        policy = {"supervisor_owned_paths": ["automation/handoffs/"]}
+        for handoff in ("./automation/handoffs/h.json", "docs/../automation/handoffs/h.json"):
+            with self.subTest(handoff=handoff):
+                deny = rp.slice_settings(SLICE, policy, choose("bounded"), handoff, root)["permissions"]["deny"]
+                self.assertEqual(["Edit(automation/handoffs/a.json)", *self.FIXED_DENIES], deny)
+
+    def test_an_owned_entry_outside_the_repository_is_denied_whole_and_never_walked(self) -> None:
+        # owned_prefix keeps an absolute entry and "../x", so a walk from them would leave the repository.
+        root = self.tmp / "repo"
+        (root / "automation/handoffs").mkdir(parents=True)
+        (self.tmp / "elsewhere").mkdir()
+        (self.tmp / "elsewhere/secret.json").write_text("{}", encoding="utf-8")
+        outside = (self.tmp / "elsewhere").as_posix()
+        for entry, handoff in ((f"{outside}/", f"{outside}/h.json"), ("../elsewhere/", "../elsewhere/h.json")):
+            with self.subTest(entry=entry):
+                deny = rp.slice_settings(SLICE, {"supervisor_owned_paths": [entry]}, choose("bounded"), handoff, root)
+                self.assertEqual([f"Edit({entry})", *self.FIXED_DENIES], deny["permissions"]["deny"])
+
+    def test_an_owned_entry_spelled_in_another_case_than_the_handoff_stays_denied_whole(self) -> None:
+        # The walk's paths are spelled as the entry is, so the handoff could not be told apart from them.
+        root = self.tmp / "repo"
+        (root / "automation/handoffs").mkdir(parents=True)
+        policy = {"supervisor_owned_paths": ["Automation/Handoffs/"]}
+        deny = rp.slice_settings(SLICE, policy, choose("bounded"), "automation/handoffs/h.json", root)["permissions"]["deny"]
+        self.assertEqual(["Edit(Automation/Handoffs/)", *self.FIXED_DENIES], deny)
+
     def test_an_owned_entry_that_is_the_handoff_itself_is_not_denied(self) -> None:
         handoff = "automation/handoffs/h.json"
         root = self.tmp / "repo"

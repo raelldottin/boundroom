@@ -173,6 +173,15 @@ def test_a_child_path_that_overlaps_a_supervisor_owned_path_is_refused_whatever_
     )
 
 
+@pytest.mark.parametrize(("path", "entry"), [("strasse/x/", "Straße/"), ("file/", "ﬁle/")])
+def test_case_is_folded_as_the_scope_gate_folds_it_so_a_non_ascii_owned_entry_still_refuses(path, entry):
+    # casefold, as resolver.in_owned and lane admission fold: "ß" is "ss" and "ﬁ" is "fi"; lower() keeps both.
+    record = parent(allowed_paths=["."])
+    assert problems({"children": [child("lexer", path)]}, record, supervisor_owned_paths=[entry]) == (
+        f"child lexer: allowed path {path!r} overlaps supervisor-owned path {entry!r}",
+    )
+
+
 def test_a_child_path_that_reaches_a_symbolic_link_is_refused():
     assert problems({"children": [child("lexer", "src/link/")]}, symlinked_paths={"src/link/"}) == (
         "child lexer: allowed path 'src/link/' reaches a symbolic link",
