@@ -349,7 +349,7 @@
         "REPO_AUTOMATION_* variable",
         "OWLORY_* variable"
       ],
-      "definition": "An environment variable that sets a Boundroom setting. The `REPO_AUTOMATION_*` names from before 0.3.0, and `OWLORY_CODEX_BIN`, are read with a warning only while the `BOUNDROOM_*` name is unset, and stop working in v0.6.0.",
+      "definition": "An environment variable that sets a Boundroom setting. The `REPO_AUTOMATION_*` names from before 0.3.0, and `OWLORY_CODEX_BIN`, are read with a warning only while the `BOUNDROOM_*` name is unset, and stop working in v0.7.0.",
       "broader": [],
       "owner": "docs/reference/compatibility.md#current-deprecations"
     },

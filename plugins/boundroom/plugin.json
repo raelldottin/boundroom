@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "boundroom",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "Drive a repository's synced Boundroom supervisor: see what is next, run exactly one slice or one supervised run of lanes, evaluate a handoff, and sync a consumer through a pull request.",
   "author": {
     "name": "Raell Dottin",

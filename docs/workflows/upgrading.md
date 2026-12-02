@@ -72,7 +72,17 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
-### From 0.5.3 to the next release (unreleased)
+### From 0.5.3 to 0.6.0 (supervised lanes, a narrowed scope gate, security fixes)
+
+Sync as usual. What's new, and what a consumer needs to do:
+
+- **New directories in the sync.** It now ships `automation/ontology/` and `automation/vocabulary/`, which the supervisor imports, and `automation/.gitignore` (ignores Python bytecode; an existing one is kept). It also copies `automation/examples/demo_reject.py` once, as a template. **What to do:** a tool of your own that copies `automation/supervisor/`, `automation/schemas/` and `automation/context/` somewhere must copy `automation/ontology/` too.
+- **Supervised lanes, off until a queue turns them on.** `automation/supervisor/run_lanes.py` is new ([reference](../reference/run-lanes.md)). A queue without `policy.max_lanes` runs one lane at a time, and no queue enables `delegation`; doing either is a spend change a person approves. `run_next` is unchanged for a slice without `delegation`.
+- **The plugin's new `boundroom-run-lanes` skill** reaches you only when you update the plugin to `v0.6.0` (step 5 above).
+- **The deprecated names still work.** The `REPO_AUTOMATION_*` and `OWLORY_*` variables and the `allow_owlory_specific` manifest key were to stop working in this release. They're kept until v0.7.0 instead (see [Old names stop working in v0.7.0](#old-names-stop-working-in-v070)). Moving to their replacements now is still the thing to do.
+- **A runner profile with a single-star owned entry,** such as `automation/handoffs/*`, now lets the runner write its own handoff: the entry is denied file by file, as `automation/handoffs/` already was.
+
+The narrowed gate and the other behavior changes:
 
 A narrowed gate, under the compatibility policy's [security exception](../reference/compatibility.md#what-a-consumer-depends-on): a slice that changes any supervisor-owned path now fails as out of scope, wherever the path is and even inside the slice's `allowed_paths`, under `run_next`, `run_lanes` and `evaluate_handoff.py`. The run's own handoff, and the queue file as `run_next`'s claim wrote it, are the only exceptions. **What to do:** move any output a slice writes under an owned path to its `allowed_paths`, take owned paths out of `allowed_paths`, and have runners commit with `git add <path>` and `git commit -m`, not `git add -A` or `git commit -a`, which would commit the claim's queue write. You may edit the queue while a run goes on, and the decision report notes the edit. An edit that changes nothing the run could start next, such as a note on a done slice that no queued slice depends on, lets the run go on; one that adds or removes any slice, or changes a slice the run could still select or a slice such a slice depends on, stops the run for review, and the next run reads the edited queue. An edit to the queue's policy, to the running slice's own entry or to the status of a slice it depends on fails that slice. A queue whose `supervisor_owned_paths` has an entry naming the whole repository (`.`, `./`, `**`, `/**`) no longer loads: name the paths the supervisor owns instead. Nor does a queue or Kanban overlay whose `allowed_paths` or `supervisor_owned_paths` names a place outside the repository: an absolute path, one starting with `~/`, or one that climbs out with `..`. Write each relative to the repository's root. `run_lanes` needs Git 2.46 or later and exits 78 on an older one: install a newer Git, for example with your system's package manager or with [mise](https://mise.jdx.dev/getting-started.html). `run_next` also refuses a slice with `delegation` (exit 78), and `evaluate_handoff.py` rejects one whose contract at `--base-sha` has it (exit 1): run it with `run_lanes.py`. `evaluate_handoff.py` also rejects a handoff whose `status` is `blocked` or `failed` (exit 1), where before it could accept one and, without `--dry-run`, mark the slice `done`. Its report's `queue_status` is the handoff's own status, as `run_next` records it, and the queue is left as it was. **What to do:** close a slice with `evaluate_handoff.py` only from a handoff that reports `done`. If a script read exit 0 from a handoff that said `blocked` or `failed`, finish the work and write a `done` handoff, or record the slice's status through a reviewed change to the queue. See the [changelog](https://github.com/raelldottin/boundroom/blob/main/CHANGELOG.md).
 
@@ -103,7 +113,7 @@ Sync as usual. Two fixes change what a run does:
 - Under the default `bounded` runner profile, a runner can now write its handoff when the queue owns the handoff directory, as `automation/handoffs/` is in the example queue. In 0.5.0 such a slice always ended with no handoff.
 - A run that writes any other file in that directory, such as another slice's handoff, now fails as out of scope. This holds for every runner and profile. Before, the scope check skipped supervisor-owned paths, so a runner outside the `bounded` profile could write there unnoticed. This is a restriction under the compatibility policy's [security exception](../reference/compatibility.md#what-a-consumer-depends-on). **What to do:** if a runner writes anything besides its handoff in that directory, have it write that output under the slice's `allowed_paths` instead. In 0.5.1 to 0.5.3 the check skips a slice's own `allowed_paths`, so a slice that lists the handoff directory there can still write any file in it; the release after 0.5.3 no longer does (see below). Remove that entry, since from 0.5.1 the handoff stays writable without it. Nothing else in the consumer changes.
 
-`REPO_AUTOMATION_CLAUDE_PERMISSION_MODE`, set alone, overrides the runner profile again until v0.6.0. Telemetry's `service.version` in a consumer is the Boundroom commit its lock pins, or `unknown` when the lock names no full commit SHA. See the [changelog](https://github.com/raelldottin/boundroom/blob/main/CHANGELOG.md).
+`REPO_AUTOMATION_CLAUDE_PERMISSION_MODE`, set alone, overrides the runner profile again until v0.7.0. Telemetry's `service.version` in a consumer is the Boundroom commit its lock pins, or `unknown` when the lock names no full commit SHA. See the [changelog](https://github.com/raelldottin/boundroom/blob/main/CHANGELOG.md).
 
 ### From 0.4.x to 0.5.0 (a generic runner prompt)
 
@@ -116,14 +126,14 @@ The shipped `automation/prompts/base.md` no longer carries Owlory's layer rules 
 
 Until step 2, the old `base.md` and the new rules file both reach the runner, which repeats the rules but doesn't conflict. To roll back, restore the previous `base.md`; the rules file can stay.
 
-#### Old names stop working in v0.6.0
+#### Old names stop working in v0.7.0
 
-SPEC-009 RA-ENT-002 retires the names from before the 0.3.0 rename and the ones Owlory used. They keep working through the 0.5.x releases, and v0.6.0 stops reading or setting them, as the [compatibility policy](../reference/compatibility.md#how-something-is-retired) allows once a 0.5.x release has carried the warnings.
+SPEC-009 RA-ENT-002 retires the names from before the 0.3.0 rename and the ones Owlory used. They keep working through the 0.5.x releases, and v0.7.0 stops reading or setting them, as the [compatibility policy](../reference/compatibility.md#how-something-is-retired) allows once a 0.5.x release has carried the warnings.
 
 - **Variables you set.** `run_next.py` and `automation/supervisor/run_agent.sh` print a warning for each old name in the environment, naming its replacement. Rename them in your shell profile, CI and launchers. Run `python3 automation/supervisor/settings_view.py` to see any that are still in effect.
-- **Variables the supervisor sets for its runner.** It still exports the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` names until v0.6.0. A script a runner calls should read `BOUNDROOM_SUPERVISOR_*`.
+- **Variables the supervisor sets for its runner.** It still exports the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` names until v0.7.0. A script a runner calls should read `BOUNDROOM_SUPERVISOR_*`.
 
-| Old name | Replacement | Until v0.6.0 |
+| Old name | Replacement | Until v0.7.0 |
 | --- | --- | --- |
 | `REPO_AUTOMATION_AGENT_RUNNER` | `BOUNDROOM_AGENT_RUNNER` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
 | `REPO_AUTOMATION_CLAUDE_PERMISSION_MODE` | `BOUNDROOM_CLAUDE_PERMISSION_MODE` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
@@ -150,7 +160,7 @@ SPEC-009 RA-ENT-002 retires the names from before the 0.3.0 rename and the ones 
 
 - **An import writes only under `automation/` and `docs/workflows/`, and to `THIRD-PARTY-NOTICES.md`, `Tools/boundroom-sync.sh` and `Tools/repo-automation-sync.sh`.** Any other destination is refused, which protects every consumer's own code without naming it. The shipped manifest writes nowhere else.
 - **The queue, handoffs, proofs, smoke results, the lock and `automation/runner-rules.md` stay refused** inside those places, as before.
-- **`allow_owlory_specific` no longer opts out of anything.** An entry that sets it is checked like any other, with a warning, and v0.6.0 refuses the key.
+- **`allow_owlory_specific` no longer opts out of anything.** An entry that sets it is checked like any other, with a warning, and v0.7.0 refuses the key.
 
 #### Telemetry and removed services
 

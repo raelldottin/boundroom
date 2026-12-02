@@ -173,7 +173,7 @@ def configured(flags: Mapping[str, Any], environ: Mapping[str, str]) -> bool:
     mode and nothing else, so an operator who set it gets exactly what they asked for.
     """
     chose_profile = bool(flags.get("runner_profile") or environ.get(PROFILE_ENV))
-    # The pre-0.3.0 name still works until v0.6.0, as run_agent.sh and the deprecation warning say.
+    # The pre-0.3.0 name still works until v0.7.0, as run_agent.sh and the deprecation warning say.
     return chose_profile or not (environ.get(LEGACY_MODE_ENV) or environ.get(PRE_RENAME_MODE_ENV))
 
 
