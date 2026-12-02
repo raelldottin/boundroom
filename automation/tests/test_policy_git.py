@@ -122,6 +122,17 @@ class OwnedDigestsTest(GitTestCase):
         expected = {"automation/queue/slices.json": sha(b"{}\n"), "automation/handoffs/h.json": sha(b"h\n")}
         self.assertEqual(expected | {"automation/queue/gone.json": None}, digests)
 
+    def test_a_path_the_scope_gate_calls_owned_is_taken_by_either_spelling(self) -> None:
+        # The scope gate (resolver.in_owned) counts both the spelled and the resolved path, so these do too.
+        self.write("src/x.py", "x\n")
+        self.write("automation/queue/slices.json", "{}\n")
+        paths = ["automation/queue/../../src/x.py", "docs/../automation/queue/slices.json", "src/x.py"]
+        digests = policy.owned_digests(self.repo, paths, self.OWNED)
+        self.assertEqual(sorted(paths[:2]), sorted(digests))
+        self.assertEqual(
+            sorted(paths[:2]), sorted(path for path in paths if policy.scope_violations([path], ["."], self.OWNED, None))
+        )
+
     def test_a_changed_removed_or_replaced_file_is_changed(self) -> None:
         for name in ("a.json", "b.json", "c.json", "d.json"):
             self.write(f"automation/queue/{name}", "before\n")

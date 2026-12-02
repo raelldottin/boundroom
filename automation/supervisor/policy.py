@@ -611,12 +611,6 @@ def _resolved_repo_path(path: str) -> str:
     return posixpath.normpath(normalized) if normalized else normalized
 
 
-def _under_owned(path: str, owned_prefixes: Collection[str]) -> bool:
-    """Whether *path* is a supervisor-owned path, ignoring case: a case-insensitive file system writes there either way."""
-    folded = path.casefold()
-    return any(prefix == "." or folded == prefix or folded.startswith(f"{prefix}/") for prefix in owned_prefixes)
-
-
 def scope_violations(
     changed_paths: Collection[str],
     allowed_paths: Collection[str],
@@ -662,14 +656,14 @@ def owned_digests(root: Path, paths: Collection[str], supervisor_owned_paths: Co
     ``introduced_paths`` compares names, so an owned path already dirty before a run, such as a
     queue file an earlier slice's verdict left uncommitted, would hide a runner's edit to it. The
     supervisor takes these digests before the runner starts and again after, and judges a path
-    whose digest changed as changed by the run.
+    whose digest changed as changed by the run. A path is supervisor-owned here exactly when the scope
+    gate calls it so (``resolver.in_owned``).
     """
-    owned = [owned_entry_prefix(entry).casefold() for entry in supervisor_owned_paths]
     digests: dict[str, Optional[str]] = {}
     for path in paths:
-        normalized = normalize_repo_path(path)
-        if not _under_owned(_resolved_repo_path(normalized), owned):
+        if not resolver.in_owned(supervisor_owned_paths, path):
             continue
+        normalized = normalize_repo_path(path)
         target = root / normalized
         try:
             digests[normalized] = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else None
