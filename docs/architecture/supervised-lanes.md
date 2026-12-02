@@ -4,6 +4,8 @@ Status: **proposed** in the pull request that adds it. Merging that pull request
 
 Related: [SPEC-001](control-plane.md) section D (delegation), [the Symphony decision](symphony-decision.md) (RA-SYM-002, RA-SYM-003, RA-SYM-007), [SPEC-008](agent-agnostic-board.md) (the board is a store, not a scheduler), [SPEC-012](effectiveness-proof.md) (how a treatment is measured).
 
+Proposed extension, not implemented: [SPEC-016](batch-execution.md) maps runner-native batch work onto lanes and lane plans.
+
 ## The request
 
 The owner asked (2026-11-26) that Boundroom's lanes supervise dynamic workflows, and that the number of lanes scale with demand. Asked which lanes, the owner chose both:
