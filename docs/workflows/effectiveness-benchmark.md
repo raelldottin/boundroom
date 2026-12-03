@@ -85,6 +85,8 @@ HERMES_REVISION  HERMES_INFERENCE_PROVIDER  HERMES_INFERENCE_MODEL
 CLAUDECODE  CLAUDE_CODE  CLAUDE_CODE_ENTRYPOINT
 ```
 
+The old `REPO_AUTOMATION_*` runner names and `OWLORY_CODEX_BIN` are on the list too. They were removed in v0.7.0, and are handed on only so `run_agent.sh` refuses one an operator still sets, instead of the session quietly running another runner.
+
 Names, never patterns. `BOUNDROOM_*` would ship the next variable somebody adds under
 that prefix whatever ends up in it; the property worth having is that a variable nobody
 considered is **absent**. `TERMINAL_CWD` and `HERMES_HOME` are deliberately not on the list:
@@ -450,8 +452,8 @@ them:
   prompt for the lanes that get harness context.
 - The cell's workspace directory name, which is the agent's own cwd outside a cleanroom.
 - The `--slice-id` handed to `run_agent.sh`, which it exports as
-  `BOUNDROOM_SUPERVISOR_SLICE_ID` and `OWLORY_SUPERVISOR_SLICE_ID`. The pinned Hermes
-  path renders neither into a prompt, but the worker process has no use for the real name.
+  `BOUNDROOM_SUPERVISOR_SLICE_ID`. The pinned Hermes
+  path doesn't render it into a prompt, but the worker process has no use for the real name.
 
 What they carry instead is `TaskSpec.public_id`: `task-` plus twelve hex characters of
 `sha256(instance_id)`. Stable, so the same task is recognisable across lanes and repeats

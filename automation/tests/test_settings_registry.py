@@ -99,16 +99,20 @@ class CompletenessTests(unittest.TestCase):
             for path in root.rglob("*"):
                 if path.suffix in {".py", ".sh"} and path.is_file():
                     found |= set(ENV_NAME.findall(path.read_text(encoding="utf-8")))
-        # run_agent.sh builds the legacy names from a list of suffixes, so they aren't written out.
-        suffixes = re.search(r"for legacy_suffix in (.*?); do", RUN_AGENT.read_text(encoding="utf-8"), re.S)
+        # run_agent.sh builds the removed names it refuses from a list of suffixes, so they aren't written out.
+        suffixes = re.search(r"for removed_suffix in (.*?); do", RUN_AGENT.read_text(encoding="utf-8"), re.S)
         assert suffixes is not None
-        aliased = suffixes.group(1).replace("\\\n", " ").split()
-        found |= {f"REPO_AUTOMATION_{suffix}" for suffix in aliased}
-        self.assertEqual(set(), found - set(settings.env_names()), "variables with no registry entry")
-        for suffix in aliased:
-            with self.subTest(suffix=suffix):
-                setting = settings.env_names()[f"BOUNDROOM_{suffix}"]
-                self.assertIn(f"REPO_AUTOMATION_{suffix}", setting.legacy_env)
+        refused = {f"REPO_AUTOMATION_{suffix}" for suffix in suffixes.group(1).replace("\\\n", " ").split()}
+        found |= refused
+        registered = set(settings.env_names()) | set(settings.removed_env_names())
+        self.assertEqual(set(), found - registered, "variables with no registry entry")
+        # run_agent.sh refuses exactly the removed names an operator set, as run_next and run_lanes do.
+        operator_removed = {
+            name
+            for name, setting in settings.removed_env_names().items()
+            if setting.id not in settings.SUPERVISOR_EXPORTS and name.startswith("REPO_AUTOMATION_")
+        }
+        self.assertEqual(operator_removed, refused)
 
     def test_ps3_every_policy_overlay_and_memory_field_is_registered_or_explained(self) -> None:
         def fields(model: type[BaseModel], prefix: str) -> set[str]:
@@ -235,8 +239,6 @@ class DefaultsTests(unittest.TestCase):
         text = RUN_AGENT.read_text(encoding="utf-8")
         checked = set()
         for name, default in re.findall(r"\$\{(BOUNDROOM_[A-Z_]+):-((?:[^{}]|\{[^{}]*\})*)\}", text):
-            while default.startswith("${"):  # a legacy fallback such as ${OWLORY_CODEX_BIN:-codex}
-                default = default.split(":-", 1)[1][:-1]
             setting = settings.env_names()[name]
             with self.subTest(variable=name):
                 if default.startswith("$("):

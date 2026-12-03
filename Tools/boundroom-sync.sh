@@ -43,10 +43,9 @@ FORBIDDEN_SOURCE_FILES = {
 ALLOWED_DESTINATION_PREFIXES = ("automation/", "docs/workflows/")
 ALLOWED_DESTINATION_FILES = {"THIRD-PARTY-NOTICES.md", "Tools/boundroom-sync.sh", "Tools/repo-automation-sync.sh"}
 
-# A manifest key that used to let an entry ship a source on the list above. It no longer
-# does: an entry that sets it is checked like any other, with a warning, and from v0.7.0 the
-# key is refused.
-DEPRECATED_ENTRY_KEYS = {"allow_owlory_specific": "v0.7.0"}
+# A manifest key that used to let an entry ship a source on the list above. It stopped doing so in
+# v0.5.0, warned until v0.7.0, and is now refused, whatever its value, with the release that removed it.
+REMOVED_ENTRY_KEYS = {"allow_owlory_specific": "v0.7.0"}
 
 # Destinations a consumer owns outright, inside or outside the allowed places. The canonical
 # repository supplies both the file list and this tool, so without a destination check an
@@ -146,13 +145,9 @@ def parse_entry(raw: object, optional_components: dict[str, str] | None = None) 
     if kind not in {"file", "directory"}:
         raise SyncError(f"manifest entry {source!r} has unsupported kind {kind!r}")
 
-    for key, removal in sorted(DEPRECATED_ENTRY_KEYS.items()):
+    for key, removal in sorted(REMOVED_ENTRY_KEYS.items()):
         if key in raw:
-            print(
-                f"boundroom-sync: warning: manifest entry {source!r} sets {key}, which is deprecated and "
-                f"ignored; it will be refused from {removal}. Remove it from the manifest.",
-                file=sys.stderr,
-            )
+            raise SyncError(f"manifest entry {source!r} sets {key}, which was removed in {removal}. Remove it from the manifest.")
 
     if source in FORBIDDEN_SOURCE_FILES:
         raise SyncError(f"forbidden source is never shipped: {source}")

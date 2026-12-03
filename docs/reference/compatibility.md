@@ -39,7 +39,7 @@ The sync manifest, `automation/reusable-manifest.json`, isn't a consumer surface
 1. **Deprecate it, with a warning.** Using the old name or behavior prints a warning on stderr. The warning names the replacement and the release that stops accepting it. When a warning can't be printed, as with a variable the supervisor sets for its runner, the upgrade guide says so instead.
 2. **Record it.** The upgrade guide lists the old name and its replacement, and the table below lists the deprecation and its removal release.
 3. **Keep it working for at least one minor release.** A minor release may remove something only when a release before it, with a lower minor number, shipped the warning. If no release carried the warning before the planned minor, the removal moves to the following minor.
-4. **Remove it in a minor release**, and say so in that release's notes.
+4. **Remove it in a minor release**, say so in that release's notes, and move its row to [Removed](#removed).
 
 When the old and the new name are both set, the new one wins, and the warning says the old one is ignored.
 
@@ -47,11 +47,18 @@ When the old and the new name are both set, the new one wins, and the warning sa
 
 | What | Replacement | Warns | Stops working |
 | --- | --- | --- | --- |
-| The `REPO_AUTOMATION_*` variables an operator sets, from before 0.3.0 | The `BOUNDROOM_*` variable of the same setting | Yes, from `run_next.py` and `run_agent.sh` | v0.7.0 |
-| `OWLORY_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Yes, from `run_next.py` and `run_agent.sh` | v0.7.0 |
-| `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*`, which the supervisor sets for its runner | `BOUNDROOM_SUPERVISOR_*` | No; documented in the upgrade guide | v0.7.0 |
-| The manifest key `allow_owlory_specific`, which no longer opts out of anything | None: remove the key | Yes, from `Tools/boundroom-sync.sh` | v0.7.0 |
 | `Tools/repo-automation-sync.sh` | `Tools/boundroom-sync.sh` | A notice that it was renamed, every time it runs | Not decided |
 | The lock name `automation/repo-automation.lock` | `automation/boundroom.lock` | No; renaming it is the consumer owner's change | Not decided |
 
-The deprecations in the first four rows first ship in v0.5.0, with a warning where the table says so. No release before it carried them, so step 3 moved their removal from v0.5.0 to v0.6.0. The owner then kept them through v0.6.0 (2026-12-02), so the supervisor variables, which can't warn, aren't removed in the same release that ships supervised lanes; they stop working in v0.7.0.
+## Removed
+
+| What | Replacement | Using it now | Removed in |
+| --- | --- | --- | --- |
+| The `REPO_AUTOMATION_*` variables an operator sets, from before 0.3.0 | The `BOUNDROOM_*` variable of the same setting | Refused with exit 78 by `run_next.py`, `run_lanes.py` and `run_agent.sh` while the `BOUNDROOM_*` name is unset; a warning beside it | v0.7.0 |
+| `OWLORY_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Refused with exit 78, as above | v0.7.0 |
+| `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*`, which the supervisor sets for its runner | `BOUNDROOM_SUPERVISOR_*` | No longer set; a runner that reads them gets nothing | v0.7.0 |
+| The manifest key `allow_owlory_specific`, which no longer opts out of anything | None: remove the key | Refused by `Tools/boundroom-sync.sh`, whatever its value | v0.7.0 |
+
+These four first warned in v0.5.0. No release before it carried them, so step 3 moved their removal from v0.5.0 to v0.6.0, and the owner then kept them through v0.6.x (2026-12-02), so the supervisor variables, which can't warn, weren't removed in the release that shipped supervised lanes. The old names were removed in v0.7.0.
+
+After a removal, a name that would change what runs if it were silently ignored, such as the runner, an executable or a permission mode, is refused rather than ignored: the run stops before it claims anything and names the replacement. One that is set beside its replacement was already ignored, so it only warns.

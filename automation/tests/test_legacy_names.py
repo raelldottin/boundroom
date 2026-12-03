@@ -1,160 +1,313 @@
-"""Legacy variable names warn before v0.7.0 stops reading them (SPEC-009 RA-ENT-002)."""
+"""The names v0.7.0 removed are never read, and one still set is refused, not ignored (SPEC-009 RA-ENT-002).
+
+The `REPO_AUTOMATION_*` names from before 0.3.0 and `OWLORY_CODEX_BIN` chose the runner, an
+executable or a permission mode. Silently ignoring one would run a different runner, binary or mode
+than the operator asked for, so a run that finds one set, with its `BOUNDROOM_*` name unset, stops
+with exit 78 before it claims anything. Beside its new name it was already ignored, so it only warns.
+"""
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from automation.supervisor import run_next, settings
-from automation.tests.test_compatibility_policy import current_version, sync_deprecated_keys
+from automation.supervisor import run_lanes, run_next, settings
+from automation.tests.test_compatibility_policy import current_version, sync_removed_keys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+RUN_AGENT = REPO_ROOT / "automation/supervisor/run_agent.sh"
 UPGRADING = REPO_ROOT / "docs/workflows/upgrading.md"
-# Pages that name the release the old names stop working in. Each one must keep saying it.
+RELEASE = settings.REMOVED_ENV_RELEASE
+# Pages that told a reader when the old names stop working. Each must now say they were removed.
 REMOVAL_PAGES = (
     "CHANGELOG.md",
     "automation/README.md",
     "docs/architecture/enterprise-readiness.md",
+    "docs/reference/compatibility.md",
     "docs/reference/troubleshooting.md",
     "docs/workflows/boundroom.md",
     "docs/workflows/upgrading.md",
 )
-# A release right after "stop working in", "until" or "aliases in", or right before "refuses" or
-# "stops reading". Other releases a page mentions, such as "the first release after v0.4.0", don't match.
+# A promise that the old names still work until a later release: "stop working in", "until",
+# "aliases in", or a release that "refuses" or "stops reading" them.
 VERSION = r"`?(v\d+\.\d+\.\d+)`?"
-REMOVAL = re.compile(rf"(?:stops? working in|[Uu]ntil|aliases in) {VERSION}|{VERSION} (?:refuses|stops reading)")
-
-
-# A line about the retired names. Another deprecation's removal release, on a line of its own, isn't checked.
+PROMISE = re.compile(rf"(?:stops? working in|[Uu]ntil|aliases in) {VERSION}|{VERSION} (?:refuses|stops reading)")
+REMOVED = re.compile(rf"[Rr]emoved in {VERSION}")
+# A line about the retired names. Another deprecation's release, on a line of its own, isn't checked.
 OLD_NAMES = re.compile(r"REPO_AUTOMATION_|OWLORY_|allow_owlory_specific|Owlory|[Oo]ld (?:variable )?names?")
+# Every name an operator set before v0.7.0, and its replacement. Pinned here, not derived, so a name
+# dropped from the registry by mistake is caught.
+OPERATOR_NAMES = {
+    **{
+        f"REPO_AUTOMATION_{suffix}": f"BOUNDROOM_{suffix}"
+        for suffix in (
+            "AGENT_RUNNER",
+            "CODEX_BIN",
+            "CLAUDE_BIN",
+            "CLAUDE_PERMISSION_MODE",
+            "HERMES_BIN",
+            "HERMES_USAGE_DIR",
+            "HERMES_TRANSPORT",
+            "HERMES_MAX_TURNS",
+            "HERMES_SANDBOX_IMAGE",
+            "HERMES_PYTHON",
+            "SANDBOX_PROBE_COMMAND",
+        )
+    },
+    "OWLORY_CODEX_BIN": "BOUNDROOM_CODEX_BIN",
+}
+SUPERVISOR_EXPORTS = {
+    f"{prefix}_SUPERVISOR_{suffix}": f"BOUNDROOM_SUPERVISOR_{suffix}"
+    for prefix in ("REPO_AUTOMATION", "OWLORY")
+    for suffix in ("CONTEXT_FILE", "HANDOFF_FILE", "SLICE_ID")
+}
 
 
-def removal_versions(text: str) -> list[str]:
-    return [before or after for before, after in REMOVAL.findall(text)]
+def refusal(name: str, replacement: str) -> str:
+    return f"{name} was removed in {RELEASE} and is no longer read; set {replacement} instead, or unset {name}."
 
 
-def legacy_removal_versions(text: str) -> list[str]:
-    return [version for line in text.splitlines() if OLD_NAMES.search(line) for version in removal_versions(line)]
+def warning(name: str, replacement: str) -> str:
+    return f"warning: {name} was removed in {RELEASE} and is ignored; {replacement} is set. Unset {name}."
+
+
+def promises(text: str) -> list[str]:
+    return [before or after for line in text.splitlines() if OLD_NAMES.search(line) for before, after in PROMISE.findall(line)]
+
+
+def removals(text: str) -> list[str]:
+    return [found for line in text.splitlines() if OLD_NAMES.search(line) for found in REMOVED.findall(line)]
 
 
 def unpublished_notes(changelog: str) -> str:
     """The changelog's Unreleased section and the current version's: the notes a release still publishes.
 
-    Older sections are notes already published with their release, so a later change of the removal
-    release doesn't rewrite them.
+    Older sections are notes already published with their release, so they keep what they said.
     """
     current = "{}.{}.{}".format(*current_version())
     sections = changelog.split("\n## ")
     return "\n".join(part for part in sections[1:] if part.startswith(("Unreleased", f"{current} ")))
 
 
-def operator_legacy_names() -> dict[str, str]:
-    """Every legacy name an operator might set, mapped to its replacement."""
-    return {
-        name: setting.env
-        for setting in settings.SETTINGS
-        if setting.id not in settings.SUPERVISOR_EXPORTS and setting.env
-        for name in setting.legacy_env
-    }
+def unreleased_notes(changelog: str) -> str:
+    """The changelog's Unreleased section alone."""
+    return "\n".join(part for part in changelog.split("\n## ")[1:] if part.startswith("Unreleased"))
 
 
-class LegacyEnvWarningTests(unittest.TestCase):
-    def test_there_are_legacy_names_to_warn_about(self) -> None:
-        names = operator_legacy_names()
-        self.assertIn("REPO_AUTOMATION_AGENT_RUNNER", names)
-        self.assertEqual("BOUNDROOM_CODEX_BIN", names["OWLORY_CODEX_BIN"])
+def empty_queue(directory: str) -> Path:
+    example = json.loads((REPO_ROOT / "automation/examples/example-slices.json").read_text(encoding="utf-8"))
+    queue = Path(directory) / "slices.json"
+    queue.write_text(json.dumps({**example, "slices": []}), encoding="utf-8")
+    return queue
 
-    def test_each_legacy_name_warns_and_names_its_replacement(self) -> None:
-        for name, replacement in operator_legacy_names().items():
+
+class RegistryTests(unittest.TestCase):
+    def test_the_registry_lists_every_removed_name_with_its_replacement(self) -> None:
+        listed = {name: setting.env for setting in settings.SETTINGS for name in setting.removed_env}
+        self.assertEqual({**OPERATOR_NAMES, **SUPERVISOR_EXPORTS}, listed)
+
+    def test_no_setting_reads_a_removed_name(self) -> None:
+        for setting in settings.SETTINGS:
+            with self.subTest(setting=setting.id):
+                self.assertEqual((setting.env,) if setting.env else (), setting.env_names)
+
+    def test_a_removed_name_alone_never_reaches_the_value(self) -> None:
+        for name, replacement in OPERATOR_NAMES.items():
+            setting = next(s for s in settings.SETTINGS if s.env == replacement)
+            with self.subTest(name=name):
+                resolution = settings.resolve(setting.id, settings.Sources(environ={name: "from-old-name"}))
+                self.assertNotEqual("from-old-name", resolution.value)
+                self.assertNotIn(name, [step.name for step in resolution.chain])
+
+
+class RemovedEnvTests(unittest.TestCase):
+    def test_a_removed_name_alone_is_refused_naming_its_replacement(self) -> None:
+        for name, replacement in OPERATOR_NAMES.items():
             with self.subTest(name=name):
                 self.assertEqual(
-                    [f"warning: {name} is deprecated and stops working in v0.7.0; use {replacement}."],
-                    settings.legacy_env_warnings({name: "x"}),
+                    settings.RemovedEnv(refusals=(refusal(name, replacement),), warnings=()),
+                    settings.removed_env({name: "x"}),
                 )
 
-    def test_a_shadowed_legacy_name_says_it_is_ignored(self) -> None:
-        warnings = settings.legacy_env_warnings({"REPO_AUTOMATION_CLAUDE_BIN": "old", "BOUNDROOM_CLAUDE_BIN": "new"})
-        self.assertEqual(1, len(warnings))
-        self.assertTrue(
-            warnings[0].endswith("; BOUNDROOM_CLAUDE_BIN is also set, so REPO_AUTOMATION_CLAUDE_BIN is ignored."),
-            warnings[0],
-        )
+    def test_a_removed_name_beside_its_replacement_only_warns(self) -> None:
+        for name, replacement in OPERATOR_NAMES.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    settings.RemovedEnv(refusals=(), warnings=(warning(name, replacement),)),
+                    settings.removed_env({name: "old", replacement: "new"}),
+                )
 
-    def test_the_supervisors_own_exports_raise_no_warning(self) -> None:
-        exports = {
-            name: "x" for setting in settings.SETTINGS if setting.id in settings.SUPERVISOR_EXPORTS for name in setting.env_names
-        }
-        self.assertIn("OWLORY_SUPERVISOR_SLICE_ID", exports)
-        self.assertEqual([], settings.legacy_env_warnings(exports))
+    def test_an_empty_replacement_still_counts_as_set(self) -> None:
+        # An empty BOUNDROOM_* name always shadowed the old one, which therefore changed nothing.
+        found = settings.removed_env({"REPO_AUTOMATION_CLAUDE_BIN": "old", "BOUNDROOM_CLAUDE_BIN": ""})
+        self.assertEqual((), found.refusals)
+        self.assertEqual((warning("REPO_AUTOMATION_CLAUDE_BIN", "BOUNDROOM_CLAUDE_BIN"),), found.warnings)
 
-    def test_current_names_raise_no_warning(self) -> None:
+    def test_an_empty_removed_name_changes_nothing_and_says_nothing(self) -> None:
+        self.assertEqual(settings.RemovedEnv((), ()), settings.removed_env({"REPO_AUTOMATION_AGENT_RUNNER": ""}))
+
+    def test_the_old_names_the_supervisor_exported_raise_nothing(self) -> None:
+        # Only a runner of an old supervisor would have them; the nested-run check handles that.
+        self.assertEqual(settings.RemovedEnv((), ()), settings.removed_env({name: "x" for name in SUPERVISOR_EXPORTS}))
+
+    def test_current_names_raise_nothing(self) -> None:
         current = {setting.env: "x" for setting in settings.SETTINGS if setting.env}
-        self.assertEqual([], settings.legacy_env_warnings(current))
+        self.assertEqual(settings.RemovedEnv((), ()), settings.removed_env(current))
 
-    def test_run_agent_sh_names_the_same_removal_release(self) -> None:
-        """Its variable, usage text and comments, and the sync script's retired key, all move together."""
-        text = (REPO_ROOT / "automation/supervisor/run_agent.sh").read_text(encoding="utf-8")
-        self.assertIn(f'legacy_removal="{settings.LEGACY_ENV_REMOVAL}"', text)
-        self.assertEqual({settings.LEGACY_ENV_REMOVAL}, set(re.findall(r"v\d+\.\d+\.\d+", text)))
-        self.assertEqual(settings.LEGACY_ENV_REMOVAL, sync_deprecated_keys()["allow_owlory_specific"])
-
-    def test_run_next_prints_the_warnings_before_it_starts(self) -> None:
-        """A run on an empty queue, in the environment it is given, warns first and then stops cleanly."""
-        stderr, stdout = io.StringIO(), io.StringIO()
-        example = json.loads((REPO_ROOT / "automation/examples/example-slices.json").read_text(encoding="utf-8"))
-        with tempfile.TemporaryDirectory() as directory:
-            queue = Path(directory) / "slices.json"
-            queue.write_text(json.dumps({**example, "slices": []}), encoding="utf-8")
-            environ = {"REPO_AUTOMATION_HERMES_BIN": "hermes"}
-            with redirect_stderr(stderr), redirect_stdout(stdout):
-                code = run_next.main(["--dry-run", "--queue", str(queue)], repo_root=Path(directory), environ=environ)
-        self.assertEqual(0, code)
-        self.assertEqual(
-            "warning: REPO_AUTOMATION_HERMES_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_HERMES_BIN.",
-            stderr.getvalue().splitlines()[0],
+    def test_findings_come_in_registry_order(self) -> None:
+        found = settings.removed_env(
+            {"REPO_AUTOMATION_CODEX_BIN": "/new", "OWLORY_CODEX_BIN": "/old", "REPO_AUTOMATION_AGENT_RUNNER": "hermes"}
         )
-        self.assertEqual("stop: no eligible queued slice found.\n", stdout.getvalue())
+        self.assertEqual(
+            (
+                refusal("REPO_AUTOMATION_AGENT_RUNNER", "BOUNDROOM_AGENT_RUNNER"),
+                refusal("REPO_AUTOMATION_CODEX_BIN", "BOUNDROOM_CODEX_BIN"),
+                refusal("OWLORY_CODEX_BIN", "BOUNDROOM_CODEX_BIN"),
+            ),
+            found.refusals,
+        )
 
 
-class UpgradeGuideTests(unittest.TestCase):
-    def test_the_upgrade_guide_names_each_legacy_name_and_its_replacement(self) -> None:
+class EntryPointTests(unittest.TestCase):
+    def run_entry_point(self, main, environ: dict[str, str]) -> tuple[int, str, str]:
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            queue = empty_queue(directory)
+            with redirect_stderr(stderr), redirect_stdout(stdout):
+                code = main(["--dry-run", "--queue", str(queue)], repo_root=Path(directory), environ=environ)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_run_next_and_run_lanes_refuse_a_removed_name_before_they_start(self) -> None:
+        for label, main in (("run_next", run_next.main), ("run_lanes", run_lanes.main)):
+            with self.subTest(label):
+                code, stdout, stderr = self.run_entry_point(main, {"REPO_AUTOMATION_HERMES_BIN": "hermes"})
+                self.assertEqual(78, code)
+                self.assertEqual("", stdout)
+                self.assertEqual([f"stop: {refusal('REPO_AUTOMATION_HERMES_BIN', 'BOUNDROOM_HERMES_BIN')}"], stderr.splitlines())
+
+    def test_run_next_warns_about_a_shadowed_removed_name_and_carries_on(self) -> None:
+        environ = {"REPO_AUTOMATION_HERMES_BIN": "old", "BOUNDROOM_HERMES_BIN": "hermes"}
+        code, stdout, stderr = self.run_entry_point(run_next.main, environ)
+        self.assertEqual(0, code)
+        self.assertEqual(warning("REPO_AUTOMATION_HERMES_BIN", "BOUNDROOM_HERMES_BIN"), stderr.splitlines()[0])
+        self.assertEqual("stop: no eligible queued slice found.\n", stdout)
+
+
+class RunAgentTests(unittest.TestCase):
+    """run_agent.sh, run on its own, refuses the same names, and no longer exports the old ones."""
+
+    def run_wrapper(self, *args: str, **environ: str) -> subprocess.CompletedProcess[str]:
+        """Run the wrapper on a root that isn't a checkout, so anything that gets past the check stops with 66."""
+        env = {
+            key: value for key, value in os.environ.items() if not key.startswith(("BOUNDROOM_", "REPO_AUTOMATION_", "OWLORY_"))
+        }
+        env.update(environ)
+        argv = args or ("--repo-root", "/nonexistent/boundroom-root", "--sandbox-probe")
+        return subprocess.run(["bash", str(RUN_AGENT), *argv], env=env, capture_output=True, text=True, check=False)
+
+    def test_a_removed_name_alone_stops_run_agent_with_exit_78(self) -> None:
+        for name, replacement in OPERATOR_NAMES.items():
+            with self.subTest(name=name):
+                result = self.run_wrapper(**{name: "x"})
+                self.assertEqual(78, result.returncode, result.stderr)
+                self.assertEqual(refusal(name, replacement), result.stderr.strip())
+
+    def test_a_shadowed_removed_name_only_warns(self) -> None:
+        result = self.run_wrapper(REPO_AUTOMATION_AGENT_RUNNER="hermes", BOUNDROOM_AGENT_RUNNER="claude")
+        self.assertEqual(66, result.returncode, result.stderr)
+        self.assertIn(warning("REPO_AUTOMATION_AGENT_RUNNER", "BOUNDROOM_AGENT_RUNNER"), result.stderr)
+
+    def test_an_empty_replacement_still_counts_as_set(self) -> None:
+        result = self.run_wrapper(REPO_AUTOMATION_CLAUDE_BIN="old", BOUNDROOM_CLAUDE_BIN="")
+        self.assertEqual(66, result.returncode, result.stderr)
+        self.assertIn(warning("REPO_AUTOMATION_CLAUDE_BIN", "BOUNDROOM_CLAUDE_BIN"), result.stderr)
+
+    def test_an_empty_removed_name_changes_nothing_and_says_nothing(self) -> None:
+        result = self.run_wrapper(REPO_AUTOMATION_AGENT_RUNNER="")
+        self.assertEqual(66, result.returncode, result.stderr)
+        self.assertNotIn("removed in", result.stderr)
+
+    def test_help_still_prints_the_usage_with_a_removed_name_set(self) -> None:
+        """The usage says what v0.7.0 removed, so an operator who was refused can read it."""
+        result = self.run_wrapper("--help", REPO_AUTOMATION_CODEX_BIN="/opt/codex")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("were removed\nin v0.7.0", result.stderr)
+
+    def test_run_agent_names_the_same_release_and_reads_no_old_name(self) -> None:
+        text = RUN_AGENT.read_text(encoding="utf-8")
+        self.assertIn(f'removed_release="{RELEASE}"', text)
+        self.assertEqual({RELEASE}, set(re.findall(r"v\d+\.\d+\.\d+", text)))
+        self.assertNotRegex(text, r"export (REPO_AUTOMATION|OWLORY)_")
+        self.assertNotIn("${OWLORY_CODEX_BIN", text)
+
+    def test_the_sync_refuses_the_retired_manifest_key_from_the_same_release(self) -> None:
+        self.assertEqual({"allow_owlory_specific": RELEASE}, sync_removed_keys())
+
+
+class BenchmarkTests(unittest.TestCase):
+    """A benchmark run refuses a removed name before any session starts, instead of each session failing."""
+
+    def test_run_and_lanes_stop_with_exit_78_before_any_session(self) -> None:
+        from automation.benchmark import run as benchmark_run
+
+        for command in ("run", "lanes"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                stderr = io.StringIO()
+                environ = {"PATH": os.environ.get("PATH", ""), "REPO_AUTOMATION_HERMES_TRANSPORT": "stream-json"}
+                with unittest.mock.patch.dict(os.environ, environ, clear=True), redirect_stderr(stderr):
+                    code = benchmark_run.main([command, "--run-dir", directory, "--instances", "x"])
+                self.assertEqual(78, code)
+                self.assertEqual(
+                    [f"stop: {refusal('REPO_AUTOMATION_HERMES_TRANSPORT', 'BOUNDROOM_HERMES_TRANSPORT')}"],
+                    stderr.getvalue().splitlines(),
+                )
+                self.assertEqual([], list(Path(directory).iterdir()))
+
+
+class DocsTests(unittest.TestCase):
+    def test_the_upgrade_guide_names_each_removed_name_and_its_replacement(self) -> None:
         text = UPGRADING.read_text(encoding="utf-8")
         rows = dict(re.findall(r"^\| `([A-Z0-9_]+)` \| `([A-Z0-9_]+)` \|", text, re.MULTILINE))
-        every = {name: setting.env for setting in settings.SETTINGS if setting.env for name in setting.legacy_env}
+        every = {**OPERATOR_NAMES, **SUPERVISOR_EXPORTS}
         self.assertEqual(every, {name: rows.get(name) for name in every})
 
-    def test_the_docs_name_the_same_removal_release(self) -> None:
-        """Each page that tells a reader when the old names stop working moves with settings.py."""
+    def test_each_page_says_the_old_names_were_removed_and_none_promises_they_still_work(self) -> None:
         for page in REMOVAL_PAGES:
             with self.subTest(page=page):
                 text = (REPO_ROOT / page).read_text(encoding="utf-8")
-                found = legacy_removal_versions(unpublished_notes(text) if page == "CHANGELOG.md" else text)
-                self.assertTrue(found, f"{page} no longer says when the old names stop working")
-                self.assertEqual({settings.LEGACY_ENV_REMOVAL}, set(found))
+                # A published release's notes keep what they said, such as 0.6.0's "until v0.7.0".
+                current = unreleased_notes(text) if page == "CHANGELOG.md" else text
+                notes = unpublished_notes(text) if page == "CHANGELOG.md" else text
+                self.assertEqual([], promises(current), f"{page} still says the old names work until a release")
+                self.assertTrue(removals(notes), f"{page} doesn't say when the old names were removed")
+                self.assertEqual({RELEASE}, set(removals(notes)))
 
-    def test_only_the_unpublished_changelog_notes_are_held_to_the_current_removal_release(self) -> None:
+    def test_only_the_unpublished_changelog_notes_are_checked(self) -> None:
         current = "{}.{}.{}".format(*current_version())
         changelog = (
             "# Changelog\n\n## Unreleased\n\n- a\n\n"
             f"## {current} (2026-01-01)\n\n- b\n\n## 0.0.1 (2025-01-01)\n\n- `OWLORY_CODEX_BIN` stops working in v9.9.0.\n"
         )
+        self.assertEqual("Unreleased\n\n- a\n", unreleased_notes(changelog))
         notes = unpublished_notes(changelog)
         self.assertIn("- a", notes)
         self.assertIn("- b", notes)
         self.assertNotIn("v9.9.0", notes)
 
-    def test_the_removal_pattern_skips_other_releases(self) -> None:
-        self.assertEqual(["v9.9.0"], removal_versions("It stops working in v9.9.0. Releases up to v0.4.0 have none."))
-        self.assertEqual(["v9.9.0"], removal_versions("| Old name | Replacement | Until v9.9.0 |"))
-        self.assertEqual(["v9.9.0"], removal_versions("and v9.9.0 refuses the key."))
-        self.assertEqual([], removal_versions("The first release after v0.4.0 carries the warnings, and v0.5.0 too."))
-        other = "`Tools/repo-automation-sync.sh` stops working in v9.8.0.\n`OWLORY_CODEX_BIN` stops working in v9.9.0."
-        self.assertEqual(["v9.9.0"], legacy_removal_versions(other))
+    def test_the_patterns_skip_other_releases_and_other_deprecations(self) -> None:
+        self.assertEqual(["v9.9.0"], promises("`OWLORY_CODEX_BIN` stops working in v9.9.0. Releases up to v0.4.0 have none."))
+        self.assertEqual(["v9.9.0"], promises("| Old name | Replacement | Until v9.9.0 |"))
+        self.assertEqual([], promises("`Tools/repo-automation-sync.sh` stops working in v9.8.0."))
+        self.assertEqual(["v9.9.0"], removals("The old names were removed in `v9.9.0`."))
+        self.assertEqual([], removals("A flag was removed in v9.9.0."))
 
 
 if __name__ == "__main__":

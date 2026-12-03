@@ -72,6 +72,11 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
+### From 0.6.x to 0.7.0 (the old names are removed)
+
+- **Change the old names before you sync.** The `REPO_AUTOMATION_*` variables from before 0.3.0, `OWLORY_CODEX_BIN`, the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` exports and the manifest key `allow_owlory_specific` were removed in v0.7.0. A run stops with exit 78 when one of the variables is still set and its `BOUNDROOM_*` name isn't. [Old names removed in v0.7.0](#old-names-removed-in-v070) lists each replacement and what to change.
+- **No patch release after the removal.** `Tools/check_plugin_version.py` refuses a tag below a release main has already removed something in, so the next release from `main` is v0.7.0 or later.
+
 ### From 0.5.3 to 0.6.0 (supervised lanes, a narrowed scope gate, security fixes)
 
 Sync as usual. What's new, and what a consumer needs to do:
@@ -79,7 +84,7 @@ Sync as usual. What's new, and what a consumer needs to do:
 - **New directories in the sync.** It now ships `automation/ontology/` and `automation/vocabulary/`, which the supervisor imports, and `automation/.gitignore` (ignores Python bytecode; an existing one is kept). It also copies `automation/examples/demo_reject.py` once, as a template. **What to do:** a tool of your own that copies `automation/supervisor/`, `automation/schemas/` and `automation/context/` somewhere must copy `automation/ontology/` too.
 - **Supervised lanes, off until a queue turns them on.** `automation/supervisor/run_lanes.py` is new ([reference](../reference/run-lanes.md)). A queue without `policy.max_lanes` runs one lane at a time, and no queue enables `delegation`; doing either is a spend change a person approves. `run_next` is unchanged for a slice without `delegation`.
 - **The plugin's new `boundroom-run-lanes` skill** reaches you only when you update the plugin to `v0.6.0` (step 5 above).
-- **The deprecated names still work.** The `REPO_AUTOMATION_*` and `OWLORY_*` variables and the `allow_owlory_specific` manifest key were to stop working in this release. They're kept until v0.7.0 instead (see [Old names stop working in v0.7.0](#old-names-stop-working-in-v070)). Moving to their replacements now is still the thing to do.
+- **The deprecated names were kept.** The `REPO_AUTOMATION_*` and `OWLORY_*` variables and the `allow_owlory_specific` manifest key were to stop working in this release. They were kept through v0.6.x instead, and removed in v0.7.0 (see [Old names removed in v0.7.0](#old-names-removed-in-v070)). Moving to their replacements is still the thing to do.
 - **A runner profile with a single-star owned entry,** such as `automation/handoffs/*`, now lets the runner write its own handoff: the entry is denied file by file, as `automation/handoffs/` already was.
 
 The narrowed gate and the other behavior changes:
@@ -113,7 +118,7 @@ Sync as usual. Two fixes change what a run does:
 - Under the default `bounded` runner profile, a runner can now write its handoff when the queue owns the handoff directory, as `automation/handoffs/` is in the example queue. In 0.5.0 such a slice always ended with no handoff.
 - A run that writes any other file in that directory, such as another slice's handoff, now fails as out of scope. This holds for every runner and profile. Before, the scope check skipped supervisor-owned paths, so a runner outside the `bounded` profile could write there unnoticed. This is a restriction under the compatibility policy's [security exception](../reference/compatibility.md#what-a-consumer-depends-on). **What to do:** if a runner writes anything besides its handoff in that directory, have it write that output under the slice's `allowed_paths` instead. In 0.5.1 to 0.5.3 the check skips a slice's own `allowed_paths`, so a slice that lists the handoff directory there can still write any file in it; the release after 0.5.3 no longer does (see below). Remove that entry, since from 0.5.1 the handoff stays writable without it. Nothing else in the consumer changes.
 
-`REPO_AUTOMATION_CLAUDE_PERMISSION_MODE`, set alone, overrides the runner profile again until v0.7.0. Telemetry's `service.version` in a consumer is the Boundroom commit its lock pins, or `unknown` when the lock names no full commit SHA. See the [changelog](https://github.com/raelldottin/boundroom/blob/main/CHANGELOG.md).
+`REPO_AUTOMATION_CLAUDE_PERMISSION_MODE`, set alone, overrides the runner profile again, through v0.6.x; it was removed in v0.7.0. Telemetry's `service.version` in a consumer is the Boundroom commit its lock pins, or `unknown` when the lock names no full commit SHA. See the [changelog](https://github.com/raelldottin/boundroom/blob/main/CHANGELOG.md).
 
 ### From 0.4.x to 0.5.0 (a generic runner prompt)
 
@@ -126,33 +131,34 @@ The shipped `automation/prompts/base.md` no longer carries Owlory's layer rules 
 
 Until step 2, the old `base.md` and the new rules file both reach the runner, which repeats the rules but doesn't conflict. To roll back, restore the previous `base.md`; the rules file can stay.
 
-#### Old names stop working in v0.7.0
+#### Old names removed in v0.7.0
 
-SPEC-009 RA-ENT-002 retires the names from before the 0.3.0 rename and the ones Owlory used. They keep working through the 0.5.x releases, and v0.7.0 stops reading or setting them, as the [compatibility policy](../reference/compatibility.md#how-something-is-retired) allows once a 0.5.x release has carried the warnings.
+SPEC-009 RA-ENT-002 retired the names from before the 0.3.0 rename and the ones Owlory used. They warned from v0.5.0 through v0.6.x, and were removed in v0.7.0, as the [compatibility policy](../reference/compatibility.md#removed) records. Change them before you sync v0.7.0 or later:
 
-- **Variables you set.** `run_next.py` and `automation/supervisor/run_agent.sh` print a warning for each old name in the environment, naming its replacement. Rename them in your shell profile, CI and launchers. Run `python3 automation/supervisor/settings_view.py` to see any that are still in effect.
-- **Variables the supervisor sets for its runner.** It still exports the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` names until v0.7.0. A script a runner calls should read `BOUNDROOM_SUPERVISOR_*`.
+- **Variables you set.** `run_next.py`, `run_lanes.py` and `automation/supervisor/run_agent.sh` stop with exit 78 when one of the old names is set and its `BOUNDROOM_*` name isn't, naming the replacement, because ignoring it would run a different runner, executable or mode than you chose. Beside its new name, an old one was already ignored, so it only warns. Rename them in your shell profile, CI and launchers. `python3 automation/supervisor/settings_view.py` lists any still set.
+- **Variables the supervisor sets for its runner.** It no longer exports the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` names. A script a runner calls must read `BOUNDROOM_SUPERVISOR_*`; the old names are now unset.
+- **The manifest key `allow_owlory_specific`.** `Tools/boundroom-sync.sh` refuses a manifest entry that sets it, whatever its value. Boundroom's own manifest doesn't; a test or a tool of yours that builds a manifest with it must drop it.
 
-| Old name | Replacement | Until v0.7.0 |
+| Old name | Replacement | From v0.7.0 |
 | --- | --- | --- |
-| `REPO_AUTOMATION_AGENT_RUNNER` | `BOUNDROOM_AGENT_RUNNER` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_CLAUDE_PERMISSION_MODE` | `BOUNDROOM_CLAUDE_PERMISSION_MODE` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `OWLORY_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_CLAUDE_BIN` | `BOUNDROOM_CLAUDE_BIN` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_HERMES_BIN` | `BOUNDROOM_HERMES_BIN` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_HERMES_TRANSPORT` | `BOUNDROOM_HERMES_TRANSPORT` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_HERMES_MAX_TURNS` | `BOUNDROOM_HERMES_MAX_TURNS` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_HERMES_PYTHON` | `BOUNDROOM_HERMES_PYTHON` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_HERMES_USAGE_DIR` | `BOUNDROOM_HERMES_USAGE_DIR` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_HERMES_SANDBOX_IMAGE` | `BOUNDROOM_HERMES_SANDBOX_IMAGE` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
-| `REPO_AUTOMATION_SUPERVISOR_CONTEXT_FILE` | `BOUNDROOM_SUPERVISOR_CONTEXT_FILE` | Set by the supervisor for its runner; read the new name instead. |
-| `OWLORY_SUPERVISOR_CONTEXT_FILE` | `BOUNDROOM_SUPERVISOR_CONTEXT_FILE` | Set by the supervisor for its runner; read the new name instead. |
-| `REPO_AUTOMATION_SUPERVISOR_HANDOFF_FILE` | `BOUNDROOM_SUPERVISOR_HANDOFF_FILE` | Set by the supervisor for its runner; read the new name instead. |
-| `OWLORY_SUPERVISOR_HANDOFF_FILE` | `BOUNDROOM_SUPERVISOR_HANDOFF_FILE` | Set by the supervisor for its runner; read the new name instead. |
-| `REPO_AUTOMATION_SUPERVISOR_SLICE_ID` | `BOUNDROOM_SUPERVISOR_SLICE_ID` | Set by the supervisor for its runner; read the new name instead. |
-| `OWLORY_SUPERVISOR_SLICE_ID` | `BOUNDROOM_SUPERVISOR_SLICE_ID` | Set by the supervisor for its runner; read the new name instead. |
-| `REPO_AUTOMATION_SANDBOX_PROBE_COMMAND` | `BOUNDROOM_SANDBOX_PROBE_COMMAND` | Read with a warning when the new name is unset; ignored, with a warning, when it is set. |
+| `REPO_AUTOMATION_AGENT_RUNNER` | `BOUNDROOM_AGENT_RUNNER` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_CLAUDE_PERMISSION_MODE` | `BOUNDROOM_CLAUDE_PERMISSION_MODE` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `OWLORY_CODEX_BIN` | `BOUNDROOM_CODEX_BIN` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_CLAUDE_BIN` | `BOUNDROOM_CLAUDE_BIN` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_HERMES_BIN` | `BOUNDROOM_HERMES_BIN` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_HERMES_TRANSPORT` | `BOUNDROOM_HERMES_TRANSPORT` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_HERMES_MAX_TURNS` | `BOUNDROOM_HERMES_MAX_TURNS` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_HERMES_PYTHON` | `BOUNDROOM_HERMES_PYTHON` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_HERMES_USAGE_DIR` | `BOUNDROOM_HERMES_USAGE_DIR` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_HERMES_SANDBOX_IMAGE` | `BOUNDROOM_HERMES_SANDBOX_IMAGE` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
+| `REPO_AUTOMATION_SUPERVISOR_CONTEXT_FILE` | `BOUNDROOM_SUPERVISOR_CONTEXT_FILE` | No longer set by the supervisor; read the new name. |
+| `OWLORY_SUPERVISOR_CONTEXT_FILE` | `BOUNDROOM_SUPERVISOR_CONTEXT_FILE` | No longer set by the supervisor; read the new name. |
+| `REPO_AUTOMATION_SUPERVISOR_HANDOFF_FILE` | `BOUNDROOM_SUPERVISOR_HANDOFF_FILE` | No longer set by the supervisor; read the new name. |
+| `OWLORY_SUPERVISOR_HANDOFF_FILE` | `BOUNDROOM_SUPERVISOR_HANDOFF_FILE` | No longer set by the supervisor; read the new name. |
+| `REPO_AUTOMATION_SUPERVISOR_SLICE_ID` | `BOUNDROOM_SUPERVISOR_SLICE_ID` | No longer set by the supervisor; read the new name. |
+| `OWLORY_SUPERVISOR_SLICE_ID` | `BOUNDROOM_SUPERVISOR_SLICE_ID` | No longer set by the supervisor; read the new name. |
+| `REPO_AUTOMATION_SANDBOX_PROBE_COMMAND` | `BOUNDROOM_SANDBOX_PROBE_COMMAND` | Refused, with exit 78, when the new name is unset; a warning when it is set. |
 
 #### The sync writes only where Boundroom lives
 
@@ -160,7 +166,7 @@ SPEC-009 RA-ENT-002 retires the names from before the 0.3.0 rename and the ones 
 
 - **An import writes only under `automation/` and `docs/workflows/`, and to `THIRD-PARTY-NOTICES.md`, `Tools/boundroom-sync.sh` and `Tools/repo-automation-sync.sh`.** Any other destination is refused, which protects every consumer's own code without naming it. The shipped manifest writes nowhere else.
 - **The queue, handoffs, proofs, smoke results, the lock and `automation/runner-rules.md` stay refused** inside those places, as before.
-- **`allow_owlory_specific` no longer opts out of anything.** An entry that sets it is checked like any other, with a warning, and v0.7.0 refuses the key.
+- **`allow_owlory_specific` no longer opts out of anything.** Through v0.6.x an entry that set it was checked like any other, with a warning. The key was removed in v0.7.0, and the sync now refuses an entry that sets it.
 
 #### Telemetry and removed services
 

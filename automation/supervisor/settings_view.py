@@ -104,10 +104,10 @@ def _read_json(path: Path, notes: list[str]) -> Optional[dict[str, Any]]:
 
 
 def warnings(resolutions: Mapping[str, settings.Resolution], environ: Mapping[str, str]) -> list[str]:
-    found: list[str] = []
+    removed = settings.removed_env(environ)
+    found: list[str] = [f"a run stops (exit 78): {refusal}" for refusal in removed.refusals]
+    found += [warning.removeprefix("warning: ") for warning in removed.warnings]
     for resolution in resolutions.values():
-        if resolution.legacy_in_effect:
-            found.append(f"{resolution.legacy_in_effect} is set; use {resolution.setting.env}")
         found += resolution.refused
     if resolutions["sync_allow_unverified_source"].value:
         found.append("--allow-unverified-source skips every source check; AGENTS.md forbids agents from using it")
@@ -282,8 +282,10 @@ def reference_page() -> str:
         "",
         "Every setting the Boundroom supervisor reads, from the registry in `automation/supervisor/settings.py` "
         "([SPEC-008](../architecture/plugin-settings.md)). Precedence, highest first: kill switch, flag, `BOUNDROOM_*` "
-        "variable, legacy variable (read only when the new name is unset), the operator's file under `~/.config/boundroom/`, "
-        "the repository, the default. A `narrow-only` repository value can only lower a setting.",
+        "variable, the operator's file under `~/.config/boundroom/`, the repository, the default. A `narrow-only` repository "
+        "value can only lower a setting. The `REPO_AUTOMATION_*` names from before 0.3.0 and `OWLORY_CODEX_BIN` were "
+        f"removed in {settings.REMOVED_ENV_RELEASE}: a run refuses one that is set while its `BOUNDROOM_*` name isn't, "
+        "and warns about one beside it.",
         "",
         "To see the values in effect, run `python3 automation/supervisor/settings_view.py` (quick view), `--all`, `--json` "
         "or `--explain <id>`.",

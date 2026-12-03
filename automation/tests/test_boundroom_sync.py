@@ -535,29 +535,30 @@ class BoundroomImportGuardTests(unittest.TestCase):
         for destination in allowed:
             self.assertEqual("payload\n", (self.target / destination).read_text(encoding="utf-8"))
 
-    def test_5h_the_retired_opt_out_key_warns_and_bypasses_nothing(self) -> None:
-        """allow_owlory_specific used to let an entry ship a forbidden source. It no longer does."""
+    def test_5h_the_retired_opt_out_key_is_refused_whatever_its_value(self) -> None:
+        """allow_owlory_specific used to let an entry ship a forbidden source. v0.7.0 removed it."""
         self.init_canonical_source()
         self.write_source("payload.txt", "payload\n")
         self.write_source("Makefile", "all:\n")
         pin = self.publish_source()
         self.init_consumer()
 
-        forbidden = self.entry("Makefile", "automation/Makefile")
-        forbidden["allow_owlory_specific"] = True
-        self.write_manifest([forbidden])
-        refused = self.run_tool("--sync", pin=pin)
-        self.assertNotEqual(0, refused.returncode)
-        self.assertIn("forbidden source is never shipped: Makefile", refused.stderr)
-        self.assertIn("allow_owlory_specific, which is deprecated and ignored", refused.stderr)
-        self.assertIn("refused from v0.7.0", refused.stderr)
-
-        ordinary = self.entry("payload.txt", "automation/payload.txt")
-        ordinary["allow_owlory_specific"] = False
-        self.write_manifest([ordinary])
-        accepted = self.run_tool("--sync", pin=pin)
-        self.assertEqual(0, accepted.returncode, accepted.stderr)
-        self.assertIn("allow_owlory_specific, which is deprecated and ignored", accepted.stderr)
+        for source, destination, value in (
+            ("Makefile", "automation/Makefile", True),
+            ("payload.txt", "automation/payload.txt", False),
+        ):
+            with self.subTest(value=value):
+                entry = self.entry(source, destination)
+                entry["allow_owlory_specific"] = value
+                self.write_manifest([entry])
+                refused = self.run_tool("--sync", pin=pin)
+                self.assertNotEqual(0, refused.returncode)
+                self.assertIn(
+                    f"manifest entry {source!r} sets allow_owlory_specific, which was removed in v0.7.0. "
+                    "Remove it from the manifest.",
+                    refused.stderr,
+                )
+                self.assertFalse((self.target / destination).exists())
 
     # --- protection 6 ----------------------------------------------------
 

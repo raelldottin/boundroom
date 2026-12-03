@@ -2,6 +2,8 @@
 
 Status: **accepted and released** (raelldottin/boundroom#195, merged 2026-11-11 after the owner's approval; released in [`v0.3.0`](https://github.com/raelldottin/boundroom/releases/tag/v0.3.0) on 2026-11-12). It amends the names in [SPEC-002](agent-plugin.md) and in the [workflow](../workflows/boundroom.md). It doesn't change any rule, gate or control.
 
+**Later:** the old environment variable names this spec kept, `REPO_AUTOMATION_*` and the `OWLORY_*` ones beside them, were removed in v0.7.0 ([compatibility policy](../reference/compatibility.md#removed)). A run now refuses one still set while its `BOUNDROOM_*` name is unset, and the supervisor exports only `BOUNDROOM_SUPERVISOR_*`. The old lock name and `Tools/repo-automation-sync.sh` still work.
+
 Owner decisions recorded here (2026-11-11): the GitHub repository was renamed `raelldottin/boundroom` (raelldottin/boundroom#194). The owner then asked for the product itself to be renamed: the plugin, the tools and the identifiers, not only the URL.
 
 ## Decision

@@ -46,7 +46,9 @@ CUSTOM_SETTINGS_ENV = "BOUNDROOM_CLAUDE_SETTINGS"
 RUNNER_MODE_ENV = "BOUNDROOM_CLAUDE_RUNNER_MODE"
 RUNNER_SETTINGS_ENV = "BOUNDROOM_CLAUDE_RUNNER_SETTINGS"
 RUNNER_BUDGET_ENV = "BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD"
-# Any of these means this process was started by a supervised run's runner.
+# Any of these means this process was started by a supervised run's runner. v0.7.0 stopped
+# exporting the two old names, but a runner of an older supervisor still has them, so the check that
+# refuses a nested run keeps looking for them.
 NESTED_RUN_ENV = ("BOUNDROOM_SUPERVISOR_SLICE_ID", "REPO_AUTOMATION_SUPERVISOR_SLICE_ID", "OWLORY_SUPERVISOR_SLICE_ID")
 
 
@@ -162,19 +164,17 @@ def parent_launch_mode(start_pid: Optional[int] = None, ps: Optional[Callable[[s
 # The default since v0.4.0, by the owner's decision (SPEC-008 decision 1, 2026-11-12).
 DEFAULT_PROFILE = "bounded"
 LEGACY_MODE_ENV = "BOUNDROOM_CLAUDE_PERMISSION_MODE"
-PRE_RENAME_MODE_ENV = "REPO_AUTOMATION_CLAUDE_PERMISSION_MODE"
 _ASK_PS = object()  # choose() walks the process tree only when the profile is parent
 
 
 def configured(flags: Mapping[str, Any], environ: Mapping[str, str]) -> bool:
     """Whether a profile applies. It always does, unless the operator set only the mode override.
 
-    ``BOUNDROOM_CLAUDE_PERMISSION_MODE`` (or ``REPO_AUTOMATION_CLAUDE_PERMISSION_MODE``) on its own keeps its old meaning, the runner's permission
+    ``BOUNDROOM_CLAUDE_PERMISSION_MODE`` on its own keeps its old meaning, the runner's permission
     mode and nothing else, so an operator who set it gets exactly what they asked for.
     """
     chose_profile = bool(flags.get("runner_profile") or environ.get(PROFILE_ENV))
-    # The pre-0.3.0 name still works until v0.7.0, as run_agent.sh and the deprecation warning say.
-    return chose_profile or not (environ.get(LEGACY_MODE_ENV) or environ.get(PRE_RENAME_MODE_ENV))
+    return chose_profile or not environ.get(LEGACY_MODE_ENV)
 
 
 def choose(flags: Mapping[str, Any], environ: Mapping[str, str], parent_mode: Any = _ASK_PS) -> RunnerProfile:
