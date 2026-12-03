@@ -312,6 +312,23 @@ class SliceSettingsTests(TempCase):
         ):
             self.assertIn(rule, deny)
 
+    def test_the_runner_adds_no_attribution_to_its_commits(self) -> None:
+        """RA-LANE-011's canary: a lane runner's commit carried Claude Code's Co-Authored-By trailer.
+
+        The supervisor authors its own merge commits with no trailer, and a repository that refuses
+        agent trailers, as this one does, would refuse the slice's commit. The empty strings and the
+        false, not ``attribution: false``, because versions before 2.1.281 skip a settings file holding that.
+        """
+        expected = {"commit": "", "pr": "", "sessionUrl": False}
+        profiles = [choose("bounded"), choose("edits"), choose("unbounded", BOUNDROOM_CLAUDE_ISOLATED="1")]
+        for profile in profiles:
+            for lane in (False, True):
+                with self.subTest(mode=profile.effective, lane=lane):
+                    self.assertEqual(expected, rp.slice_settings(SLICE, POLICY, profile, lane=lane)["attribution"])
+        with rp.runner_environment(SLICE, POLICY, choose("bounded"), {}) as env:
+            written = json.loads(Path(env[rp.RUNNER_SETTINGS_ENV]).read_text(encoding="utf-8"))
+        self.assertEqual(expected, written["attribution"])
+
     def test_only_edit_rules_name_files_because_claude_code_ignores_write_rules(self) -> None:
         # The RA-SET-009 canary: Claude Code warned that Write(path) rules are not matched by file
         # permission checks, and that Edit rules cover every file-editing tool.

@@ -347,7 +347,10 @@ def slice_settings(
     permissions: dict[str, Any] = {"allow": allow, "deny": deny}
     if profile.mode:
         permissions["defaultMode"] = profile.mode
-    settings: dict[str, Any] = {"permissions": permissions}
+    # No Co-Authored-By trailer, pull request text or session link: the supervisor's own commits carry
+    # none, and a repository that refuses agent trailers would refuse the slice's commit (RA-LANE-011).
+    # Empty strings and false rather than ``attribution: false``, which Claude Code before 2.1.281 rejects.
+    settings: dict[str, Any] = {"permissions": permissions, "attribution": {"commit": "", "pr": "", "sessionUrl": False}}
     if profile.sandbox:
         settings["sandbox"] = {
             "enabled": True,

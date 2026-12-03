@@ -52,6 +52,7 @@ RUN_NEXT_BOUNDED = {
         ],
         "defaultMode": "dontAsk",
     },
+    "attribution": {"commit": "", "pr": "", "sessionUrl": False},
     "sandbox": {
         "enabled": True,
         "failIfUnavailable": True,

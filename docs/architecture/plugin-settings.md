@@ -238,6 +238,7 @@ The supervisor writes a per-slice settings file **outside the repository** (in t
   - `Edit` for the policy's `supervisor_owned_paths`, `.git/**` and `.claude/**`;
   - `Read` for `~/.ssh/**`, `~/.aws/**` and `~/.config/**`;
   - `WebFetch` and `WebSearch`.
+- **No attribution:** `attribution` sets `commit` and `pr` to empty strings and `sessionUrl` to `false`, so the runner's commits carry no `Co-Authored-By` trailer, as the supervisor's own merge commits carry none. RA-LANE-011's canary found a lane commit with the trailer, which a repository that refuses agent trailers would refuse. The file uses those three values rather than `attribution: false`, because Claude Code before v2.1.281 skips a settings file that holds `false`. The custom profile uses the operator's own file, which this doesn't change.
 - **Reads** inside the repository need no rule.
 - **The sandbox:**
   - Writes are limited to the repository and the per-user temp directory.
