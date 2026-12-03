@@ -72,10 +72,12 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
-### From 0.6.x to 0.7.0 (the old names are removed)
+### From 0.6.x to 0.7.0 (the old names are removed, a queue decides runner attribution)
 
 - **Change the old names before you sync.** The `REPO_AUTOMATION_*` variables from before 0.3.0, `OWLORY_CODEX_BIN`, the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` exports and the manifest key `allow_owlory_specific` were removed in v0.7.0. A run stops with exit 78 when one of the variables is still set and its `BOUNDROOM_*` name isn't. [Old names removed in v0.7.0](#old-names-removed-in-v070) lists each replacement and what to change.
 - **No patch release after the removal.** `Tools/check_plugin_version.py` refuses a tag below a release main has already removed something in, so the next release from `main` is v0.7.0 or later.
+- **Runner attribution is the queue's choice.** The new `policy.runner_attribution` decides whether a Claude Code runner under a runner profile adds its `Co-Authored-By` trailer, pull request text and session link. Absent or `true`, the supervisor writes nothing about attribution, so it is left to Claude Code's own settings, as in v0.6.0. A repository that refuses agent trailers, in a hook or a required check, sets `"runner_attribution": false` in its queue's `policy` (or its Kanban overlay's), through a reviewed change.
+- **More lanes can start.** Lane admission no longer holds a slice for sharing only supervisor-owned paths, such as the queue file and `automation/handoffs/`. A queue with `max_lanes` above 1 may now run more lanes at once: check `run_lanes --dry-run` after the sync, and mark `"exclusive": true` on slices that share something the path check can't see, such as a simulator, a fixed port, a cache or a database.
 
 ### From 0.5.3 to 0.6.0 (supervised lanes, a narrowed scope gate, security fixes)
 
