@@ -19,7 +19,7 @@
       "document_id": "automation/examples/example-slices.json",
       "metadata": {
         "source_path": "automation/examples/example-slices.json",
-        "source_sha256": "41e2e2c17913ce591ac027f84efa56117298adfb6e445a1b55f8e83206c8e30a",
+        "source_sha256": "8eda2fb9892bcd7bb37a4b0117b7b7498cc96866cd889afc05f31f47495ec0b7",
         "evidence_ref": "queue:automation/examples/example-slices.json"
       }
     },

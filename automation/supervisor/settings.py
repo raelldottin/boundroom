@@ -383,6 +383,16 @@ SETTINGS: tuple[Setting, ...] = (
         repository_rule="any",
     ),
     Setting(
+        "runner_attribution",
+        "policy",
+        "advanced",
+        "Whether a Claude Code runner keeps its own Co-Authored-By trailer, pull request text and session link; "
+        "true by default (Claude Code's own behaviour), false turns them off. The custom profile's file decides for itself.",
+        default=True,
+        repository_fields=_policy_fields("runner_attribution"),
+        repository_rule="any",
+    ),
+    Setting(
         "reconcile",
         "work source",
         "advanced",

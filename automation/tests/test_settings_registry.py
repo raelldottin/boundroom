@@ -132,6 +132,15 @@ class CompletenessTests(unittest.TestCase):
         self.assertEqual(set(), expected - known, "fields with no registry entry")
         self.assertEqual(set(), known - expected, "registry entries for fields that don't exist")
 
+    def test_runner_attribution_defaults_to_claude_codes_own_and_only_the_queue_changes_it(self) -> None:
+        """No flag or variable changes a runner's attribution: only a reviewed change to the queue."""
+        setting = settings.BY_ID["runner_attribution"]
+        self.assertIs(True, setting.default)
+        self.assertEqual(("queue.policy.runner_attribution", "overlay.policy.runner_attribution"), setting.repository_fields)
+        self.assertEqual((), setting.flags)
+        self.assertEqual((), setting.env_names)
+        self.assertIsNone(setting.operator_file)
+
     def test_every_operator_file_key_is_registered(self) -> None:
         registered = {setting.operator_file for setting in settings.SETTINGS if setting.operator_file}
         expected = {f"telemetry.json:{name}" for name in telemetry_settings.OperatorTelemetry.model_fields}

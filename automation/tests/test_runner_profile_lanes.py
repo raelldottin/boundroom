@@ -52,7 +52,6 @@ RUN_NEXT_BOUNDED = {
         ],
         "defaultMode": "dontAsk",
     },
-    "attribution": {"commit": "", "pr": "", "sessionUrl": False},
     "sandbox": {
         "enabled": True,
         "failIfUnavailable": True,
@@ -103,6 +102,17 @@ def test_run_next_settings_and_notes_are_unchanged_byte_for_byte():
     settings = rp.slice_settings(SLICE, POLICY, PROFILES["bounded"], HANDOFF)
     assert json.dumps(settings, indent=2) == json.dumps(RUN_NEXT_BOUNDED, indent=2)
     assert rp.runner_notes(settings).endswith("\n\n" + RUN_NEXT_NOTES_END)
+
+
+def test_a_queue_that_turns_runner_attribution_off_gets_exactly_the_354_settings():
+    """``"runner_attribution": false``, as Boundroom's own queues set it: the RA-LANE-011 value, after permissions."""
+    settings = rp.slice_settings(SLICE, {**POLICY, "runner_attribution": False}, PROFILES["bounded"], HANDOFF)
+    expected = {
+        "permissions": RUN_NEXT_BOUNDED["permissions"],
+        "attribution": {"commit": "", "pr": "", "sessionUrl": False},
+        "sandbox": RUN_NEXT_BOUNDED["sandbox"],
+    }
+    assert json.dumps(settings, indent=2) == json.dumps(expected, indent=2)
 
 
 @pytest.mark.parametrize("name", PROFILES)

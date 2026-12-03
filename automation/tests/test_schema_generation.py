@@ -58,6 +58,21 @@ class SchemaGenerationTests(unittest.TestCase):
         self.assertFalse(result.is_valid)
         self.assertTrue(any("$.version" in error for error in result.errors), result.errors)
 
+    def test_runner_attribution_is_a_json_boolean_or_absent(self) -> None:
+        """A project turns Claude Code's attribution off with ``false``; only a JSON boolean passes for it."""
+        queue = json.loads((REPO_ROOT / "automation/examples/example-slices.json").read_text(encoding="utf-8"))
+        self.assertIs(False, queue["policy"]["runner_attribution"], "the example queue keeps Boundroom's no-trailer rule")
+        for value in (True, False):
+            with self.subTest(value=value):
+                queue["policy"]["runner_attribution"] = value
+                self.assertTrue(policy.validate_document(queue, models.SliceQueue).is_valid)
+        for value in ("yes", "true", 1, 0, None, {}):
+            with self.subTest(value=value):
+                queue["policy"]["runner_attribution"] = value
+                result = policy.validate_document(queue, models.SliceQueue)
+                self.assertFalse(result.is_valid)
+                self.assertTrue(any("$.policy.runner_attribution" in error for error in result.errors), result.errors)
+
 
 if __name__ == "__main__":
     unittest.main()
