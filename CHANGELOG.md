@@ -6,14 +6,23 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+## 0.6.1 (2026-12-03)
+
 ### Added
 
 - `policy.runner_attribution`, a queue field, also read from a Kanban overlay's policy, that decides whether a Claude Code runner under a runner profile, in `run_next` or a lane, has its attribution turned off: its `Co-Authored-By` trailer, pull request text and session link. Absent or `true`, the default, the per-slice settings file says nothing about attribution, so it is left to Claude Code's own settings, as in v0.6.0: Claude Code's default adds it, and the project's or user's settings may turn it off. `false` sets `attribution` to empty `commit` and `pr` and a false `sessionUrl`, for a repository that refuses agent trailers: RA-LANE-011's canary found a lane commit carrying the trailer. No flag or environment variable sets it, so changing it is a reviewed change to the queue or overlay, which runners can't make while that file is under `supervisor_owned_paths`. The custom profile's file is the operator's own and is unchanged, and Codex and Hermes runners are unaffected. Boundroom's example queue and Kanban overlay set `false`, and Boundroom's required `No agent attribution trailers` check still refuses such trailers in Boundroom's pull requests. Anyone running an untagged `main` from after #354, which turned attribution off for every queue, must set `false` to keep that.
-- `run_lanes` no longer holds a slice for sharing only supervisor-owned paths with a running or held one. Lane admission leaves out each `allowed_paths` entry at or under one of the policy's `supervisor_owned_paths`, which no slice may change but for its own uniquely named handoff, before it compares paths, and a slice that lists nothing else claims nothing rather than the whole repository. Before, a queue whose slices each list the queue file and `automation/handoffs/`, as all sixteen of Owlory's queued slices do, admitted one slice under a ceiling of 2 and held the rest.
 
 ### Changed
 
 - `settings_view.py`'s quick view prints a boolean as JSON, `true` or `false`, as the settings reference does, not Python's `True` or `False`.
+
+### Deprecated
+
+- No change: the deprecated `REPO_AUTOMATION_*` and `OWLORY_*` variables, the `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` names the supervisor sets for its runner, and the manifest key `allow_owlory_specific` still work, with a warning, and stop working in v0.7.0.
+
+### Fixed
+
+- `run_lanes` no longer holds a slice for sharing only supervisor-owned paths with a running or held one. Lane admission leaves out each `allowed_paths` entry at or under one of the policy's `supervisor_owned_paths`, which no slice may change but for its own uniquely named handoff, before it compares paths, and a slice that lists nothing else claims nothing rather than the whole repository. Before, a queue whose slices each list the queue file and `automation/handoffs/`, as all sixteen of Owlory's queued slices do, admitted one slice under a ceiling of 2 and held the rest.
 
 ## 0.6.0 (2026-12-02)
 

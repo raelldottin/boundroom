@@ -72,6 +72,14 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
+### From 0.6.0 to 0.6.1 (an attribution switch, and lanes that start in parallel)
+
+Sync as usual. A queue that sets neither new thing runs as it did on 0.6.0, except that more lanes may start at once under a ceiling above 1:
+
+- **`policy.runner_attribution`, a new optional queue field** ([settings reference](../reference/settings.md)). Absent or `true`, a Claude Code runner's attribution, its `Co-Authored-By` trailer, pull request text and session link, is left to Claude Code's own settings, as on 0.6.0. `false` turns it off for every runner profile whose settings file the supervisor writes, in `run_next` and in lanes. **What to do:** if your repository refuses agent trailers, set `"runner_attribution": false` in the queue's `policy`, or the Kanban overlay's, in a reviewed change; keep that file under `supervisor_owned_paths` so a runner can't change it. Nothing to do otherwise. The `custom` profile, Codex and Hermes are unaffected.
+- **Lane admission ignores supervisor-owned paths.** `run_lanes` no longer holds a slice because it shares only supervisor-owned paths, such as the queue file and `automation/handoffs/`, with a running or held slice. A queue with `max_lanes` of 1, the default, is unaffected. **What to do:** with `max_lanes` above 1, run `python3 automation/supervisor/run_lanes.py --dry-run` after the sync and check that the slices it would start together don't share a fixed port, simulator, cache or other resource the path check can't see; mark any that do `"exclusive": true`.
+- `settings_view.py`'s quick view prints booleans as `true` and `false`, as the settings reference does.
+
 ### From 0.5.3 to 0.6.0 (supervised lanes, a narrowed scope gate, security fixes)
 
 Sync as usual. What's new, and what a consumer needs to do:
