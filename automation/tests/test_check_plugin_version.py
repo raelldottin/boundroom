@@ -309,3 +309,70 @@ def test_the_script_as_release_yml_runs_it(tmp_path):
 
     assert result.returncode == 1, result.stderr
     assert result.stdout.startswith("::error::plugins/boundroom/.codex-plugin/plugin.json: declares '9.9.9'")
+
+
+# Removals main already carries (the compatibility policy's Removed table).
+
+REMOVED_PAGE = """# Policy
+
+## Current deprecations
+
+| What | Replacement | Warns | Stops working |
+| --- | --- | --- | --- |
+| `old.sh` | `new.sh` | Yes | Not decided |
+
+## Removed
+
+| What | Replacement | Using it now | Removed in |
+| --- | --- | --- | --- |
+| The `OLD_*` variables | `NEW_*` | Refused | v0.7.0 |
+
+## Next
+"""
+
+
+def with_removals(root: Path) -> Path:
+    page = root / gate.COMPATIBILITY
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text(REMOVED_PAGE, encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("tag", ["v0.6.1", "v0.6.9", "v0.5.0"])
+def test_a_tag_below_a_release_main_already_removed_things_in_is_refused(tmp_path, tag):
+    with_removals(tmp_path)
+
+    assert gate.removal_problems(tmp_path, tag) == [
+        f"{gate.COMPATIBILITY}: main already carries what v0.7.0 removed (The `OLD_*` variables), "
+        f"so tag {tag} must be v0.7.0 or later"
+    ]
+
+
+@pytest.mark.parametrize("tag", ["v0.7.0", "v0.7.0-rc1", "v0.7.1", "v0.8.0", "v1.0.0"])
+def test_a_tag_at_or_above_the_removal_release_passes(tmp_path, tag):
+    with_removals(tmp_path)
+
+    assert gate.removal_problems(tmp_path, tag) == []
+
+
+def test_no_policy_page_or_no_removed_table_means_no_removal_problem(tmp_path):
+    assert gate.removal_problems(tmp_path, "v0.1.0") == []
+    page = tmp_path / gate.COMPATIBILITY
+    page.parent.mkdir(parents=True)
+    page.write_text("# Policy\n\n## Current deprecations\n\n| What | A | B | Stops working |\n", encoding="utf-8")
+    assert gate.removal_problems(tmp_path, "v0.1.0") == []
+
+
+def test_the_command_refuses_a_patch_tag_below_a_removal(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(with_removals(repo(tmp_path, "0.6.1")))
+
+    assert gate.main([PROG, "v0.6.1"]) == 1
+    assert "must be v0.7.0 or later" in capsys.readouterr().out
+
+
+def test_the_real_policy_names_no_removal_above_the_current_minor_plus_one():
+    # Every removal on main is for the next minor release at the latest, never a later one.
+    version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    major, minor, _ = (int(part) for part in version.split("."))
+    for release in gate.removed_releases(REPO_ROOT).values():
+        assert release <= (major, minor + 1, 0), release

@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from automation.supervisor import telemetry, telemetry_settings
+from automation.supervisor import settings, telemetry, telemetry_settings
 
 from . import judge
 from .adapter import AgentAdapter, SupervisorAgentAdapter
@@ -313,6 +313,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command in {"run", "lanes"}:
+        # Before any session: a name v0.7.0 removed would otherwise stop each session's run_agent.sh,
+        # or, for one the adapter doesn't hand on, be ignored without a word (SPEC-009 RA-ENT-002).
+        removed = settings.removed_env(os.environ)
+        for warning in removed.warnings:
+            print(warning, file=sys.stderr)
+        if removed.refusals:
+            for refusal in removed.refusals:
+                print(f"stop: {refusal}", file=sys.stderr)
+            return EX_CONFIG
 
     if args.command == "run":
         produce_submissions(args.run_dir, _instances_from_args(args), _build_adapter(args))

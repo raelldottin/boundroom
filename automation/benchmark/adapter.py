@@ -88,13 +88,14 @@ INHERITED_ENV_NAMES = (
     "BOUNDROOM_CLAUDE_BIN",
     "BOUNDROOM_CLAUDE_PERMISSION_MODE",
     "BOUNDROOM_HERMES_BIN",
-    # Names from before the 0.3.0 rename (SPEC-005), which run_agent.sh still honours.
+    # Names from before the 0.3.0 rename (SPEC-005). v0.7.0 stopped reading them; they are still
+    # handed on so run_agent.sh refuses one, rather than the session quietly running another runner.
     "REPO_AUTOMATION_AGENT_RUNNER",
     "REPO_AUTOMATION_CODEX_BIN",
     "REPO_AUTOMATION_CLAUDE_BIN",
     "REPO_AUTOMATION_CLAUDE_PERMISSION_MODE",
     "REPO_AUTOMATION_HERMES_BIN",
-    "OWLORY_CODEX_BIN",  # legacy alias run_agent.sh still honours
+    "OWLORY_CODEX_BIN",  # removed in v0.7.0; handed on so run_agent.sh refuses it
     "HERMES_REVISION",
     "HERMES_INFERENCE_PROVIDER",
     "HERMES_INFERENCE_MODEL",

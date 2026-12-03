@@ -2281,8 +2281,14 @@ def main(
     args = parse_args(argv)
     repo_root = REPO_ROOT if repo_root is None else repo_root
     environ = os.environ if environ is None else environ
-    for warning in settings.legacy_env_warnings(environ):
+    removed = settings.removed_env(environ)
+    for warning in removed.warnings:
         print(warning, file=sys.stderr)
+    if removed.refusals:
+        # As run_next: a name v0.7.0 stopped reading is refused, not silently ignored.
+        for refusal in removed.refusals:
+            print(f"stop: {refusal}", file=sys.stderr)
+        return EX_CONFIG
     try:
         runner_profile.refuse_if_nested(environ, "run_lanes")
         board = lane_recovery.board_refusal(args.kanban_board)

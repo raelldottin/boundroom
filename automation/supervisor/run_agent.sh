@@ -1,34 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# SPEC-005: the BOUNDROOM_* names replaced REPO_AUTOMATION_* in 0.3.0. A legacy name is still
-# honoured when its new name is unset, so an operator's existing settings keep working; when both
-# are set, the new name wins. SPEC-009 RA-ENT-002: each legacy name warns, and legacy_removal
-# stops reading them. Keep it equal to LEGACY_ENV_REMOVAL in settings.py.
-legacy_removal="v0.7.0"
-legacy_warning() {
-  local legacy_name="$1" new_name="$2"
+# SPEC-005: the BOUNDROOM_* names replaced REPO_AUTOMATION_* in 0.3.0, and SPEC-009 RA-ENT-002
+# stopped reading the old names in removed_release (keep it equal to REMOVED_ENV_RELEASE in
+# settings.py). An old name still set, with its new name unset, would have chosen the runner, an
+# executable or a mode, so it is refused rather than silently ignored. Beside its new name, even an
+# empty one, it was already ignored, so it only warns. An empty old name changed nothing. The check
+# runs after the arguments are read, so --help still prints the usage, which describes the removal.
+removed_release="v0.7.0"
+refuse_removed_name() {
+  local removed_name="$1" new_name="$2"
+  if [[ -z "${!removed_name:-}" ]]; then
+    return 0
+  fi
   if [[ -n "${!new_name+x}" ]]; then
-    echo "warning: $legacy_name is deprecated and stops working in $legacy_removal; use $new_name; $new_name is also set, so $legacy_name is ignored." >&2
-  else
-    echo "warning: $legacy_name is deprecated and stops working in $legacy_removal; use $new_name." >&2
+    echo "warning: $removed_name was removed in $removed_release and is ignored; $new_name is set. Unset $removed_name." >&2
+    return 0
   fi
+  echo "$removed_name was removed in $removed_release and is no longer read; set $new_name instead, or unset $removed_name." >&2
+  exit 78
 }
-for legacy_suffix in AGENT_RUNNER CODEX_BIN CLAUDE_BIN CLAUDE_PERMISSION_MODE HERMES_BIN HERMES_USAGE_DIR \
-  HERMES_TRANSPORT HERMES_MAX_TURNS HERMES_SANDBOX_IMAGE HERMES_PYTHON SANDBOX_PROBE_COMMAND; do
-  new_name="BOUNDROOM_$legacy_suffix"
-  legacy_name="REPO_AUTOMATION_$legacy_suffix"
-  if [[ -n "${!legacy_name+x}" ]]; then
-    legacy_warning "$legacy_name" "$new_name"
-    if [[ -z "${!new_name+x}" ]]; then
-      export "$new_name=${!legacy_name}"
-    fi
-  fi
-done
-unset legacy_suffix new_name legacy_name
-if [[ -n "${OWLORY_CODEX_BIN+x}" ]]; then
-  legacy_warning OWLORY_CODEX_BIN BOUNDROOM_CODEX_BIN
-fi
 
 usage() {
   cat >&2 <<'USAGE'
@@ -62,10 +53,9 @@ Runner selection:
   HERMES_REVISION is recorded in that report; set it to the pinned Hermes commit.
   HERMES_INFERENCE_PROVIDER and HERMES_INFERENCE_MODEL choose what Hermes talks to.
 
-Legacy OWLORY_CODEX_BIN and each REPO_AUTOMATION_* name from before 0.3.0 are
-honoured when the BOUNDROOM_* name is unset, with a deprecation warning, until
-v0.7.0. The supervisor still exports REPO_AUTOMATION_SUPERVISOR_* and
-OWLORY_SUPERVISOR_* until then.
+OWLORY_CODEX_BIN and the REPO_AUTOMATION_* names from before 0.3.0 were removed
+in v0.7.0: one set while its BOUNDROOM_* name is unset stops this script with
+exit 78. The supervisor exports only BOUNDROOM_SUPERVISOR_*.
 USAGE
 }
 
@@ -216,6 +206,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+for removed_suffix in AGENT_RUNNER CODEX_BIN CLAUDE_BIN CLAUDE_PERMISSION_MODE HERMES_BIN HERMES_USAGE_DIR \
+  HERMES_TRANSPORT HERMES_MAX_TURNS HERMES_SANDBOX_IMAGE HERMES_PYTHON SANDBOX_PROBE_COMMAND; do
+  refuse_removed_name "REPO_AUTOMATION_$removed_suffix" "BOUNDROOM_$removed_suffix"
+done
+unset removed_suffix
+refuse_removed_name OWLORY_CODEX_BIN BOUNDROOM_CODEX_BIN
+
 # The probe launches no session, so it needs none of a session's inputs - only the
 # workspace whose sandbox it is asking about.
 if [[ -z "$repo_root" ]] || [[ "$sandbox_probe" == "0" &&
@@ -253,7 +250,7 @@ if [[ "$sandbox_probe" == "0" ]] && [[ -e "$handoff_file" ]]; then
   exit 73
 fi
 
-codex_bin="${BOUNDROOM_CODEX_BIN:-${OWLORY_CODEX_BIN:-codex}}"
+codex_bin="${BOUNDROOM_CODEX_BIN:-codex}"
 claude_bin="${BOUNDROOM_CLAUDE_BIN:-claude}"
 hermes_bin="${BOUNDROOM_HERMES_BIN:-hermes}"
 agent_runner="${agent_runner_override:-$(select_agent_runner "${BOUNDROOM_AGENT_RUNNER:-auto}" "$(originating_harness)")}"
@@ -261,14 +258,6 @@ agent_runner="${agent_runner_override:-$(select_agent_runner "${BOUNDROOM_AGENT_
 export BOUNDROOM_SUPERVISOR_CONTEXT_FILE="$context_file"
 export BOUNDROOM_SUPERVISOR_HANDOFF_FILE="$handoff_file"
 export BOUNDROOM_SUPERVISOR_SLICE_ID="$slice_id"
-export REPO_AUTOMATION_SUPERVISOR_CONTEXT_FILE="$context_file"
-export REPO_AUTOMATION_SUPERVISOR_HANDOFF_FILE="$handoff_file"
-export REPO_AUTOMATION_SUPERVISOR_SLICE_ID="$slice_id"
-export OWLORY_SUPERVISOR_CONTEXT_FILE="$context_file"
-export OWLORY_SUPERVISOR_HANDOFF_FILE="$handoff_file"
-export OWLORY_SUPERVISOR_SLICE_ID="$slice_id"
-# The REPO_AUTOMATION_SUPERVISOR_* and OWLORY_SUPERVISOR_* exports above end in v0.7.0
-# (SPEC-009 RA-ENT-002). A runner should read BOUNDROOM_SUPERVISOR_*.
 
 cd "$repo_root"
 

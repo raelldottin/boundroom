@@ -352,8 +352,9 @@ class AutomationHarnessTests(unittest.TestCase):
             self.assertIn(f"context:{context_path}", capture)
             self.assertIn(f"handoff:{handoff_path}", capture)
             self.assertIn("slice:slice-a", capture)
-            self.assertIn(f"legacy_context:{context_path}", capture)
-            self.assertIn("pre_rename_slice:slice-a", capture)
+            # v0.7.0 stopped exporting the old names (SPEC-009 RA-ENT-002).
+            self.assertIn("legacy_context:\n", capture)
+            self.assertIn("pre_rename_slice:\n", capture)
             self.assertIn("stdin:slice prompt", capture)
 
     def test_agent_wrapper_can_still_launch_codex_when_requested(self) -> None:

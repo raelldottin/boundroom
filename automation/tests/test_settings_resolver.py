@@ -16,7 +16,7 @@ from typing import Any
 from automation.supervisor import settings, telemetry_settings
 from automation.supervisor.settings import Sources, Step, resolve
 
-ORDER = ("flag", "env", "legacy env", "operator file", "repository")
+ORDER = ("flag", "env", "operator file", "repository")
 
 
 def step_tuple(step: Step) -> tuple[Any, ...]:
@@ -29,7 +29,6 @@ def observed(resolution: settings.Resolution) -> tuple[Any, ...]:
         resolution.source,
         resolution.value,
         resolution.refused,
-        resolution.legacy_in_effect,
         tuple(step_tuple(step) for step in resolution.chain),
     )
 
@@ -39,7 +38,6 @@ def source_slots(setting: settings.Setting, entry_point: settings.EntryPoint | N
     slots: list[tuple[str, str]] = []
     slots += [("flag", f.options[0]) for f in setting.flags if f.entry_point == entry_point][:1]
     slots += [("env", setting.env)] if setting.env else []
-    slots += [("legacy env", name) for name in setting.legacy_env]
     slots += [("operator file", setting.operator_file)] if setting.operator_file else []
     if setting.repository_rule == "any":
         slots += [("repository", path) for path in setting.repository_fields]
@@ -52,7 +50,7 @@ def sources_for(entry_point: settings.EntryPoint | None, chosen: list[tuple[str,
         marker = f"from:{name}"
         if kind == "flag":
             flags[name.lstrip("-").replace("-", "_")] = marker
-        elif kind in ("env", "legacy env"):
+        elif kind == "env":
             environ[name] = marker
         elif kind == "operator file":
             operator[name] = marker
@@ -113,7 +111,6 @@ class NarrowOnlyTests(unittest.TestCase):
 
 
 RUNNER_ENV = ("env", "BOUNDROOM_AGENT_RUNNER", False, None, "")
-RUNNER_LEGACY = ("legacy env", "REPO_AUTOMATION_AGENT_RUNNER", False, None, "")
 RUNNER_DEFAULT = ("default", "default", True, "auto", "")
 AGENT_COMMAND_DEFAULT = ("default", "default", True, None, "")
 POLICY = {"queue.policy.agent_command_template": "agent {slice_id}"}
@@ -128,7 +125,7 @@ class ChainTests(unittest.TestCase):
                 "nothing set",
                 "runner",
                 Sources(),
-                ("default", "auto", (), None, (RUNNER_ENV, RUNNER_LEGACY, RUNNER_DEFAULT)),
+                ("default", "auto", (), (RUNNER_ENV, RUNNER_DEFAULT)),
             ),
             (
                 "an empty variable",
@@ -138,10 +135,8 @@ class ChainTests(unittest.TestCase):
                     "default",
                     "auto",
                     (),
-                    None,
                     (
                         ("env", "BOUNDROOM_AGENT_RUNNER", False, "", "empty: treated as unset"),
-                        RUNNER_LEGACY,
                         RUNNER_DEFAULT,
                     ),
                 ),
@@ -154,58 +149,20 @@ class ChainTests(unittest.TestCase):
                     "env",
                     "claude",
                     (),
-                    None,
-                    (("env", "BOUNDROOM_AGENT_RUNNER", True, "claude", ""), RUNNER_LEGACY, RUNNER_DEFAULT),
+                    (("env", "BOUNDROOM_AGENT_RUNNER", True, "claude", ""), RUNNER_DEFAULT),
                 ),
             ),
             (
-                "the legacy name alone",
+                "a name v0.7.0 removed is not read",
                 "runner",
                 Sources(environ={"REPO_AUTOMATION_AGENT_RUNNER": "hermes"}),
-                (
-                    "legacy env",
-                    "hermes",
-                    (),
-                    "REPO_AUTOMATION_AGENT_RUNNER",
-                    (
-                        RUNNER_ENV,
-                        ("legacy env", "REPO_AUTOMATION_AGENT_RUNNER", True, "hermes", "use BOUNDROOM_AGENT_RUNNER"),
-                        RUNNER_DEFAULT,
-                    ),
-                ),
+                ("default", "auto", (), (RUNNER_ENV, RUNNER_DEFAULT)),
             ),
             (
-                "the variable and the legacy name",
+                "the variable beside a removed name",
                 "runner",
                 Sources(environ={"BOUNDROOM_AGENT_RUNNER": "claude", "REPO_AUTOMATION_AGENT_RUNNER": "hermes"}),
-                (
-                    "env",
-                    "claude",
-                    (),
-                    None,
-                    (
-                        ("env", "BOUNDROOM_AGENT_RUNNER", True, "claude", ""),
-                        ("legacy env", "REPO_AUTOMATION_AGENT_RUNNER", True, "hermes", "ignored: a newer name is set"),
-                        RUNNER_DEFAULT,
-                    ),
-                ),
-            ),
-            (
-                "both legacy names",
-                "codex_bin",
-                Sources(environ={"REPO_AUTOMATION_CODEX_BIN": "/new/codex", "OWLORY_CODEX_BIN": "/old/codex"}),
-                (
-                    "legacy env",
-                    "/new/codex",
-                    (),
-                    "REPO_AUTOMATION_CODEX_BIN",
-                    (
-                        ("env", "BOUNDROOM_CODEX_BIN", False, None, ""),
-                        ("legacy env", "REPO_AUTOMATION_CODEX_BIN", True, "/new/codex", "use BOUNDROOM_CODEX_BIN"),
-                        ("legacy env", "OWLORY_CODEX_BIN", True, "/old/codex", "ignored: a newer name is set"),
-                        ("default", "default", True, "codex", ""),
-                    ),
-                ),
+                ("env", "claude", (), (("env", "BOUNDROOM_AGENT_RUNNER", True, "claude", ""), RUNNER_DEFAULT)),
             ),
             (
                 "every source of a repository-any setting",
@@ -222,7 +179,6 @@ class ChainTests(unittest.TestCase):
                     "env",
                     "from-env",
                     (),
-                    None,
                     (
                         ("env", "BOUNDROOM_TELEMETRY_ENVIRONMENT", True, "from-env", ""),
                         ("operator file", "telemetry.json:environment", True, "from-operator", ""),
@@ -240,7 +196,6 @@ class ChainTests(unittest.TestCase):
                     "operator file",
                     "from-operator",
                     (),
-                    None,
                     (
                         ("env", "BOUNDROOM_TELEMETRY_ENVIRONMENT", False, None, ""),
                         ("operator file", "telemetry.json:environment", True, "from-operator", ""),
@@ -256,7 +211,6 @@ class ChainTests(unittest.TestCase):
                     "repository",
                     "from-queue",
                     (),
-                    None,
                     (
                         ("env", "BOUNDROOM_TELEMETRY_ENVIRONMENT", False, None, ""),
                         ("operator file", "telemetry.json:environment", False, None, ""),
@@ -269,7 +223,7 @@ class ChainTests(unittest.TestCase):
                 "a flag of this entry point",
                 "agent_command",
                 Sources(entry_point="run_next", flags={"agent_cmd": "x"}),
-                ("flag", "x", (), None, (("flag", "--agent-cmd", True, "x", ""), AGENT_COMMAND_DEFAULT)),
+                ("flag", "x", (), (("flag", "--agent-cmd", True, "x", ""), AGENT_COMMAND_DEFAULT)),
             ),
             (
                 "an empty flag under a policy value",
@@ -279,7 +233,6 @@ class ChainTests(unittest.TestCase):
                     "repository",
                     "agent {slice_id}",
                     (),
-                    None,
                     (
                         ("flag", "--agent-cmd", False, None, ""),
                         ("repository", "queue.policy.agent_command_template", True, "agent {slice_id}", ""),
@@ -291,7 +244,7 @@ class ChainTests(unittest.TestCase):
                 "a flag another entry point owns",
                 "agent_command",
                 Sources(entry_point="evaluate_handoff", flags={"agent_cmd": "x"}),
-                ("default", None, (), None, (AGENT_COMMAND_DEFAULT,)),
+                ("default", None, (), (AGENT_COMMAND_DEFAULT,)),
             ),
             (
                 "a flag several entry points share, with no entry point",
@@ -301,7 +254,6 @@ class ChainTests(unittest.TestCase):
                     "flag",
                     "content",
                     (),
-                    None,
                     (
                         ("flag", "--telemetry-capture", True, "content", ""),
                         ("env", "BOUNDROOM_TELEMETRY_CAPTURE", False, None, ""),
@@ -314,40 +266,6 @@ class ChainTests(unittest.TestCase):
         for label, setting_id, sources, expected in cases:
             with self.subTest(label):
                 self.assertEqual(expected, observed(resolve(setting_id, sources)))
-
-
-class LegacyWarningTests(unittest.TestCase):
-    def test_legacy_env_warnings_table(self) -> None:
-        runner = "warning: REPO_AUTOMATION_AGENT_RUNNER is deprecated and stops working in v0.7.0; use BOUNDROOM_AGENT_RUNNER"
-        codex = "warning: REPO_AUTOMATION_CODEX_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_CODEX_BIN."
-        owlory = "warning: OWLORY_CODEX_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_CODEX_BIN."
-        cases: list[tuple[str, dict[str, str], list[str]]] = [
-            ("nothing set", {}, []),
-            ("a legacy name alone", {"REPO_AUTOMATION_AGENT_RUNNER": "hermes"}, [runner + "."]),
-            (
-                "a legacy name and its new name",
-                {"REPO_AUTOMATION_AGENT_RUNNER": "hermes", "BOUNDROOM_AGENT_RUNNER": "claude"},
-                [runner + "; BOUNDROOM_AGENT_RUNNER is also set, so REPO_AUTOMATION_AGENT_RUNNER is ignored."],
-            ),
-            (
-                "both legacy names of one setting",
-                {"OWLORY_CODEX_BIN": "/old", "REPO_AUTOMATION_CODEX_BIN": "/new"},
-                [codex, owlory],
-            ),
-            (
-                "names the supervisor exports for its runner",
-                {"REPO_AUTOMATION_SUPERVISOR_SLICE_ID": "S-1", "OWLORY_SUPERVISOR_SLICE_ID": "S-1"},
-                [],
-            ),
-            (
-                "registry order, not the order they were set",
-                {"REPO_AUTOMATION_CODEX_BIN": "/new", "REPO_AUTOMATION_AGENT_RUNNER": "hermes"},
-                [runner + ".", codex],
-            ),
-        ]
-        for label, environ, expected in cases:
-            with self.subTest(label):
-                self.assertEqual(expected, settings.legacy_env_warnings(environ))
 
 
 APPLIED = "applied: the repository may lower this"
@@ -501,7 +419,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "kill switch",
                     "off",
                     (),
-                    None,
                     (
                         ("kill switch", "--no-telemetry", True, "off", "always wins"),
                         ("flag", "--telemetry", True, "file", ""),
@@ -519,7 +436,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "kill switch",
                     "off",
                     (),
-                    None,
                     (
                         ("kill switch", "BOUNDROOM_TELEMETRY=off", True, "off", "always wins"),
                         ("flag", "--telemetry", False, None, ""),
@@ -537,7 +453,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "kill switch",
                     "off",
                     (),
-                    None,
                     (
                         ("kill switch", "--no-telemetry", True, "off", "always wins"),
                         ("flag", "--telemetry", False, None, ""),
@@ -555,7 +470,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "kill switch",
                     "off",
                     (),
-                    None,
                     (
                         ("kill switch", "--no-telemetry", True, "off", "always wins"),
                         ("flag", "--telemetry", True, "file", ""),
@@ -577,7 +491,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "kill switch",
                     "off",
                     (refused,),
-                    None,
                     (
                         ("kill switch", "--no-telemetry", True, "off", "always wins"),
                         ("flag", "--telemetry", False, None, ""),
@@ -596,7 +509,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "env",
                     "file",
                     (),
-                    None,
                     (
                         ("flag", "--telemetry", False, None, ""),
                         ("env", "BOUNDROOM_TELEMETRY", True, "file", ""),
@@ -613,7 +525,6 @@ class KillSwitchTableTests(unittest.TestCase):
                     "flag",
                     True,
                     (),
-                    None,
                     (("flag", "--no-telemetry", True, True, ""), ("default", "default", True, False, "")),
                 ),
             ),

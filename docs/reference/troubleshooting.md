@@ -40,7 +40,7 @@ These stop the run before it claims its next slice. That slice is unchanged, so 
 | `stop: telemetry: file_dir <dir> isn't writable` | 78 | Required file telemetry can't write its directory. | Fix the directory's permissions. |
 | `stop: --single-slice runs one slice and refuses --autonomous-limit.` | 64 | The two flags contradict each other. | Pass one. |
 
-A warning that names a `REPO_AUTOMATION_*` or `OWLORY_*` variable doesn't stop the run. That name stops working in v0.7.0. The [upgrade guide](../workflows/upgrading.md) gives its replacement.
+A run that stops with exit 78 naming a `REPO_AUTOMATION_*` or `OWLORY_*` variable found one of the old names, which were removed in v0.7.0. Set the `BOUNDROOM_*` name the message gives, or unset the old one; the [upgrade guide](../workflows/upgrading.md) lists every replacement. Beside its new name, an old one only warns, because it was already ignored.
 
 ## During a slice
 

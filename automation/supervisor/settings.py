@@ -52,8 +52,9 @@ class Setting:
     choices: Optional[tuple[str, ...]] = None
     flags: tuple[Flag, ...] = ()
     env: Optional[str] = None
-    # Older names still read when ``env`` is unset (SPEC-005), newest first.
-    legacy_env: tuple[str, ...] = ()
+    # Older names v0.7.0 stopped reading (SPEC-005, SPEC-009 RA-ENT-002). Never read: they are
+    # listed so a run can refuse one an operator still sets, rather than silently ignore it.
+    removed_env: tuple[str, ...] = ()
     # Dotted paths into the repository's files: ``queue.policy.<field>``, ``overlay.<field>``,
     # ``overlay.policy.<field>`` or ``memory.<field>``.
     repository_fields: tuple[str, ...] = ()
@@ -73,7 +74,7 @@ class Setting:
 
     @property
     def env_names(self) -> tuple[str, ...]:
-        return ((self.env,) if self.env else ()) + self.legacy_env
+        return (self.env,) if self.env else ()
 
 
 def _flag(entry_point: EntryPoint, *options: str) -> Flag:
@@ -85,7 +86,7 @@ def _supervisor(*options: str) -> tuple[Flag, ...]:
     return (_flag("run_next", *options), _flag("run_lanes", *options))
 
 
-def _legacy(suffix: str) -> tuple[str, ...]:
+def _removed(suffix: str) -> tuple[str, ...]:
     return (f"REPO_AUTOMATION_{suffix}",)
 
 
@@ -115,7 +116,7 @@ SETTINGS: tuple[Setting, ...] = (
         default="auto",
         choices=("auto", "codex", "claude", "hermes"),
         env="BOUNDROOM_AGENT_RUNNER",
-        legacy_env=_legacy("AGENT_RUNNER"),
+        removed_env=_removed("AGENT_RUNNER"),
     ),
     Setting(
         "claude_permission_mode",
@@ -124,7 +125,7 @@ SETTINGS: tuple[Setting, ...] = (
         "Overrides the Claude runner's permission mode, with no profile, when set alone. run_agent.sh called without the supervisor still defaults to it.",
         default="bypassPermissions",
         env="BOUNDROOM_CLAUDE_PERMISSION_MODE",
-        legacy_env=_legacy("CLAUDE_PERMISSION_MODE"),
+        removed_env=_removed("CLAUDE_PERMISSION_MODE"),
     ),
     Setting(
         "claude_profile",
@@ -167,7 +168,7 @@ SETTINGS: tuple[Setting, ...] = (
         "The Codex executable.",
         default="codex",
         env="BOUNDROOM_CODEX_BIN",
-        legacy_env=_legacy("CODEX_BIN") + ("OWLORY_CODEX_BIN",),
+        removed_env=_removed("CODEX_BIN") + ("OWLORY_CODEX_BIN",),
     ),
     Setting(
         "claude_bin",
@@ -176,7 +177,7 @@ SETTINGS: tuple[Setting, ...] = (
         "The Claude Code executable.",
         default="claude",
         env="BOUNDROOM_CLAUDE_BIN",
-        legacy_env=_legacy("CLAUDE_BIN"),
+        removed_env=_removed("CLAUDE_BIN"),
     ),
     Setting(
         "hermes_bin",
@@ -185,7 +186,7 @@ SETTINGS: tuple[Setting, ...] = (
         "The Hermes executable.",
         default="hermes",
         env="BOUNDROOM_HERMES_BIN",
-        legacy_env=_legacy("HERMES_BIN"),
+        removed_env=_removed("HERMES_BIN"),
     ),
     Setting(
         "hermes_transport",
@@ -195,7 +196,7 @@ SETTINGS: tuple[Setting, ...] = (
         default="oneshot",
         choices=("oneshot", "stream-json"),
         env="BOUNDROOM_HERMES_TRANSPORT",
-        legacy_env=_legacy("HERMES_TRANSPORT"),
+        removed_env=_removed("HERMES_TRANSPORT"),
     ),
     Setting(
         "hermes_max_turns",
@@ -203,7 +204,7 @@ SETTINGS: tuple[Setting, ...] = (
         "advanced",
         "A turn limit for a Hermes session; honoured on the stream-json transport only.",
         env="BOUNDROOM_HERMES_MAX_TURNS",
-        legacy_env=_legacy("HERMES_MAX_TURNS"),
+        removed_env=_removed("HERMES_MAX_TURNS"),
     ),
     Setting(
         "hermes_python",
@@ -212,7 +213,7 @@ SETTINGS: tuple[Setting, ...] = (
         "The Hermes interpreter for the sandbox probe; defaults to the one beside the Hermes executable.",
         default=COMPUTED,
         env="BOUNDROOM_HERMES_PYTHON",
-        legacy_env=_legacy("HERMES_PYTHON"),
+        removed_env=_removed("HERMES_PYTHON"),
     ),
     Setting(
         "hermes_usage_dir",
@@ -220,7 +221,7 @@ SETTINGS: tuple[Setting, ...] = (
         "advanced",
         "Where a Hermes session's usage and controls report is written.",
         env="BOUNDROOM_HERMES_USAGE_DIR",
-        legacy_env=_legacy("HERMES_USAGE_DIR"),
+        removed_env=_removed("HERMES_USAGE_DIR"),
     ),
     Setting(
         "hermes_sandbox_image",
@@ -228,7 +229,7 @@ SETTINGS: tuple[Setting, ...] = (
         "security",
         "The container image Hermes runs its tools in.",
         env="BOUNDROOM_HERMES_SANDBOX_IMAGE",
-        legacy_env=_legacy("HERMES_SANDBOX_IMAGE"),
+        removed_env=_removed("HERMES_SANDBOX_IMAGE"),
         only_when=("runner", "hermes"),
     ),
     # --- work source --------------------------------------------------------------------------
@@ -740,7 +741,7 @@ SETTINGS: tuple[Setting, ...] = (
         "internal",
         "Exported to the agent: its context bundle.",
         env="BOUNDROOM_SUPERVISOR_CONTEXT_FILE",
-        legacy_env=_legacy("SUPERVISOR_CONTEXT_FILE") + ("OWLORY_SUPERVISOR_CONTEXT_FILE",),
+        removed_env=_removed("SUPERVISOR_CONTEXT_FILE") + ("OWLORY_SUPERVISOR_CONTEXT_FILE",),
     ),
     Setting(
         "supervisor_handoff_file",
@@ -748,7 +749,7 @@ SETTINGS: tuple[Setting, ...] = (
         "internal",
         "Exported to the agent: where it writes its handoff.",
         env="BOUNDROOM_SUPERVISOR_HANDOFF_FILE",
-        legacy_env=_legacy("SUPERVISOR_HANDOFF_FILE") + ("OWLORY_SUPERVISOR_HANDOFF_FILE",),
+        removed_env=_removed("SUPERVISOR_HANDOFF_FILE") + ("OWLORY_SUPERVISOR_HANDOFF_FILE",),
     ),
     Setting(
         "supervisor_slice_id",
@@ -756,7 +757,7 @@ SETTINGS: tuple[Setting, ...] = (
         "internal",
         "Exported to the agent: the slice it is running.",
         env="BOUNDROOM_SUPERVISOR_SLICE_ID",
-        legacy_env=_legacy("SUPERVISOR_SLICE_ID") + ("OWLORY_SUPERVISOR_SLICE_ID",),
+        removed_env=_removed("SUPERVISOR_SLICE_ID") + ("OWLORY_SUPERVISOR_SLICE_ID",),
     ),
     Setting(
         "claude_runner_mode",
@@ -787,7 +788,7 @@ SETTINGS: tuple[Setting, ...] = (
         "Diagnostic: the command the sandbox probe runs.",
         default="pwd && test -x ./executable && test -d .git",
         env="BOUNDROOM_SANDBOX_PROBE_COMMAND",
-        legacy_env=_legacy("SANDBOX_PROBE_COMMAND"),
+        removed_env=_removed("SANDBOX_PROBE_COMMAND"),
     ),
     Setting(
         "sandbox_probe_barrier",
@@ -842,29 +843,55 @@ def flags_for(entry_point: EntryPoint) -> dict[str, Setting]:
 
 
 def env_names() -> dict[str, Setting]:
-    """Every variable name, new or legacy, mapped to its setting."""
+    """Every variable name the supervisor reads, mapped to its setting."""
     return {name: setting for setting in SETTINGS for name in setting.env_names}
 
 
-# The release that stops reading the legacy names an operator sets (SPEC-009 RA-ENT-002).
-LEGACY_ENV_REMOVAL = "v0.7.0"
-# Names the supervisor sets for its runner, not settings an operator chooses. It keeps setting
-# their legacy names until LEGACY_ENV_REMOVAL, so finding one in the environment is no news.
+def removed_env_names() -> dict[str, Setting]:
+    """Every name v0.7.0 stopped reading, mapped to the setting that replaced it."""
+    return {name: setting for setting in SETTINGS for name in setting.removed_env}
+
+
+# The release that stopped reading the old names (SPEC-005, SPEC-009 RA-ENT-002). run_agent.sh
+# names the same release.
+REMOVED_ENV_RELEASE = "v0.7.0"
+# Names the supervisor sets for its runner, not settings an operator chooses. Only a runner of an
+# older supervisor would have their old names, and the nested-run check refuses that runner.
 SUPERVISOR_EXPORTS = frozenset({"supervisor_context_file", "supervisor_handoff_file", "supervisor_slice_id"})
 
 
-def legacy_env_warnings(environ: Mapping[str, str]) -> list[str]:
-    """One deprecation warning for each legacy name an operator set, in registry order."""
+@dataclass(frozen=True)
+class RemovedEnv:
+    """What a run says about removed names it finds: refusals stop it, warnings don't."""
+
+    refusals: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+def removed_env(environ: Mapping[str, str]) -> RemovedEnv:
+    """The removed names an operator still sets, in registry order.
+
+    Alone, one would have chosen the runner, an executable or a mode, so ignoring it would run
+    something other than what the operator asked for: it is refused. Beside its ``BOUNDROOM_*``
+    name, even an empty one, it was already ignored, so it only warns. An empty one changed nothing.
+    """
+    refusals: list[str] = []
     warnings: list[str] = []
     for setting in SETTINGS:
         if setting.id in SUPERVISOR_EXPORTS or not setting.env:
             continue
-        for name in setting.legacy_env:
-            if name not in environ:
+        for name in setting.removed_env:
+            if not environ.get(name):
                 continue
-            wins = f"; {setting.env} is also set, so {name} is ignored" if setting.env in environ else ""
-            warnings.append(f"warning: {name} is deprecated and stops working in {LEGACY_ENV_REMOVAL}; use {setting.env}{wins}.")
-    return warnings
+            if setting.env in environ:
+                warnings.append(
+                    f"warning: {name} was removed in {REMOVED_ENV_RELEASE} and is ignored; {setting.env} is set. Unset {name}."
+                )
+            else:
+                refusals.append(
+                    f"{name} was removed in {REMOVED_ENV_RELEASE} and is no longer read; set {setting.env} instead, or unset {name}."
+                )
+    return RemovedEnv(tuple(refusals), tuple(warnings))
 
 
 def repository_fields() -> dict[str, Setting]:
@@ -894,7 +921,7 @@ class Sources:
 class Step:
     """One source in a setting's precedence chain, whether it was set, and what happened to it."""
 
-    source: str  # kill switch, flag, env, legacy env, operator file, repository or default
+    source: str  # kill switch, flag, env, operator file, repository or default
     name: str  # the option, variable, file key or field
     is_set: bool
     value: Any = None
@@ -908,7 +935,6 @@ class Resolution:
     source: str
     chain: tuple[Step, ...]
     refused: tuple[str, ...] = ()
-    legacy_in_effect: Optional[str] = None
 
     @property
     def is_default(self) -> bool:
@@ -952,15 +978,13 @@ def _narrower(setting: Setting, candidate: Any, current: Any) -> bool:
 def resolve(setting_id: str, sources: Sources) -> Resolution:
     """A setting's effective value, the source that decided it, and its whole precedence chain.
 
-    Kill switch, then flags, then the ``BOUNDROOM_*`` variable, then its legacy names (read only
-    when the new name is unset, SPEC-005), then the operator's file, then the repository, then
-    the default. A ``narrow-only`` repository value is applied last, as a cap: it wins only when
+    Kill switch, then flags, then the ``BOUNDROOM_*`` variable, then the operator's file, then the
+    repository, then the default. The names v0.7.0 removed are never read (``removed_env``). A ``narrow-only`` repository value is applied last, as a cap: it wins only when
     it is lower than what the other sources chose, and is refused otherwise.
     """
     setting = BY_ID[setting_id]
     chain: list[Step] = []
     candidates: list[tuple[str, Any]] = []
-    legacy_in_effect: Optional[str] = None
 
     seen_options: set[str] = set()
     for flag in setting.flags:
@@ -978,17 +1002,6 @@ def resolve(setting_id: str, sources: Sources) -> Resolution:
         chain.append(Step("env", setting.env, _is_set(value), value, "empty: treated as unset" if value == "" else ""))
         if _is_set(value):
             candidates.append(("env", value))
-    new_is_set = bool(setting.env) and setting.env in sources.environ
-    for name in setting.legacy_env:
-        value = sources.environ.get(name)
-        if not _is_set(value):
-            chain.append(Step("legacy env", name, False))
-        elif new_is_set or legacy_in_effect:
-            chain.append(Step("legacy env", name, True, value, "ignored: a newer name is set"))
-        else:
-            chain.append(Step("legacy env", name, True, value, f"use {setting.env}" if setting.env else ""))
-            candidates.append(("legacy env", value))
-            legacy_in_effect = name
     if setting.operator_file:
         value = sources.operator.get(setting.operator_file)
         chain.append(Step("operator file", setting.operator_file, value is not None, value))
@@ -1004,8 +1017,6 @@ def resolve(setting_id: str, sources: Sources) -> Resolution:
     chain.append(Step("default", "default", True, setting.default))
 
     source, value = candidates[0] if candidates else ("default", setting.default)
-    if candidates and legacy_in_effect and source != "legacy env":
-        legacy_in_effect = None
 
     refused: list[str] = []
     if setting.repository_rule == "narrow-only":
@@ -1028,4 +1039,4 @@ def resolve(setting_id: str, sources: Sources) -> Resolution:
             chain.insert(0, Step("kill switch", name, True, setting.off_value, "always wins"))
             source, value = "kill switch", setting.off_value
 
-    return Resolution(setting, value, source, tuple(chain), tuple(refused), legacy_in_effect)
+    return Resolution(setting, value, source, tuple(chain), tuple(refused))

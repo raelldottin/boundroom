@@ -184,36 +184,39 @@ class RunnerSelectionTests(unittest.TestCase):
                 self.assertIn("BOUNDROOM_AGENT_RUNNER", result.stderr)
                 self.assertFalse(launched.exists(), "an agent CLI was launched without a harness or a choice")
 
-    def test_the_legacy_runner_name_is_honoured_when_the_new_one_is_unset(self) -> None:
-        """SPEC-005: settings written before the rename keep choosing the runner."""
-        self.assertSelected("hermes", self.run_wrapper([SHELL, LOGIN], REPO_AUTOMATION_AGENT_RUNNER="hermes"))
+    def test_the_removed_runner_name_alone_is_refused_before_any_runner_is_chosen(self) -> None:
+        """SPEC-009 RA-ENT-002: v0.7.0 stopped reading it. Ignoring it would quietly run another runner."""
+        result = self.run_wrapper([SHELL, LOGIN], REPO_AUTOMATION_AGENT_RUNNER="hermes")
+        self.assertEqual(78, result.returncode, result.stderr)
+        self.assertIn(
+            "REPO_AUTOMATION_AGENT_RUNNER was removed in v0.7.0 and is no longer read; "
+            "set BOUNDROOM_AGENT_RUNNER instead, or unset REPO_AUTOMATION_AGENT_RUNNER.",
+            result.stderr,
+        )
+        for message in NOT_FOUND.values():
+            self.assertNotIn(message, result.stderr)
 
-    def test_the_new_runner_name_wins_over_the_legacy_one(self) -> None:
+    def test_the_new_runner_name_wins_and_the_removed_one_only_warns(self) -> None:
         result = self.run_wrapper([SHELL, LOGIN], runner="claude", REPO_AUTOMATION_AGENT_RUNNER="hermes")
         self.assertSelected("claude", result)
-
-    def test_a_legacy_name_warns_that_it_stops_working(self) -> None:
-        """SPEC-009 RA-ENT-002: warn through v0.5.x, stop reading the name in v0.7.0."""
-        result = self.run_wrapper([SHELL, LOGIN], REPO_AUTOMATION_AGENT_RUNNER="hermes")
         self.assertIn(
-            "warning: REPO_AUTOMATION_AGENT_RUNNER is deprecated and stops working in v0.7.0; use BOUNDROOM_AGENT_RUNNER.",
+            "warning: REPO_AUTOMATION_AGENT_RUNNER was removed in v0.7.0 and is ignored; "
+            "BOUNDROOM_AGENT_RUNNER is set. Unset REPO_AUTOMATION_AGENT_RUNNER.",
             result.stderr,
         )
 
-    def test_a_shadowed_legacy_name_warns_that_it_is_ignored(self) -> None:
-        result = self.run_wrapper([SHELL, LOGIN], runner="claude", REPO_AUTOMATION_AGENT_RUNNER="hermes")
-        self.assertIn("BOUNDROOM_AGENT_RUNNER is also set, so REPO_AUTOMATION_AGENT_RUNNER is ignored.", result.stderr)
-
-    def test_the_old_codex_name_warns(self) -> None:
+    def test_the_old_codex_name_beside_the_new_one_only_warns(self) -> None:
+        # run_wrapper always sets BOUNDROOM_CODEX_BIN; alone, OWLORY_CODEX_BIN is refused (test_legacy_names).
         result = self.run_wrapper([SHELL, LOGIN], runner="claude", OWLORY_CODEX_BIN="codex")
+        self.assertSelected("claude", result)
         self.assertIn(
-            "warning: OWLORY_CODEX_BIN is deprecated and stops working in v0.7.0; use BOUNDROOM_CODEX_BIN;",
+            "warning: OWLORY_CODEX_BIN was removed in v0.7.0 and is ignored; BOUNDROOM_CODEX_BIN is set. Unset OWLORY_CODEX_BIN.",
             result.stderr,
         )
 
     def test_current_names_alone_raise_no_warning(self) -> None:
         result = self.run_wrapper([SHELL, LOGIN], runner="claude")
-        self.assertNotIn("deprecated", result.stderr)
+        self.assertNotIn("removed in", result.stderr)
 
     def test_an_unsupported_runner_is_still_a_usage_error(self) -> None:
         result = self.run_wrapper([SHELL, CLAUDE], runner="gemini")

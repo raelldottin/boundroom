@@ -63,10 +63,18 @@ class GoldenTests(ViewCase):
         self.example_queue()
         self.assertEqual(GOLDEN_QUICK, self.view())
 
-    def test_a_legacy_name_in_effect_is_warned_about(self) -> None:
+    def test_a_removed_name_still_set_is_shown_as_a_run_would_refuse_it(self) -> None:
         self.assertIn(
-            "! REPO_AUTOMATION_AGENT_RUNNER is set; use BOUNDROOM_AGENT_RUNNER",
+            "! a run stops (exit 78): REPO_AUTOMATION_AGENT_RUNNER was removed in v0.7.0 and is no longer read; "
+            "set BOUNDROOM_AGENT_RUNNER instead, or unset REPO_AUTOMATION_AGENT_RUNNER.",
             self.view(environ={"REPO_AUTOMATION_AGENT_RUNNER": "hermes"}),
+        )
+
+    def test_a_shadowed_removed_name_is_shown_as_ignored(self) -> None:
+        self.assertIn(
+            "! REPO_AUTOMATION_AGENT_RUNNER was removed in v0.7.0 and is ignored; "
+            "BOUNDROOM_AGENT_RUNNER is set. Unset REPO_AUTOMATION_AGENT_RUNNER.",
+            self.view(environ={"REPO_AUTOMATION_AGENT_RUNNER": "hermes", "BOUNDROOM_AGENT_RUNNER": "claude"}),
         )
 
     def test_a_refused_repository_value_is_shown(self) -> None:

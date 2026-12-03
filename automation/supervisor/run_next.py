@@ -276,15 +276,21 @@ def main(
     environ: Optional[Mapping[str, str]] = None,
 ) -> int:
     """Run the supervisor. ``repo_root`` defaults to ``REPO_ROOT``, read when called, and ``environ`` to
-    ``os.environ``. ``environ`` reaches the legacy-name warnings, the nested-run check, the run lock, the
+    ``os.environ``. ``environ`` reaches the removed-name check, the nested-run check, the run lock, the
     settings, telemetry and the agent's environment. Validation replays, memory recall and Hermes
     board writes still run in the process's own environment."""
     args = parse_args(argv)
     # Read when called, not when defined, so a caller (or a test) that sets REPO_ROOT is honoured.
     repo_root = REPO_ROOT if repo_root is None else repo_root
     environ = os.environ if environ is None else environ
-    for warning in settings.legacy_env_warnings(environ):
+    removed = settings.removed_env(environ)
+    for warning in removed.warnings:
         print(warning, file=sys.stderr)
+    if removed.refusals:
+        # Before anything else: a name v0.7.0 stopped reading would otherwise be silently ignored.
+        for refusal in removed.refusals:
+            print(f"stop: {refusal}", file=sys.stderr)
+        return EX_CONFIG
     try:
         # No worker may start the next slice (SPEC-008 PS-20): by variable, and by the run lock for
         # a runner that unset the variable.

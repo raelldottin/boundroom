@@ -11,7 +11,7 @@ The plugin's skills drive the synced supervisor, and the supervisor reads its se
 | Where | Count today | Examples |
 | --- | --- | --- |
 | Command-line flags | `run_next.py` 13, `evaluate_handoff.py` 6, `kanban_projection.py` 3, `Tools/boundroom-sync.sh` 11 | `--single-slice`, `--board-backend`, `--allow-unverified-source` |
-| Environment variables read by `run_agent.sh` | 10 settings, plus legacy `REPO_AUTOMATION_*` and `OWLORY_*` aliases | `BOUNDROOM_AGENT_RUNNER`, `BOUNDROOM_CLAUDE_PERMISSION_MODE` |
+| Environment variables read by `run_agent.sh` | 10 settings (the old `REPO_AUTOMATION_*` and `OWLORY_*` aliases were removed in v0.7.0) | `BOUNDROOM_AGENT_RUNNER`, `BOUNDROOM_CLAUDE_PERMISSION_MODE` |
 | Queue policy (`automation/queue/slices.json`) | 4 fields | `consecutive_autonomous_limit`, `agent_command_template` |
 | Kanban overlay | `backend`, `board` and the policy again | `"backend": "local"` |
 | Memory configuration | endpoint, credential variable, timeout, 8 budgets, project grants | `api_key_env`, `endpoint` |
@@ -100,7 +100,7 @@ Every setting known today. The registry is built from this table in RA-SET-001, 
 | `BOUNDROOM_HERMES_SANDBOX_IMAGE` | security, but shown only when the runner is Hermes |
 | `BOUNDROOM_SUPERVISOR_CONTEXT_FILE`, `_HANDOFF_FILE`, `_SLICE_ID` and their legacy names | internal: exported to the agent |
 | `BOUNDROOM_SANDBOX_PROBE_COMMAND`, `_PROBE_BARRIER`, `_PROBE_BARRIER_SECONDS`, `BOUNDROOM_UNLISTED_SENTINEL` | internal: test and diagnostic hooks |
-| `REPO_AUTOMATION_*` and `OWLORY_*` aliases | legacy aliases. Warned about in the quick view when in effect. |
+| `REPO_AUTOMATION_*` and `OWLORY_*` aliases | removed in v0.7.0 and never read. A run refuses one still set while its `BOUNDROOM_*` name is unset; the quick view shows it. |
 | The effectiveness benchmark's flags and settings | outside the plugin |
 
 **Not settings at all:** slice records, overlay approvals and handoffs are work items and records. The settings views don't list them.
@@ -131,7 +131,7 @@ Boundroom 0.3.0 settings (quick view)          run `boundroom settings --all` fo
   memory             off
   telemetry          off                         default
 Warnings
-  ! REPO_AUTOMATION_AGENT_RUNNER is set; use BOUNDROOM_AGENT_RUNNER
+  ! a run stops (exit 78): REPO_AUTOMATION_AGENT_RUNNER was removed in v0.7.0 and is no longer read; set BOUNDROOM_AGENT_RUNNER instead, or unset REPO_AUTOMATION_AGENT_RUNNER.
 ```
 
 **Extensive view.** Every setting, grouped by area (runner, work source, policy, sync, memory, telemetry, internal, outside the plugin). Each row shows the id, effective value, source, default, allowed values, class and the repository rule. `--json` gives the same data for tools. `--explain <id>` shows one setting's full precedence chain: each source, whether it was set, and which won and why.
@@ -291,7 +291,7 @@ The canaries ran on the owner's machine with Claude Code only, capped at $5 per 
 | Id | Requirement | Acceptance test |
 | --- | --- | --- |
 | PS-1 | Every flag of every plugin-driven entry point is in the registry | Builds each argument parser and compares its options with the registry. This needs `run_next.py`, `evaluate_handoff.py` and the projection to expose `build_parser()`. |
-| PS-2 | Every `BOUNDROOM_*`, `REPO_AUTOMATION_*` and `OWLORY_*` variable the code reads is in the registry | Scans `automation/` and `Tools/` for the variable names |
+| PS-2 | Every `BOUNDROOM_*`, `REPO_AUTOMATION_*` and `OWLORY_*` variable the code names is in the registry, as a setting's variable or a name it removed | Scans `automation/` and `Tools/` for the variable names |
 | PS-3 | Every field of the policy, overlay and memory models is in the registry, or marked as a work item | Walks the pydantic models' fields |
 | PS-4 | Every flag a skill's text mentions is in the registry, and every `userConfig` key maps to a setting that qualifies | Scans `plugins/boundroom/` |
 | PS-5 | The views never print a secret | Plants marker values in every secret, then scans the quick, extensive, `--json` and `--explain` output |

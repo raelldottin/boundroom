@@ -487,7 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 # Set by run_agent.sh for every runner; the board's write commands refuse while one is set. Named
-# here rather than imported from runner_profile, so the board keeps no supervisor dependency.
+# here rather than imported from runner_profile, so the board keeps no supervisor dependency. The
+# two old names are no longer exported (v0.7.0), but an older supervisor's runner has them.
 NESTED_RUN_ENV = ("BOUNDROOM_SUPERVISOR_SLICE_ID", "REPO_AUTOMATION_SUPERVISOR_SLICE_ID", "OWLORY_SUPERVISOR_SLICE_ID")
 READ_ONLY_COMMANDS = frozenset({"list", "show", "snapshot"})
 
