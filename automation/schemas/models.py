@@ -203,6 +203,12 @@ class QueuePolicy(Contract):
     lane_setup: Annotated[StrList, Omittable]
     # Commands run at a lane's merge commit before its slice is marked done; required when max_lanes is above 1.
     integration_validations: Annotated[StrList, Omittable]
+    # Whether a Claude Code runner's attribution (a Co-Authored-By trailer, pull request text and a session link)
+    # is left to Claude Code. Absent or true: Claude Code's own settings decide, whose default adds it and which the
+    # project or user may change. False: the per-slice settings turn it off, as Boundroom's example queue does.
+    # Set in the queue's policy or a Kanban overlay's. A runner can't change it only while that file is under
+    # supervisor_owned_paths: the queue usually is, an overlay only if the queue lists it.
+    runner_attribution: Annotated[bool, Omittable]
 
 
 class Delegation(Contract):

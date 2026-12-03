@@ -171,7 +171,14 @@ def quick_view(resolutions: Mapping[str, settings.Resolution], environ: Mapping[
     lines = ["Boundroom settings (quick view)          run with --all for everything"]
 
     def add(label: str, value: Any, source: str) -> None:
-        text = ", ".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value)
+        # Booleans as JSON, true and false, as the queue spells them and the reference table (_cell) shows them.
+        text = (
+            ", ".join(map(str, value))
+            if isinstance(value, (list, tuple))
+            else json.dumps(value)
+            if isinstance(value, bool)
+            else str(value)
+        )
         lines.append(f"  {label:<24} {text:<34} {source}")
 
     for label, setting_id in QUICK:

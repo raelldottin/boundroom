@@ -312,22 +312,67 @@ class SliceSettingsTests(TempCase):
         ):
             self.assertIn(rule, deny)
 
-    def test_the_runner_adds_no_attribution_to_its_commits(self) -> None:
+    # Every profile whose per-slice settings file the supervisor writes. "parent" with no parent falls back to bounded.
+    ATTRIBUTION_PROFILES = [
+        choose("bounded"),
+        choose("edits"),
+        choose("unbounded", BOUNDROOM_CLAUDE_ISOLATED="1"),
+        choose("parent"),
+    ]
+
+    def test_by_default_the_runner_keeps_claude_codes_own_attribution(self) -> None:
+        """Absent or true, ``policy.runner_attribution`` leaves attribution to Claude Code and the project.
+
+        The settings file then says nothing about it, so Claude Code's default, trailers included, or the
+        project's own Claude Code settings decide, and the profile's permissions and sandbox are unchanged.
+        """
+        for policy in (POLICY, {**POLICY, "runner_attribution": True}):
+            for profile in self.ATTRIBUTION_PROFILES:
+                for lane in (False, True):
+                    with self.subTest(policy=policy, mode=profile.effective, lane=lane):
+                        self.assertNotIn("attribution", rp.slice_settings(SLICE, policy, profile, lane=lane))
+            with rp.runner_environment(SLICE, policy, choose("bounded"), {}) as env:
+                written = json.loads(Path(env[rp.RUNNER_SETTINGS_ENV]).read_text(encoding="utf-8"))
+            self.assertNotIn("attribution", written)
+
+    def test_a_queue_that_turns_runner_attribution_off_adds_none_to_its_commits(self) -> None:
         """RA-LANE-011's canary: a lane runner's commit carried Claude Code's Co-Authored-By trailer.
 
-        The supervisor authors its own merge commits with no trailer, and a repository that refuses
-        agent trailers, as this one does, would refuse the slice's commit. The empty strings and the
-        false, not ``attribution: false``, because versions before 2.1.281 skip a settings file holding that.
+        A repository that refuses agent trailers, as Boundroom does, sets ``"runner_attribution": false``.
+        The empty strings and the false, not ``attribution: false``, because versions before 2.1.281 skip a
+        settings file holding that. Only attribution changes.
         """
         expected = {"commit": "", "pr": "", "sessionUrl": False}
-        profiles = [choose("bounded"), choose("edits"), choose("unbounded", BOUNDROOM_CLAUDE_ISOLATED="1")]
-        for profile in profiles:
+        off = {**POLICY, "runner_attribution": False}
+        for profile in self.ATTRIBUTION_PROFILES:
             for lane in (False, True):
                 with self.subTest(mode=profile.effective, lane=lane):
-                    self.assertEqual(expected, rp.slice_settings(SLICE, POLICY, profile, lane=lane)["attribution"])
-        with rp.runner_environment(SLICE, POLICY, choose("bounded"), {}) as env:
+                    settings = rp.slice_settings(SLICE, off, profile, lane=lane)
+                    self.assertEqual(expected, settings.pop("attribution"))
+                    self.assertEqual(rp.slice_settings(SLICE, POLICY, profile, lane=lane), settings)
+        with rp.runner_environment(SLICE, off, choose("bounded"), {}) as env:
             written = json.loads(Path(env[rp.RUNNER_SETTINGS_ENV]).read_text(encoding="utf-8"))
         self.assertEqual(expected, written["attribution"])
+
+    def test_the_custom_profile_keeps_the_operators_file_whatever_runner_attribution_says(self) -> None:
+        operator_file = self.tmp_file('{"attribution": {"commit": "Co-Authored-By: someone"}}')
+        environ = {rp.CUSTOM_SETTINGS_ENV: str(operator_file)}
+        for value in (False, True):
+            with self.subTest(runner_attribution=value):
+                profile = rp.choose({"runner_profile": "custom"}, environ, None)
+                with rp.runner_environment(SLICE, {**POLICY, "runner_attribution": value}, profile, environ) as env:
+                    self.assertEqual(str(operator_file), env[rp.RUNNER_SETTINGS_ENV])
+                self.assertEqual(
+                    {"commit": "Co-Authored-By: someone"},
+                    json.loads(operator_file.read_text(encoding="utf-8"))["attribution"],
+                )
+
+    def tmp_file(self, text: str) -> Path:
+        directory = Path(tempfile.mkdtemp(prefix="runner-profile-custom-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = directory / "settings.json"
+        path.write_text(text, encoding="utf-8")
+        return path
 
     def test_only_edit_rules_name_files_because_claude_code_ignores_write_rules(self) -> None:
         # The RA-SET-009 canary: Claude Code warned that Write(path) rules are not matched by file

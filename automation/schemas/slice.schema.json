@@ -85,6 +85,11 @@
           },
           "title": "Integration Validations",
           "type": "array"
+        },
+        "runner_attribution": {
+          "default": null,
+          "title": "Runner Attribution",
+          "type": "boolean"
         }
       },
       "required": [
