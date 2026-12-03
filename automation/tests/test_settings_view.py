@@ -32,7 +32,7 @@ Boundroom settings (quick view)          run with --all for everything
   telemetry                off                                default
   supervisor owned paths   automation/queue/slices.json, automation/handoffs/ repository queue.policy.supervisor_owned_paths
   handoff timeout seconds  1800                               repository queue.policy.handoff_timeout_seconds
-  runner attribution       False                              repository queue.policy.runner_attribution
+  runner attribution       false                              repository queue.policy.runner_attribution
 """
 
 

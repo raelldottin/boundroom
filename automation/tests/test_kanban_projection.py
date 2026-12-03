@@ -853,3 +853,43 @@ def test_an_overlay_path_outside_the_repository_is_refused(tmp_path, where):
 
     with pytest.raises(kp.ProjectionError, match="an entry outside the repository can never be in a slice's scope: '/etc/'"):
         kp.load_overlay(path)
+
+
+# The overlay's runner_attribution (plugin-settings "Attribution, the queue's choice").
+
+
+def test_the_example_overlays_runner_attribution_reaches_the_runners_settings():
+    from automation.supervisor import runner_profile as rp
+
+    projection = kp.project(snapshot(), kp.load_overlay(OVERLAY))
+    queue_policy = projection.queue["policy"]
+    assert queue_policy["runner_attribution"] is False
+    profile = rp.choose({"runner_profile": "bounded"}, {}, None)
+    for record in projection.queue["slices"]:
+        settings = rp.slice_settings(record, queue_policy, profile)
+        assert settings["attribution"] == {"commit": "", "pr": "", "sessionUrl": False}
+
+
+def test_an_overlay_without_runner_attribution_projects_none_and_leaves_it_to_claude_code(tmp_path):
+    from automation.supervisor import runner_profile as rp
+
+    document = json.loads(OVERLAY.read_text(encoding="utf-8"))
+    del document["policy"]["runner_attribution"]
+    path = tmp_path / "overlay.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    projection = kp.project(snapshot(), kp.load_overlay(path))
+    assert "runner_attribution" not in projection.queue["policy"]
+    record = projection.queue["slices"][0]
+    assert "attribution" not in rp.slice_settings(
+        record, projection.queue["policy"], rp.choose({"runner_profile": "bounded"}, {}, None)
+    )
+
+
+@pytest.mark.parametrize("value", ["false", 1, 0, None])
+def test_an_overlay_refuses_a_runner_attribution_that_is_not_a_boolean(tmp_path, value):
+    document = json.loads(OVERLAY.read_text(encoding="utf-8"))
+    document["policy"]["runner_attribution"] = value
+    path = tmp_path / "overlay.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(kp.ProjectionError, match=r"\$\.policy\.runner_attribution"):
+        kp.load_overlay(path)

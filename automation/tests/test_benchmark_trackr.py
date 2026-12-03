@@ -473,6 +473,16 @@ class DriverSetupTests(TrackRTestCase):
 
 
 class ArmTests(TrackRTestCase):
+    def test_arm_s_s_queue_names_no_field_its_pinned_supervisor_refuses(self) -> None:
+        """S runs run_next from SUPERVISOR_RELEASE (v0.5.3 plus #300), whose strict queue schema refuses an
+        unknown policy key. runner_attribution came later, so S's queue must not name it: that supervisor
+        never writes an attribution key, so S's runner already keeps Claude Code's own attribution."""
+        queue = driver.queue_data(make_task(self.base), 1800)
+        self.assertEqual(
+            {"consecutive_autonomous_limit", "handoff_timeout_seconds", "agent_command_template", "supervisor_owned_paths"},
+            set(queue["policy"]),
+        )
+
     def test_uplus_states_the_scope_in_exactly_the_words_s_gets(self) -> None:
         task = make_task(self.base)
         record = driver.slice_record(task)

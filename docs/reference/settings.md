@@ -55,7 +55,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `lower_max_lanes` | security |  | `--max-lanes` |  |  | Lowers the queue's max_lanes for one run_lanes run; a value above it is refused. |
 | `lane_setup` | security |  |  |  | `queue.policy.lane_setup, overlay.policy.lane_setup (any)` | Commands run_lanes runs in a fresh lane worktree before its runner starts, outside the runner's sandbox. |
 | `integration_validations` | advanced |  |  |  | `queue.policy.integration_validations, overlay.policy.integration_validations (any)` | Commands run_lanes runs at a lane's merge commit before its slice is marked done; required when max_lanes is above 1. |
-| `runner_attribution` | advanced | `true` |  |  | `queue.policy.runner_attribution, overlay.policy.runner_attribution (any)` | Whether a Claude Code runner keeps its own Co-Authored-By trailer, pull request text and session link; true by default (Claude Code's own behaviour), false turns them off. The custom profile's file decides for itself. |
+| `runner_attribution` | advanced | `true` |  |  | `queue.policy.runner_attribution, overlay.policy.runner_attribution (any)` | false turns off a Claude Code runner's Co-Authored-By trailer, pull request text and session link. Absent or true leaves them to Claude Code's own settings, whose default adds them and which the project or user may change. The custom profile's file decides for itself. |
 
 ## Sync
 
