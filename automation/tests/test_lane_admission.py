@@ -354,8 +354,116 @@ class OverlapTest(unittest.TestCase):
                 self.assertTrue(paths_overlap(["anything/at/all"], whole))
 
 
-def random_queue(rng: random.Random, *, in_progress: bool = True) -> dict[str, Any]:
+OWNED = ["automation/queue/slices.json", "automation/handoffs/"]
+
+
+def owned_queue(*slices: dict[str, Any], owned: list[str] = OWNED) -> dict[str, Any]:
+    return {"policy": {"supervisor_owned_paths": list(owned)}, "slices": list(slices)}
+
+
+class SupervisorOwnedPathsTest(unittest.TestCase):
+    """Only the supervisor writes its own paths, so listing them claims nothing a lane could collide on.
+
+    Owlory's queue lists ``automation/queue/slices.json`` and ``automation/handoffs/`` in every slice,
+    so before this a ceiling of 2 started one slice and held the other fifteen.
+    """
+
+    def test_slices_that_share_only_supervisor_owned_paths_both_start(self) -> None:
+        queue_data = owned_queue(
+            slice_record("a", ("docs/a/", "automation/queue/slices.json", "automation/handoffs/")),
+            slice_record("b", ("src/b/", "automation/queue/slices.json", "automation/handoffs/b.json")),
+        )
+        self.assertEqual(Admission(start=("a", "b"), held=()), admit(queue_data, (), Limits(ceiling=2, budget=2)))
+
+    def test_slices_that_also_share_a_path_of_their_own_still_overlap(self) -> None:
+        queue_data = owned_queue(
+            slice_record("a", ("docs/", "automation/queue/slices.json")),
+            slice_record("b", ("docs/x.md", "automation/queue/slices.json")),
+        )
+        self.assertEqual(Admission(start=("a",), held=(Hold("b", "overlap", "a"),)), admit(queue_data, (), ROOMY))
+
+    def test_a_slice_whose_paths_are_all_owned_claims_nothing_rather_than_everything(self) -> None:
+        queue_data = owned_queue(
+            slice_record("owned-only", ("automation/handoffs/", "automation/queue/slices.json")),
+            slice_record("b", ("src/", "automation/handoffs/b.json")),
+            slice_record("c", ("docs/", "automation/queue/slices.json")),
+        )
+        self.assertEqual(Admission(start=("owned-only", "b", "c"), held=()), admit(queue_data, (), ROOMY))
+
+    def test_a_running_lane_built_without_the_policy_is_read_with_it(self) -> None:
+        # run_lanes passes Lane.for_slice(record) for its running lanes, raw allowed paths and all.
+        running = (lane("r", "docs/", "automation/queue/slices.json", "automation/handoffs/r.json"),)
+        queue_data = owned_queue(slice_record("b", ("src/", "automation/queue/slices.json", "automation/handoffs/")))
+        self.assertEqual(Admission(start=("b",), held=()), admit(queue_data, running, ROOMY))
+
+    def test_a_slice_left_in_progress_is_read_with_the_policy(self) -> None:
+        queue_data = owned_queue(
+            slice_record("stale", ("docs/", "automation/handoffs/"), status="in_progress"),
+            slice_record("b", ("src/", "automation/handoffs/")),
+        )
+        self.assertEqual(Admission(start=("b",), held=()), admit(queue_data, (), ROOMY))
+
+    def test_an_owned_prefix_does_not_cover_a_sibling_that_shares_its_spelling(self) -> None:
+        queue_data = owned_queue(
+            slice_record("a", ("automation/handoffs-x/", "automation/handoffs/")),
+            slice_record("b", ("automation/handoffs-x/y.json",)),
+        )
+        self.assertEqual(Admission(start=("a",), held=(Hold("b", "overlap", "a"),)), admit(queue_data, (), ROOMY))
+
+    def test_a_held_slice_reserves_none_of_the_supervisor_owned_paths(self) -> None:
+        queue_data = owned_queue(
+            slice_record("held", ("docs/x.md", "automation/handoffs/")),
+            slice_record("c", ("src/", "automation/handoffs/")),
+        )
+        running = (lane("r", "docs/"),)
+        self.assertEqual(
+            Admission(start=("c",), held=(Hold("held", "overlap", "r"),)),
+            admit(queue_data, running, ROOMY),
+        )
+
+    def test_a_path_that_contains_an_owned_one_is_still_claimed(self) -> None:
+        queue_data = owned_queue(
+            slice_record("a", ("automation/",)),
+            slice_record("b", ("automation/tests/", "automation/handoffs/")),
+        )
+        self.assertEqual(Admission(start=("a",), held=(Hold("b", "overlap", "a"),)), admit(queue_data, (), ROOMY))
+
+    def test_owned_paths_are_compared_without_case(self) -> None:
+        queue_data = owned_queue(
+            slice_record("a", ("docs/", "Automation/Handoffs/a.json")),
+            slice_record("b", ("src/", "AUTOMATION/handoffs/a.json")),
+        )
+        self.assertEqual(Admission(start=("a", "b"), held=()), admit(queue_data, (), ROOMY))
+        queue_data = owned_queue(
+            slice_record("a", ("docs/", "automation/handoffs/a.json")),
+            slice_record("b", ("src/", "automation/handoffs/a.json")),
+            owned=["Automation/Handoffs/"],
+        )
+        self.assertEqual(Admission(start=("a", "b"), held=()), admit(queue_data, (), ROOMY))
+
+    def test_an_owned_entry_that_owns_the_whole_repository_frees_nothing(self) -> None:
+        # The schema refuses it; admission doesn't let it turn every slice into one that claims nothing.
+        queue_data = owned_queue(slice_record("a", ("docs/",)), slice_record("b", ("docs/x.md",)), owned=["**"])
+        self.assertEqual(Admission(start=("a",), held=(Hold("b", "overlap", "a"),)), admit(queue_data, (), ROOMY))
+
+    def test_exclusive_slices_still_run_alone(self) -> None:
+        queue_data = owned_queue(
+            slice_record("a", ("automation/handoffs/",), exclusive=True),
+            slice_record("b", ("src/",)),
+        )
+        self.assertEqual(Admission(start=("a",), held=(Hold("b", "exclusive", "a"),)), admit(queue_data, (), ROOMY))
+
+
+def random_queue(rng: random.Random, *, in_progress: bool = True, owned: bool = False) -> dict[str, Any]:
     roots = ["src", "src/a", "src/a/x.py", "src/b", "docs", "docs/a.md", "tests/a", "src2", "lib", "bin/", "web/app", "./web"]
+    if owned:
+        roots += [
+            "automation/queue/slices.json",
+            "automation/handoffs/",
+            "automation/handoffs/x.json",
+            "automation/handoffs-x",
+            "Automation/Handoffs/y.json",
+        ]
     statuses = ["queued", "queued", "queued", "queued", "done", "blocked", "deferred", "failed"]
     if in_progress:
         statuses.append("in_progress")
@@ -374,7 +482,17 @@ def random_queue(rng: random.Random, *, in_progress: bool = True) -> dict[str, A
                 exclusive=rng.random() < 0.08 or None,
             )
         )
-    return queue(*slices)
+    return owned_queue(*slices) if owned else queue(*slices)
+
+
+def contested(paths: tuple[str, ...]) -> tuple[str, ...] | None:
+    """The test's own reading of what a slice contests under ``OWNED``: None for nothing at all."""
+    kept = tuple(
+        path
+        for path in paths
+        if not any(policy.path_matches_prefix(path.casefold(), policy.owned_entry_prefix(entry).casefold()) for entry in OWNED)
+    )
+    return None if paths and not kept else kept
 
 
 class AdmissionPropertyTest(unittest.TestCase):
@@ -439,6 +557,35 @@ class AdmissionPropertyTest(unittest.TestCase):
                             started_lane = Lane.for_slice(by_id[started_id])
                             self.assertFalse(held_lane.exclusive or started_lane.exclusive, (held_id, started_id))
                             self.assertFalse(paths_overlap(held_lane.allowed_paths, started_lane.allowed_paths))
+
+    def test_with_owned_paths_admitted_lanes_never_share_a_path_of_their_own(self) -> None:
+        for seed in self.SEEDS:
+            rng = random.Random(seed)
+            queue_data = random_queue(rng, owned=True)
+            by_id = {record["slice_id"]: record for record in queue_data["slices"]}
+            running = lanes_in_flight(queue_data, ())
+            admission = admit(queue_data, (), ROOMY)
+            started = [Lane.for_slice(by_id[slice_id]) for slice_id in admission.start]
+            with self.subTest(seed=seed):
+                lanes = [*running, *started]
+                for position, one in enumerate(started):
+                    for other in lanes[: len(running) + position]:
+                        self.assertFalse(one.exclusive or other.exclusive, (one, other))
+                        mine, theirs = contested(one.allowed_paths), contested(other.allowed_paths)
+                        if mine is not None and theirs is not None:
+                            self.assertFalse(paths_overlap(mine, theirs), (one, other))
+
+    def test_owned_paths_only_ever_let_more_slices_start(self) -> None:
+        # Leaving owned paths out removes overlaps and never adds one, so with nothing running and a
+        # ceiling no queue reaches, every slice that started without the policy still starts with it.
+        for seed in self.SEEDS:
+            rng = random.Random(seed)
+            queue_data = random_queue(rng, in_progress=False, owned=True)
+            unbounded = Limits(ceiling=len(queue_data["slices"]) + 1, budget=len(queue_data["slices"]) + 1)
+            without = admit({**queue_data, "policy": {}}, (), unbounded)
+            with_policy = admit(queue_data, (), unbounded)
+            with self.subTest(seed=seed):
+                self.assertLessEqual(set(without.start), set(with_policy.start))
 
 
 if __name__ == "__main__":

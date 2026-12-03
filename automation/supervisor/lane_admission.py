@@ -24,6 +24,13 @@ output-based test. The lane controller, ``run_lanes``, calls it each time a lane
   other, by the rule ``policy.path_matches_prefix`` uses, ignoring case: on a case-insensitive file
   system ``docs/A/`` and ``docs/a/`` are one directory, and two lanes writing it could conflict. An
   empty list, or an entry that normalizes to ``.``, claims the whole repository.
+- **Supervisor-owned paths.** No slice may change a path under the policy's
+  ``supervisor_owned_paths`` (the queue, the handoffs): the scope gate fails it, except for the run's
+  own handoff, whose name is unique to its slice and attempt (``policy.make_handoff_filename``). So an
+  ``allowed_paths`` entry at or under one of them claims nothing a lane could collide on, and
+  overlap leaves it out. A slice that lists only such entries claims
+  nothing at all, not the whole repository its now-empty list would otherwise mean. An entry that
+  contains an owned path, such as ``automation/`` around ``automation/handoffs/``, is still claimed.
 - **Holding.** An eligible slice blocked by a running lane, or by a slice held before it, is held
   and reserves its paths, so no later slice may start on paths it needs. A slice that claims the
   whole repository therefore lets running lanes drain, then runs alone.
@@ -104,6 +111,19 @@ def paths_overlap(first: Sequence[str], second: Sequence[str]) -> bool:
     return resolver.overlaps(first, second)
 
 
+def contested_paths(allowed_paths: Sequence[str], supervisor_owned_paths: Sequence[str]) -> Optional[tuple[str, ...]]:
+    """The entries of *allowed_paths* another lane could collide on: those the scope gate doesn't
+    count as supervisor-owned (``resolver.in_owned``, ignoring case), since no slice may change an
+    owned path. None when every entry is owned, so the slice claims nothing; an empty
+    *allowed_paths* stays empty, the whole repository.
+
+    An owned entry that comes out as ``.`` (``**``), which the queue schema refuses, frees nothing.
+    """
+    owned = [entry for entry in supervisor_owned_paths if resolver.owned_prefix(entry) != "."]
+    kept = tuple(path for path in allowed_paths if not resolver.in_owned(owned, path))
+    return None if allowed_paths and not kept else kept
+
+
 def eligible_slices(queue_data: dict[str, Any], running_slice_ids: Sequence[str] = ()) -> list[dict[str, Any]]:
     """The eligible slices no lane is running, in the order ``select_next_slice`` ranks them."""
     running = set(running_slice_ids)
@@ -127,17 +147,23 @@ def lanes_in_flight(queue_data: dict[str, Any], running: Sequence[Lane]) -> list
     ]
 
 
-def _blocker(candidate: Lane, lanes: Sequence[Lane], reserved: Sequence[Lane]) -> Optional[Hold]:
+def _blocker(
+    candidate: Lane, lanes: Sequence[Lane], reserved: Sequence[Lane], claims: dict[Lane, Optional[tuple[str, ...]]]
+) -> Optional[Hold]:
+    def overlap(one: Lane, other: Lane) -> bool:
+        mine, theirs = claims[one], claims[other]
+        return mine is not None and theirs is not None and paths_overlap(mine, theirs)
+
     for lane in lanes:
         if lane.exclusive or candidate.exclusive:
             return Hold(candidate.slice_id, "exclusive", lane.slice_id)
     for lane in lanes:
-        if paths_overlap(candidate.allowed_paths, lane.allowed_paths):
+        if overlap(candidate, lane):
             return Hold(candidate.slice_id, "overlap", lane.slice_id)
     # A slice is held only after some lane blocked it, so lanes is never empty here and an
     # exclusive candidate has already been held by the first loop.
     for slice_held in reserved:
-        if slice_held.exclusive or paths_overlap(candidate.allowed_paths, slice_held.allowed_paths):
+        if slice_held.exclusive or overlap(candidate, slice_held):
             return Hold(candidate.slice_id, "held", slice_held.slice_id)
     return None
 
@@ -145,13 +171,17 @@ def _blocker(candidate: Lane, lanes: Sequence[Lane], reserved: Sequence[Lane]) -
 def admit(queue_data: dict[str, Any], running: Sequence[Lane], limits: Limits) -> Admission:
     """Which eligible slices start a lane now, given the lanes in flight and the run's limits."""
     lanes = lanes_in_flight(queue_data, running)
+    owned = queue_data.get("policy", {}).get("supervisor_owned_paths", [])
+    # Each lane's contested paths, worked out once per call rather than once per pair compared.
+    claims = {lane: contested_paths(lane.allowed_paths, owned) for lane in lanes}
     reserved: list[Lane] = []
     free_slots = limits.ceiling - len(lanes)
     start: list[str] = []
     held: list[Hold] = []
     for slice_record in eligible_slices(queue_data, [lane.slice_id for lane in lanes]):
         candidate = Lane.for_slice(slice_record)
-        blocker = _blocker(candidate, lanes, reserved)
+        claims[candidate] = contested_paths(candidate.allowed_paths, owned)
+        blocker = _blocker(candidate, lanes, reserved, claims)
         if blocker is not None:
             held.append(blocker)
             reserved.append(candidate)

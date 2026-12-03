@@ -645,6 +645,8 @@ def child_queue_view(state: DelegationState, parent_exclusive: bool) -> dict[str
     statuses |= {child_id: "in_progress" for child_id in state.running}
     statuses |= {child_id: "queued" for child_id in state.pending}
     return {
+        # No supervisor_owned_paths: the plan check refuses a child path that overlaps one
+        # (_owned_overlap), so child admission has none to leave out.
         "policy": {},
         "slices": [
             {
