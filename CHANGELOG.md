@@ -6,6 +6,10 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+### Fixed
+
+- A Claude Code runner under a runner profile, in `run_next` or a lane, no longer adds a `Co-Authored-By` trailer, pull request attribution or a session link. The per-slice settings file sets `attribution` to empty `commit` and `pr` and a false `sessionUrl`. Before, the runner's commits could carry Claude Code's default trailer, which the supervisor's own commits don't, and a repository that refuses agent trailers refused them. The custom profile's file is the operator's own and is unchanged.
+
 ## 0.6.0 (2026-12-02)
 
 ### Added
