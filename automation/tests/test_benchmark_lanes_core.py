@@ -10,6 +10,7 @@ real ones.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -82,6 +83,22 @@ _GIT_ENV = {name: value for name, value in os.environ.items() if not name.starts
 # HEAD lookup in a fixture checkout would answer for the outer repository instead.
 _GIT_REDIRECTED = any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE"))
 needs_own_git = unittest.skipIf(_GIT_REDIRECTED, "GIT_DIR or GIT_WORK_TREE redirects every git call")
+
+
+def _has_telemetry_extra() -> bool:
+    """Whether boundroom[telemetry] is installed: logfire and the opentelemetry SDK it brings."""
+    try:
+        return all(importlib.util.find_spec(name) is not None for name in ("logfire", "opentelemetry.sdk"))
+    except ModuleNotFoundError:  # no opentelemetry package at all
+        return False
+
+
+# telemetry.configure needs logfire and the opentelemetry SDK, the optional extra
+# boundroom[telemetry], which a consumer's gate may not install. Boundroom's always does
+# (test_consumer_portability), so this never skips there.
+needs_telemetry_extra = unittest.skipUnless(
+    _has_telemetry_extra(), "needs boundroom[telemetry] (logfire and the opentelemetry SDK)"
+)
 
 
 def git(path: Path, *args: str) -> str:
@@ -385,6 +402,7 @@ class ExperimentProvenanceTests(TempDirCase):
             recorded,
         )
 
+    @needs_telemetry_extra
     def test_a_traced_experiment_names_the_same_commit_on_its_span_as_in_every_cell(self) -> None:
         spans_dir = self.directory()
         settings = tracing.benchmark_settings({"telemetry": "file", "telemetry_file_dir": str(spans_dir)}, {})

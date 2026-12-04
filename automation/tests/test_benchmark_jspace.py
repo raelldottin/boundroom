@@ -195,7 +195,7 @@ class ResolutionTests(_TempDirCase):
     def test_a_resolved_artifact_cannot_be_altered_after_verification(self) -> None:
         artifact = self.resolve(self.root)
         with self.assertRaises(dataclasses.FrozenInstanceError):
-            artifact.text = "a paraphrase"  # ty: ignore[invalid-assignment]
+            artifact.text = "a paraphrase"  # ty: ignore[invalid-assignment]  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class LockTests(_TempDirCase):

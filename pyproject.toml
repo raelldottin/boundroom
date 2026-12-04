@@ -28,6 +28,10 @@ dev = [
     "pip-audit==2.10.1",
     # So CI exercises the telemetry exporter; the same pin as the telemetry extra.
     "logfire==6.0.1",
+    # Consumers type-check what a sync vendors with pyright; test_consumer_portability runs it
+    # the same way. The wheel bundles pyright's JavaScript and the extra bundles Node, so a run
+    # downloads nothing.
+    "pyright[nodejs]==1.1.414",
 ]
 
 [tool.uv]

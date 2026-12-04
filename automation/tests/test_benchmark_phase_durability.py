@@ -42,7 +42,11 @@ from automation.benchmark.strategies import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TASK = TaskSpec("owner__proj.abc1234", "owner/proj", "abc1234", "c", "easy")
-PHASE_BUDGET_SECONDS = 2
+# The stand-in must start and write its checkpoint inside the budget before the kill. It needs
+# well under a second on an idle machine, but 2 seconds failed under the load of the full gate
+# (seen during the Owlory v0.7.1 sync). The run always lasts the whole budget, so this costs
+# that many seconds on one worker.
+PHASE_BUDGET_SECONDS = 10
 
 # Prints before it writes and after, so a buffered run leaves an empty log either way.
 FAKE_HERMES = '''#!/usr/bin/env python3

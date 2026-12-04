@@ -6,6 +6,12 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+### Fixed
+
+- The synced files pass pyright in basic mode, the check Owlory runs on its vendored `automation/`. v0.7.1 failed it in two places: `automation/examples/demo_reject.py` (`reportOptionalSubscript`, a narrowing pyright doesn't follow) and the frozen-assignment test in `test_benchmark_jspace.py` (`reportAttributeAccessIssue`, which had only a ty ignore). A warning in `test_benchmark_trackr.py` (`reportUnusedExpression`) is gone too. A new test, `test_consumer_portability.py`, runs pinned pyright over every Python file the manifest syncs, with Owlory's settings, and fails on any error or warning. pyright joins the dev dependencies. That test is not synced. `automation/examples` is a template directory, so a sync never replaces an existing `demo_reject.py`. A consumer that already holds it from v0.6.0 to v0.7.1 keeps the old copy. To take the fix, delete that copy before syncing.
+- The synced tests no longer fail where their optional dependencies aren't installed. Five tests in `test_benchmark_trackr.py` run hidden tests with pytest and now skip without it. One test in `test_benchmark_lanes_core.py` needs the `boundroom[telemetry]` extra (`logfire` and the opentelemetry SDK) and now skips without it. Boundroom's own gate checks that both are installed, so the skips never hide a test there.
+- `test_benchmark_phase_durability.py` gives its phase 10 seconds instead of 2. Under the load of the full gate, the stand-in agent sometimes hadn't written its checkpoint before the kill.
+
 ## 0.7.1 (2026-12-04)
 
 ### Fixed

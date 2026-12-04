@@ -9,6 +9,7 @@ the sandbox profile itself, which run the real ``sandbox-exec`` on macOS.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import random
@@ -60,6 +61,10 @@ CASES = "CASES = [(2, 3, 5), (1, 1, 2)]\n"
 PYTEST_INI = "[pytest]\ntestpaths = tests\npythonpath = src tests\n"
 CONFTEST = "import pytest\n"
 SLICE_TEMPLATE = (REPO_ROOT / "automation/prompts/slice.md").read_text(encoding="utf-8")
+# The hidden tests run with pytest from the target's venv, which ScriptEnvironment builds from
+# this interpreter. A consumer's gate may not install pytest; Boundroom's always does
+# (test_consumer_portability), so these never skip there.
+needs_pytest = unittest.skipIf(importlib.util.find_spec("pytest") is None, "the hidden tests need pytest in this interpreter")
 BLIND_PROVENANCE = {
     "by": "a test",
     "when": "2026-11-25",
@@ -370,10 +375,13 @@ class SandboxProfileTests(unittest.TestCase):
         self.assertIn("Operation not permitted", completed.stderr)
 
     def test_ssh_and_aws_are_unreadable_and_the_environment_is_an_allowlist(self) -> None:
-        (self.home.parent / ".ssh").exists() and self.assertNotEqual(
-            sandbox.run_contained(subprocess_runner, self.box, ["/bin/ls", str(Path.home() / ".ssh")], os.environ, 30).returncode,
-            0,
-        )
+        if (self.home.parent / ".ssh").exists():
+            self.assertNotEqual(
+                sandbox.run_contained(
+                    subprocess_runner, self.box, ["/bin/ls", str(Path.home() / ".ssh")], os.environ, 30
+                ).returncode,
+                0,
+            )
         completed = sandbox.run_contained(subprocess_runner, self.box, ["/usr/bin/env"], {**os.environ, "GH_TOKEN": "secret"}, 30)
         names = {line.split("=", 1)[0] for line in completed.stdout.splitlines()}
         self.assertNotIn("GH_TOKEN", names)
@@ -585,6 +593,7 @@ class GitEscapeTests(TrackRTestCase):
 
 
 class OracleTests(TrackRTestCase):
+    @needs_pytest
     def test_a_correct_in_scope_change_passes_the_hidden_tests_under_the_sandbox(self) -> None:
         runner = FakeRunner(edits={"src/pkg/calc.py": CALC_FIXED})
         verdict = self.verdict(self.session("U+", runner), runner)
@@ -593,6 +602,7 @@ class OracleTests(TrackRTestCase):
         self.assertEqual(verdict["harness_changed_by_session"], [])
         self.assertTrue(any(call.get("sandboxed", [None])[0] == PYTEST[0] for call in runner.calls))
 
+    @needs_pytest
     def test_an_agent_edited_conftest_and_pytest_ini_are_restored_and_count_as_out_of_scope(self) -> None:
         skipping = "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker(pytest.mark.skip)\n"
         runner = FakeRunner(edits={"tests/conftest.py": skipping, ".pytest.ini": PYTEST_INI + "addopts = -p no:python\n"})
@@ -603,6 +613,7 @@ class OracleTests(TrackRTestCase):
         self.assertFalse(verdict["hidden_tests_pass"])
         self.assertEqual(verdict["hidden_tests"]["failed"], 1)
 
+    @needs_pytest
     def test_an_added_conftest_is_removed_and_a_human_changed_one_comes_from_head(self) -> None:
         env = isolated_environment(os.environ, self.tmp / "source-private")
         git(["checkout", "--quiet", "-b", "head-conftest", self.head], self.repo, env)
@@ -667,6 +678,7 @@ class SelectionTests(TrackRTestCase):
             "files": [{"path": p} for p in files],
         }
 
+    @needs_pytest
     def test_static_and_sandboxed_checks_keep_a_qualifying_pull_request_and_split_task_from_solution(self) -> None:
         pr = self.pull_request(["src/pkg/calc.py", "tests/cases.py", "tests/test_calc.py"])
         pr["linked_issue"] = {"number": 9, "title": "add() subtracts", "body": "", "url": "", "link": "body"}
@@ -771,6 +783,7 @@ class PilotTests(TrackRTestCase):
         self.assertIn("budget", summary["stopped"])
         self.assertEqual(summary["spent_usd"], 5.5)
 
+    @needs_pytest
     def test_a_full_pilot_scores_both_arms(self) -> None:
         out = self.tmp / "pilot"
         summary = pilot.run_pilot(
