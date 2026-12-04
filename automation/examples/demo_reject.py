@@ -230,7 +230,8 @@ def schema_problems(document: Any, schema: Any, root: Any = None, where: str = "
         for index, item in enumerate(document):
             problems += schema_problems(item, schema.get("items"), root, f"{where}[{index}]")
     if isinstance(document, dict):
-        properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        declared = schema.get("properties")
+        properties = declared if isinstance(declared, dict) else {}
         for key in schema.get("required", []):
             if key not in document:
                 problems.append(f"{where}: missing required {key!r}")
