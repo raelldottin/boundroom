@@ -72,6 +72,10 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
+### From 0.7.0 to 0.7.1 (fixes only)
+
+Sync as usual; nothing a consumer configures changes. The synced tests now pass in a consumer whose `automation/examples` differs from Boundroom's, such as an example queue from before v0.7.0 or renamed example slices. They read Boundroom's example queue and handoff from `automation/tests/fixtures/examples/`, which the sync adds, and check only that the consumer's own examples still validate. If you synced v0.7.0 and its synced tests failed for that reason, sync v0.7.1 instead.
+
 ### From 0.6.x to 0.7.0 (the old names are removed, a queue decides runner attribution)
 
 - **Change the old names before you sync.** The `REPO_AUTOMATION_*` variables from before 0.3.0, `OWLORY_CODEX_BIN`, the old `REPO_AUTOMATION_SUPERVISOR_*` and `OWLORY_SUPERVISOR_*` exports and the manifest key `allow_owlory_specific` were removed in v0.7.0. A run stops with exit 78 when one of the variables is still set and its `BOUNDROOM_*` name isn't. [Old names removed in v0.7.0](#old-names-removed-in-v070) lists each replacement and what to change.

@@ -87,14 +87,17 @@ def removals(text: str) -> list[str]:
     return [found for line in text.splitlines() if OLD_NAMES.search(line) for found in REMOVED.findall(line)]
 
 
-def unpublished_notes(changelog: str) -> str:
-    """The changelog's Unreleased section and the current version's: the notes a release still publishes.
+def unpublished_notes(changelog: str, current: str | None = None) -> str:
+    """The changelog's Unreleased section, the current version's and the removal release's.
 
-    Older sections are notes already published with their release, so they keep what they said.
+    Unreleased and the current version are the notes a release still publishes. The removal
+    release's section is where the removal is announced, and it keeps that note once later
+    releases follow. Other older sections are notes already published, so they keep what they said.
     """
-    current = "{}.{}.{}".format(*current_version())
+    current = current or "{}.{}.{}".format(*current_version())
+    removed = RELEASE.removeprefix("v")
     sections = changelog.split("\n## ")
-    return "\n".join(part for part in sections[1:] if part.startswith(("Unreleased", f"{current} ")))
+    return "\n".join(part for part in sections[1:] if part.startswith(("Unreleased", f"{current} ", f"{removed} ")))
 
 
 def unreleased_notes(changelog: str) -> str:
@@ -301,6 +304,18 @@ class DocsTests(unittest.TestCase):
         self.assertIn("- a", notes)
         self.assertIn("- b", notes)
         self.assertNotIn("v9.9.0", notes)
+
+    def test_the_removal_release_keeps_its_note_after_a_later_release(self) -> None:
+        removed = RELEASE.removeprefix("v")
+        major, minor, patch = (int(part) for part in removed.split("."))
+        later = f"{major}.{minor}.{patch + 1}"
+        changelog = (
+            f"# Changelog\n\n## Unreleased\n\n## {later} (2026-01-02)\n\n- A fix.\n\n"
+            f"## {removed} (2026-01-01)\n\n- The old names were removed in {RELEASE}. `OWLORY_CODEX_BIN` is no longer read.\n"
+        )
+        notes = unpublished_notes(changelog, current=later)
+        self.assertEqual({RELEASE}, set(removals(notes)))
+        self.assertNotIn("A fix", unpublished_notes(changelog, current="9.9.9"))
 
     def test_the_patterns_skip_other_releases_and_other_deprecations(self) -> None:
         self.assertEqual(["v9.9.0"], promises("`OWLORY_CODEX_BIN` stops working in v9.9.0. Releases up to v0.4.0 have none."))
