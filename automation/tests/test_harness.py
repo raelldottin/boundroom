@@ -21,8 +21,10 @@ from automation.supervisor.run_next import format_agent_command, make_decision_r
 class AutomationHarnessTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo_root = Path(__file__).resolve().parents[2]
-        self.example_queue_path = self.repo_root / "automation/examples/example-slices.json"
-        self.example_handoff_path = self.repo_root / "automation/examples/example-handoff.json"
+        # Boundroom's example queue and handoff, synced as test fixtures. Not automation/examples,
+        # which is a template: a consumer keeps its own copy, older or customized.
+        self.example_queue_path = self.repo_root / "automation/tests/fixtures/examples/example-slices.json"
+        self.example_handoff_path = self.repo_root / "automation/tests/fixtures/examples/example-handoff.json"
 
     def require_slice_record(self, queue_data: dict[str, Any], slice_id: str) -> dict[str, Any]:
         slice_record = policy.find_slice(queue_data, slice_id)

@@ -658,6 +658,19 @@ The consumer-side flow:
    `test_force_templates_preserves_consumer_added_files` in
    `automation/tests/test_boundroom_sync.py`.
 
+4. **Synced tests don't depend on what the examples say.** A consumer's
+   copy of `automation/examples/` may be older than Boundroom's or
+   customized, so the synced tests read Boundroom's example queue and
+   handoff from `automation/tests/fixtures/examples/`, which is synced as
+   an ordinary file. The only thing they check about the consumer's own
+   examples is that they still validate against the release's models,
+   because a queue is started by copying them. In Boundroom,
+   `automation/tests/test_examples.py`, which isn't synced, requires the
+   fixtures to match the examples byte for byte.
+   `test_11i_a_consumer_keeping_older_examples_passes_its_checks` syncs into
+   a consumer that holds the examples of the commit Owlory pins
+   (`b193297`), customized, and runs the synced tests there.
+
 ### Repository runner rules
 
 The shipped `base.md` is generic: it names no consumer and no consumer's

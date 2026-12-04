@@ -1047,6 +1047,100 @@ class BoundroomImportGuardTests(unittest.TestCase):
         """RA-ENT-013's acceptance: the real manifest, with the benchmark left out, then the
         consumer's synced tests, run the way a consumer runs them, with unittest."""
         self.init_consumer()
+        self.sync_this_checkout_without_the_benchmark_and_run_the_synced_tests()
+
+    # The examples Owlory pins: commit b193297 ("prepare v0.5.3", never tagged; its examples are
+    # v0.5.2's). Owlory and Gymphant kept them when they synced v0.7.0, whose synced tests failed.
+    HELD_EXAMPLES_COMMIT = "b193297829c68d2243e5e32d1517cf0b51568813"
+    HELD_EXAMPLES = REPO_ROOT / "automation/tests/fixtures/consumer-examples-b193297"
+
+    def test_11i_a_consumer_keeping_older_examples_passes_its_checks(self) -> None:
+        """``automation/examples`` is a template: a consumer keeps its own copy of each file and
+        a sync only adds the files it lacks. So the synced tests must pass against example files
+        that are not Boundroom's current ones. The consumer here holds the examples of
+        ``HELD_EXAMPLES_COMMIT`` and has customized them as a consumer does: Gymphant renamed the
+        example slices, and v0.7.0 failed a synced test that named one of Boundroom's."""
+        self.init_consumer()
+        examples = self.target / "automation/examples"
+        shutil.copytree(self.HELD_EXAMPLES, examples)
+        self.customize_the_examples(examples)
+        held = {path.relative_to(examples): path.read_bytes() for path in examples.rglob("*") if path.is_file()}
+        self.commit_consumer()
+
+        self.sync_this_checkout_without_the_benchmark_and_run_the_synced_tests()
+
+        for relative, contents in sorted(held.items()):
+            with self.subTest(kept=str(relative)):
+                self.assertEqual(contents, (examples / relative).read_bytes(), "a sync never overwrites a template file")
+
+    def test_11j_the_held_examples_are_the_pinned_commits(self) -> None:
+        """The snapshot ``test_11i`` installs is what ``HELD_EXAMPLES_COMMIT`` shipped, file for file.
+        Skipped in a clone too shallow to hold that commit."""
+        if subprocess.run(["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{self.HELD_EXAMPLES_COMMIT}^{{commit}}"]).returncode:
+            self.skipTest(f"{self.HELD_EXAMPLES_COMMIT} isn't in this clone")
+        listed = self.git(REPO_ROOT, "ls-tree", "-r", "--name-only", self.HELD_EXAMPLES_COMMIT, "automation/examples")
+        shipped = sorted(Path(name).relative_to("automation/examples") for name in listed.stdout.split())
+        self.assertEqual(
+            shipped, sorted(path.relative_to(self.HELD_EXAMPLES) for path in self.HELD_EXAMPLES.rglob("*") if path.is_file())
+        )
+        for relative in shipped:
+            with self.subTest(file=str(relative)):
+                blob = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(REPO_ROOT),
+                        "show",
+                        f"{self.HELD_EXAMPLES_COMMIT}:automation/examples/{relative.as_posix()}",
+                    ],
+                    capture_output=True,
+                    check=True,
+                ).stdout
+                self.assertEqual(blob, (self.HELD_EXAMPLES / relative).read_bytes())
+
+    def test_11k_the_benchmark_never_reads_the_examples(self) -> None:
+        """``test_11i`` leaves the benchmark out, which is sound only while none of its synced files
+        names the examples. Every string literal in its Python files counts, wherever it is used."""
+        manifest = json.loads((REPO_ROOT / "automation/reusable-manifest.json").read_text(encoding="utf-8"))
+        component = [entry for entry in manifest["entries"] if entry.get("component") == "benchmark"]
+        self.assertTrue(component)
+        naming = re.compile(r"(^|[/\\])examples([/\\]|$)")
+        for entry, path, _ in manifest_files(manifest):
+            if entry in component and path.suffix == ".py":
+                strings = [
+                    node.value
+                    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                ]
+                with self.subTest(file=str(path.relative_to(REPO_ROOT))):
+                    self.assertEqual([], [value for value in strings if naming.search(value)])
+
+    def customize_the_examples(self, examples: Path) -> None:
+        """Rename every example slice and its title, in the queue and the handoff, drop the last
+        slice, and reword the handoff's risks: a consumer's own example, still valid."""
+        queue_path = examples / "example-slices.json"
+        queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        dropped = queue["slices"].pop()
+        self.assertFalse(any(dropped["slice_id"] in record["depends_on"] for record in queue["slices"]))
+        renamed = {record["slice_id"]: f"consumer-slice-{index}" for index, record in enumerate(queue["slices"], 1)}
+        for index, record in enumerate(queue["slices"], 1):
+            record["title"] = f"Consumer slice {index}"
+
+        def rename(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: rename(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [rename(item) for item in value]
+            return renamed.get(value, value) if isinstance(value, str) else value
+
+        handoff_path = examples / "example-handoff.json"
+        handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+        self.assertIn(handoff["slice_id"], renamed, "the handoff reports on an example slice")
+        handoff["residual_risks"] = ["A consumer's own wording"]
+        for path, document in ((queue_path, queue), (handoff_path, handoff)):
+            path.write_text(json.dumps(rename(document), indent=2) + "\n", encoding="utf-8")
+
+    def sync_this_checkout_without_the_benchmark_and_run_the_synced_tests(self) -> None:
         result = subprocess.run(
             [
                 str(SYNC_TOOL),

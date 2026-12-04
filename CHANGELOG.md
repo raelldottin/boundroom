@@ -6,6 +6,10 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+### Fixed
+
+- The synced tests pass in a consumer whose `automation/examples` differs from Boundroom's. A sync keeps a consumer's copy of each example file, but `test_schema_generation.py` and `test_harness.py` read Boundroom's current content from it: the first failed with `KeyError: 'runner_attribution'` against an example queue from before v0.7.0, as Owlory and Gymphant hold, and the second failed where a consumer had renamed the example slices, as Gymphant has. They now read Boundroom's example queue and handoff from `automation/tests/fixtures/examples/`, two new synced files, and check only that the consumer's own examples still validate. A new sync test runs the synced tests in a consumer that keeps older, customized examples. Nothing a consumer configures changes.
+
 ## 0.7.0 (2026-12-03)
 
 ### Added
