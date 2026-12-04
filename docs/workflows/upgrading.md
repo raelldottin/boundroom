@@ -72,6 +72,12 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
+### From 0.7.1 to 0.7.2 (fixes only)
+
+Sync as usual; nothing a consumer configures changes. The synced files now pass pyright in basic mode. The synced tests that need pytest or the `boundroom[telemetry]` extra now skip without them, where they used to fail.
+
+`automation/examples` is a template directory, so a sync never replaces an existing `demo_reject.py`. If you hold it from v0.6.0 to v0.7.1 and type-check it with pyright, delete it before syncing v0.7.2.
+
 ### From 0.7.0 to 0.7.1 (fixes only)
 
 Sync as usual; nothing a consumer configures changes. The synced tests now pass in a consumer whose `automation/examples` differs from Boundroom's, such as an example queue from before v0.7.0 or renamed example slices. They read Boundroom's example queue and handoff from `automation/tests/fixtures/examples/`, which the sync adds, and check only that the consumer's own examples still validate. If you synced v0.7.0 and its synced tests failed for that reason, sync v0.7.1 instead.
