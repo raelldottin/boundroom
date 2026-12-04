@@ -6,6 +6,8 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+## 0.7.2 (2026-12-04)
+
 ### Fixed
 
 - The synced files pass pyright in basic mode, the check Owlory runs on its vendored `automation/`. v0.7.1 failed it in two places: `automation/examples/demo_reject.py` (`reportOptionalSubscript`, a narrowing pyright doesn't follow) and the frozen-assignment test in `test_benchmark_jspace.py` (`reportAttributeAccessIssue`, which had only a ty ignore). A warning in `test_benchmark_trackr.py` (`reportUnusedExpression`) is gone too. A new test, `test_consumer_portability.py`, runs pinned pyright over every Python file the manifest syncs, with Owlory's settings, and fails on any error or warning. pyright joins the dev dependencies. That test is not synced. `automation/examples` is a template directory, so a sync never replaces an existing `demo_reject.py`. A consumer that already holds it from v0.6.0 to v0.7.1 keeps the old copy. To take the fix, delete that copy before syncing.
