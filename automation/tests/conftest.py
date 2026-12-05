@@ -15,5 +15,6 @@ from automation.tests.xdist_scheduling import pytest_configure, pytest_xdist_mak
 # Each xdist worker imports this file in its own process, so each gets a directory of its own.
 os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp(prefix="boundroom-test-state-")
 
-# See quiet_git: no background maintenance holds a lock in a .git a test snapshots.
-quiet_git.quiet(os.environ)
+# See quiet_git: no setting a caller injected reaches the suite's git, and no background
+# maintenance holds a lock in a .git a test snapshots.
+quiet_git.isolate(os.environ)
