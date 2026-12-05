@@ -11,7 +11,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | Setting | Class | Default | Flags | Variables | Repository | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `runner` | security | `auto` |  | `BOUNDROOM_AGENT_RUNNER` |  | Which agent harness runs the slice; auto means the one the call came from. One of auto, codex, claude, hermes. |
-| `claude_permission_mode` | security | `bypassPermissions` |  | `BOUNDROOM_CLAUDE_PERMISSION_MODE` |  | Overrides the Claude runner's permission mode, with no profile, when set alone. run_agent.sh called without the supervisor still defaults to it. |
+| `claude_permission_mode` | security | `acceptEdits` |  | `BOUNDROOM_CLAUDE_PERMISSION_MODE` |  | Overrides the Claude runner's permission mode, with no profile, when set alone; the budget cap still applies. run_agent.sh called without the supervisor defaults to acceptEdits, the default ceiling's mode. |
 | `claude_profile` | security | `bounded` | `--runner-profile` | `BOUNDROOM_CLAUDE_PROFILE` |  | The Claude Code runner profile; bounded by default since v0.4.0. claude_permission_mode alone overrides it. One of parent, bounded, edits, unbounded, custom. |
 | `claude_profile_ceiling` | security | computed | `--runner-profile-ceiling` | `BOUNDROOM_CLAUDE_PROFILE_CEILING` |  | The most a Claude runner may get; edits by default, unbounded when the machine is declared isolated. One of bounded, edits, unbounded. |
 | `claude_isolated` | security |  |  | `BOUNDROOM_CLAUDE_ISOLATED` |  | 1 declares this run is in a container or VM, which lets the ceiling admit unbounded. |
@@ -148,7 +148,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `supervisor_slice_id` | internal |  |  | `BOUNDROOM_SUPERVISOR_SLICE_ID` |  | Exported to the agent: the slice it is running. |
 | `claude_runner_mode` | internal |  |  | `BOUNDROOM_CLAUDE_RUNNER_MODE` |  | Set for run_agent.sh: the permission mode the chosen profile resolved to. |
 | `claude_runner_settings` | internal |  |  | `BOUNDROOM_CLAUDE_RUNNER_SETTINGS` |  | Set for run_agent.sh: the per-slice settings file, outside the repository. |
-| `claude_runner_budget_usd` | internal | `5` |  | `BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD` |  | Set for run_agent.sh: the per-slice budget cap. |
+| `claude_runner_budget_usd` | internal | `5` |  | `BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD` |  | The runner's budget cap in USD. A profile always sets it to 5; with no profile, run_agent.sh reads the operator's value. |
 | `sandbox_probe_command` | internal | `pwd && test -x ./executable && test -d .git` |  | `BOUNDROOM_SANDBOX_PROBE_COMMAND` |  | Diagnostic: the command the sandbox probe runs. |
 | `sandbox_probe_barrier` | internal |  |  | `BOUNDROOM_SANDBOX_PROBE_BARRIER` |  | Diagnostic: the sandbox probe's barrier directory. |
 | `sandbox_probe_barrier_seconds` | internal | `15` |  | `BOUNDROOM_SANDBOX_PROBE_BARRIER_SECONDS` |  | Diagnostic: how long the sandbox probe waits at its barrier. |
