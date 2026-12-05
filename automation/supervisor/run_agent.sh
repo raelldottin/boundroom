@@ -47,7 +47,10 @@ Runner selection:
               names the one that does; refused if it names a different one.
   BOUNDROOM_CODEX_BIN overrides the Codex executable.
   BOUNDROOM_CLAUDE_BIN overrides the Claude Code executable.
-  BOUNDROOM_CLAUDE_PERMISSION_MODE overrides the Claude permission mode.
+  BOUNDROOM_CLAUDE_PERMISSION_MODE sets the Claude permission mode when no
+    runner profile is chosen (default: acceptEdits).
+  BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD sets the Claude budget cap in USD when no
+    runner profile is chosen (default: 5).
   BOUNDROOM_HERMES_BIN overrides the Hermes executable.
   BOUNDROOM_HERMES_USAGE_DIR collects a per-session usage and controls report.
   HERMES_REVISION is recorded in that report; set it to the pinned Hermes commit.
@@ -284,17 +287,18 @@ case "$agent_runner" in
       if [[ -n "${BOUNDROOM_CLAUDE_RUNNER_MODE:-}" ]]; then
         profile_args+=(--permission-mode "$BOUNDROOM_CLAUDE_RUNNER_MODE")
       fi
-      exec "$claude_bin" --print \
-        --input-format text \
-        --no-session-persistence \
-        "${profile_args[@]}" \
-        --add-dir "$repo_root" \
-        < "$prompt_file"
+    else
+      # No profile: run directly, or the operator set only BOUNDROOM_CLAUDE_PERMISSION_MODE. Still
+      # bounded: the mode of SPEC-008's default ceiling, edits, unless the operator names another, and
+      # the same budget cap. Not the bounded profile's dontAsk: with no slice allowlist it would deny
+      # every edit, the handoff included. In --print, acceptEdits denies what it would ask about:
+      # Bash beyond the file commands, writes outside the repository and to .git or .claude.
+      profile_args=(--permission-mode "${BOUNDROOM_CLAUDE_PERMISSION_MODE:-acceptEdits}" --max-budget-usd "${BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD:-5}")
     fi
     exec "$claude_bin" --print \
       --input-format text \
       --no-session-persistence \
-      --permission-mode "${BOUNDROOM_CLAUDE_PERMISSION_MODE:-bypassPermissions}" \
+      "${profile_args[@]}" \
       --add-dir "$repo_root" \
       < "$prompt_file"
     ;;
