@@ -6,6 +6,13 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+### Changed
+
+- **A Claude Code runner with no runner profile is bounded by default.** This covers `run_agent.sh` launched directly, and a supervised run with only `BOUNDROOM_CLAUDE_PERMISSION_MODE` set. It now starts in `acceptEdits`, not `bypassPermissions`, and it gets a `--max-budget-usd` cap of $5, as a profile does. Before, it had no cap. `acceptEdits` is the mode of SPEC-008's default ceiling, `edits`. A headless run asks nobody, so it denies what it would ask about: Bash beyond the file commands (`mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp`, `sed`), writes outside the repository, and writes to `.git` or `.claude`. It doesn't use the `bounded` profile's `dontAsk`, because without the slice allowlist `dontAsk` would deny every edit, the handoff included. If a run needs more, allow it in your own Claude Code settings or run it under the supervisor's profiles. A run under a profile, including the default `bounded`, is unchanged.
+  - **To get the old mode back,** set `BOUNDROOM_CLAUDE_PERMISSION_MODE=bypassPermissions`. That run is still capped.
+  - **To change the cap,** set `BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD` (for example `20`). It applies only with no profile, because a profile always sets $5. There's no way to turn the cap off. A high value comes closest to the old, uncapped runner.
+  - **Benchmark runs.** A benchmark session that runs Claude Code through `run_agent.sh` gets this default too, unless its `--agent-env` sets those variables.
+
 ## 0.7.2 (2026-12-04)
 
 ### Fixed

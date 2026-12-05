@@ -2,9 +2,9 @@
 
 A profile chooses the permission mode a supervised Claude Code runner starts in and what it may do
 without asking. Profiles apply only when one is chosen, with ``--runner-profile`` or
-``BOUNDROOM_CLAUDE_PROFILE``. Without one, ``run_agent.sh`` keeps today's behavior,
-``BOUNDROOM_CLAUDE_PERMISSION_MODE`` defaulting to ``bypassPermissions``, until RA-SET-010
-switches the default to ``parent``.
+``BOUNDROOM_CLAUDE_PROFILE``, or by default (``bounded``) unless ``BOUNDROOM_CLAUDE_PERMISSION_MODE``
+is set alone. Without one, ``run_agent.sh`` passes that mode, defaulting to ``acceptEdits`` (the
+default ceiling's mode, ``MODES["edits"]``), and the same ``DEFAULT_BUDGET_USD`` cap.
 
 The ceiling caps what any profile asks for or resolves to. The default ceiling is ``edits``, or
 ``unbounded`` on a machine the operator declares isolated with ``BOUNDROOM_CLAUDE_ISOLATED=1``.
