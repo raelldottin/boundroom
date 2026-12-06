@@ -253,7 +253,8 @@ class DefaultsTests(unittest.TestCase):
                 self.assertEqual(default, settings.env_names()[name].default)
             checked.add(name)
         self.assertIn("BOUNDROOM_CLAUDE_PERMISSION_MODE", checked)
-        self.assertEqual("bypassPermissions", settings.BY_ID["claude_permission_mode"].default)
+        self.assertIn("BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD", checked)
+        self.assertEqual("acceptEdits", settings.BY_ID["claude_permission_mode"].default)
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ def warnings(resolutions: Mapping[str, settings.Resolution], environ: Mapping[st
     if not runner_profile.configured({}, environ):
         mode = resolutions["claude_permission_mode"].value
         found.append(
-            f"BOUNDROOM_CLAUDE_PERMISSION_MODE={mode} overrides the Claude runner profile: no allowlist, sandbox or budget cap"
+            f"BOUNDROOM_CLAUDE_PERMISSION_MODE={mode} overrides the Claude runner profile: no allowlist or sandbox, only the budget cap"
         )
     else:
         try:

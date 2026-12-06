@@ -45,7 +45,7 @@ The only recorded comparison of lane A and lane B **does not show the bounded sl
 2. **ProgramBench cannot violate scope or overrun a budget.** The benchmark slice allows `./` with a diff budget of 1,000,000 files (`automation/benchmark/adapter.py:58-60`, `:147-150`), because a rebuild from scratch is not a bounded slice. Scope violations and diff-budget overruns are zero by construction.
 3. **ProgramBench is greenfield** (doc `:1408-1413`). Bounded slices are meant for changes to an existing codebase.
 4. **Validation replay covers two commands.** The supervisor replays only `make architecture` and `git diff --check` (`policy.py:171-174`). It takes every other required validation from the agent's own `validations_passed` (`policy.py:555-564`). Inside the supervised arm, "validation pass rate" is therefore partly what the agent reported about itself.
-5. **The Claude runner records no cost or tokens.** `run_agent.sh` runs `claude --print` with text output (`run_agent.sh:297`, `:304`). Hermes sessions write usage into `run.json` (doc `:196-199`), but the comparison does not compare tokens (doc `:1414-1416`). The $5 `--max-budget-usd` cap applies only when a runner profile is chosen (`run_agent.sh:290-301`; `runner_profile.py:395`). Without one, the runner runs in `bypassPermissions` mode with no cap (`run_agent.sh:304-308`).
+5. **The Claude runner records no cost or tokens.** `run_agent.sh` runs `claude --print` with text output (`run_agent.sh:297`, `:304`). Hermes sessions write usage into `run.json` (doc `:196-199`), but the comparison does not compare tokens (doc `:1414-1416`). The $5 `--max-budget-usd` cap applies only when a runner profile is chosen (`run_agent.sh:290-301`; `runner_profile.py:395`). Without one, the runner ran in `bypassPermissions` mode with no cap (`run_agent.sh:304-308`). From the release after v0.7.2, it runs in `acceptEdits` with the same $5 cap unless the operator sets another mode or cap.
 
 The design therefore has a **primary brownfield track (R)** that runs the real supervisor, and a **secondary ProgramBench track (P)** that reuses the existing tooling for the context question only.
 
@@ -84,7 +84,7 @@ Both arms use the same machine, Claude Code version, model id, wall-clock limit 
 | **U: unbounded** | The task statement only (the issue or slice title and notes, as a person would write it), plus "commit your change" | Claude Code with no per-slice allowlist | Nothing. Exit 0 with a non-empty diff counts as "claims done" | Every change it claims is done |
 | **S: supervised** | `render_prompt` output for the same slice: allowed paths, validations, diff budget, handoff template | Runner profile `edits`: the per-slice allow and deny list (`runner_profile.py:320-341`) and the $5 cap | `run_next.py --single-slice --report-file <outside repo> --handoff-dir <outside repo>` applies every gate | Only changes the supervisor let continue. A stop goes to the reviewer as a stop, with its reason |
 
-Do not use the runner's default `bypassPermissions` with no cap (`run_agent.sh:304-308`) in either arm: the cost would be uncapped.
+Do not use `bypassPermissions` with no cap in either arm: the cost would be uncapped. The runner's default without a profile was exactly that until the release after v0.7.2 (`run_agent.sh:304-308` at the time); it is now `acceptEdits` with a $5 cap.
 
 **Optional sensitivity arm, U+.** U plus the slice's validation commands named in the prompt. It separates "knowing what will be checked" from "being gated". Run it only if the budget allows.
 

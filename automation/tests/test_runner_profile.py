@@ -614,7 +614,7 @@ class RunAgentTests(TempCase):
         fake.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{capture}"\n', encoding="utf-8")
         fake.chmod(0o755)
         repo = self.tmp / "repo"
-        (repo / ".git").mkdir(parents=True)
+        (repo / ".git").mkdir(parents=True, exist_ok=True)  # called once per subtest
         (self.tmp / "prompt.md").write_text("prompt", encoding="utf-8")
         (self.tmp / "context.json").write_text("{}", encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("BOUNDROOM_", "REPO_AUTOMATION_"))}
@@ -635,11 +635,38 @@ class RunAgentTests(TempCase):
         )
         for flag, value in (("--settings", "/tmp/s.json"), ("--permission-mode", "dontAsk"), ("--max-budget-usd", "5")):
             self.assertEqual(value, args[args.index(flag) + 1])
+            self.assertEqual(1, args.count(flag), flag)
 
-    def test_without_a_profile_the_runner_is_unchanged(self) -> None:
-        args = self.run_claude()
+    def test_without_a_profile_the_runner_is_bounded_by_the_default_ceiling_and_cap(self) -> None:
+        # No slice to build an allowlist from, so not dontAsk (it would deny every edit, the handoff
+        # included): the mode of the default ceiling, edits, which in --print denies whatever it
+        # would ask about. And the same cap a profile gets.
+        ceiling_mode = rp.MODES[rp.choose({"runner_profile": "edits"}, {}, None).ceiling]
+        self.assertEqual("acceptEdits", ceiling_mode)
+        for extra in ({}, {"BOUNDROOM_CLAUDE_ISOLATED": "1"}):
+            with self.subTest(**extra):
+                args = self.run_claude(**extra)
+                self.assertEqual(ceiling_mode, args[args.index("--permission-mode") + 1])
+                self.assertEqual(str(rp.DEFAULT_BUDGET_USD), args[args.index("--max-budget-usd") + 1])
+                self.assertEqual(1, args.count("--max-budget-usd"))
+                self.assertNotIn("bypassPermissions", args)
+                self.assertNotIn("--dangerously-skip-permissions", args)
+                self.assertNotIn("--settings", args)
+
+    def test_an_explicit_mode_is_kept_and_still_capped(self) -> None:
+        for mode in ("bypassPermissions", "dontAsk"):
+            with self.subTest(mode=mode):
+                args = self.run_claude(BOUNDROOM_CLAUDE_PERMISSION_MODE=mode)
+                self.assertEqual(mode, args[args.index("--permission-mode") + 1])
+                self.assertEqual(1, args.count("--permission-mode"))
+                self.assertEqual(str(rp.DEFAULT_BUDGET_USD), args[args.index("--max-budget-usd") + 1])
+                self.assertNotIn("--settings", args)
+
+    def test_the_operator_sets_the_cap_outside_a_profile(self) -> None:
+        args = self.run_claude(BOUNDROOM_CLAUDE_PERMISSION_MODE="bypassPermissions", BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD="12.5")
         self.assertEqual("bypassPermissions", args[args.index("--permission-mode") + 1])
-        self.assertNotIn("--settings", args)
+        self.assertEqual("12.5", args[args.index("--max-budget-usd") + 1])
+        self.assertEqual(1, args.count("--max-budget-usd"))
 
 
 class NestedRunTests(TempCase):

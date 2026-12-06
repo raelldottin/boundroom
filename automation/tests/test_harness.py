@@ -347,7 +347,10 @@ class AutomationHarnessTests(unittest.TestCase):
             self.assertIn("arg:text", capture)
             self.assertIn("arg:--no-session-persistence", capture)
             self.assertIn("arg:--permission-mode", capture)
-            self.assertIn("arg:bypassPermissions", capture)
+            # Without a profile, bounded all the same: the default ceiling's mode and a budget cap.
+            self.assertIn("arg:acceptEdits", capture)
+            self.assertNotIn("arg:bypassPermissions", capture)
+            self.assertIn("arg:--max-budget-usd\narg:5\n", capture)
             self.assertIn("arg:--add-dir", capture)
             self.assertIn(f"arg:{repo_root}", capture)
             self.assertIn(f"cwd:{repo_root}", capture)
