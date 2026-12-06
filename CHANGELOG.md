@@ -6,6 +6,8 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+## 0.8.0 (2026-12-06)
+
 ### Added
 
 - Three optional slice fields, `acceptance_criteria`, `edge_cases` and `non_goals`: lists of plain sentences on a queue's slice record or a Kanban overlay's approval. The runner sees each one that is set in the context bundle's `slice` section, as an execution constraint, and in the slice brief, through a new `__SLICE_BRIEF__` placeholder in `automation/prompts/slice.md`. They guide the runner and decide nothing about a handoff. A slice that sets none gets exactly the bundle and prompt it got before. `automation/prompts` is a template directory, so a sync keeps a consumer's own `slice.md`: the fields still reach its runner through the bundle and the constraints, and adding the `__SLICE_BRIEF__` line after `notes` shows them in the brief too.
