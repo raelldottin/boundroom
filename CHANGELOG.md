@@ -9,6 +9,11 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 ### Added
 
 - Three optional slice fields, `acceptance_criteria`, `edge_cases` and `non_goals`: lists of plain sentences on a queue's slice record or a Kanban overlay's approval. The runner sees each one that is set in the context bundle's `slice` section, as an execution constraint, and in the slice brief, through a new `__SLICE_BRIEF__` placeholder in `automation/prompts/slice.md`. They guide the runner and decide nothing about a handoff. A slice that sets none gets exactly the bundle and prompt it got before. `automation/prompts` is a template directory, so a sync keeps a consumer's own `slice.md`: the fields still reach its runner through the bundle and the constraints, and adding the `__SLICE_BRIEF__` line after `notes` shows them in the brief too.
+- Every decision, failure and dry-run report that `run_next.py` and `run_lanes.py` print and append to `--report-file` has a `slice_run` block, so the report file alone is a run log, without the `boundroom[telemetry]` extra. The block holds:
+  - `started_at` and `finished_at`, in UTC, and the `duration_seconds` between them;
+  - a `runner` block, `null` when no runner started. It holds the runner's `exit_code` (`null` when it was killed at its timeout), its `seconds`, and the `cost_usd` and `turns` Claude Code reported (`null` from any other runner).
+
+  To capture the cost, the supervisor now sets `BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE` for its runner. `run_agent.sh`'s Claude Code branch then adds `--output-format json` and writes Claude Code's result to that file. The supervisor reads the cost and turns from it and prints the result's text to stdout, where Claude Code printed it before. `run_agent.sh` run by hand is unchanged. A custom agent command doesn't use the variable, so its reports have no cost. Requested by Owlory's `harness-run-telemetry-log` slice.
 
 ### Changed
 

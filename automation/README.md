@@ -364,6 +364,14 @@ Decision values:
 The decision report includes the final queue status, reason, recommended/selected next slice IDs, changed-file count, validation failures, out-of-scope paths, and the autonomous run counter.
 It also includes any supervisor validation replays and whether they passed.
 
+Every report, including a failure report and a dry run's, has a `slice_run` block, so `--report-file` alone is a run log, without the telemetry extra:
+
+- `started_at` and `finished_at`: when the supervisor began on the slice and made the report, in UTC, such as `2026-12-05T18:04:05.123Z`. `duration_seconds` is the time between them.
+- `runner`: `null` when no runner started, as in a dry run. Otherwise it has the following fields:
+  - `exit_code`: the runner's exit code, or `null` when it never exited, as when it was killed at its timeout.
+  - `seconds`: how long the runner's session lasted.
+  - `cost_usd` and `turns`: what Claude Code reported for the session, or `null` from any other runner. Under the supervisor, `run_agent.sh` has Claude Code write its `--output-format json` result to a file of the supervisor's. The supervisor reads those two numbers from the file and prints the result's text where Claude Code would have printed it. They are the runner's own figures, recorded and never checked. A delegating slice's lane-plan sessions under `run_lanes` aren't counted.
+
 When no queued slice is eligible, use:
 
 ```bash

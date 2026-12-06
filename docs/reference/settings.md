@@ -148,6 +148,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `supervisor_slice_id` | internal |  |  | `BOUNDROOM_SUPERVISOR_SLICE_ID` |  | Exported to the agent: the slice it is running. |
 | `claude_runner_mode` | internal |  |  | `BOUNDROOM_CLAUDE_RUNNER_MODE` |  | Set for run_agent.sh: the permission mode the chosen profile resolved to. |
 | `claude_runner_settings` | internal |  |  | `BOUNDROOM_CLAUDE_RUNNER_SETTINGS` |  | Set for run_agent.sh: the per-slice settings file, outside the repository. |
+| `claude_runner_result_file` | internal |  |  | `BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE` |  | Set for run_agent.sh: where Claude Code writes its JSON result, for the report's cost and turns. |
 | `claude_runner_budget_usd` | internal | `5` |  | `BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD` |  | The runner's budget cap in USD. A profile always sets it to 5; with no profile, run_agent.sh reads the operator's value. |
 | `sandbox_probe_command` | internal | `pwd && test -x ./executable && test -d .git` |  | `BOUNDROOM_SANDBOX_PROBE_COMMAND` |  | Diagnostic: the command the sandbox probe runs. |
 | `sandbox_probe_barrier` | internal |  |  | `BOUNDROOM_SANDBOX_PROBE_BARRIER` |  | Diagnostic: the sandbox probe's barrier directory. |
