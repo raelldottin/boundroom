@@ -6,6 +6,11 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+### Fixed
+
+- Boundroom's test suite no longer picks up git settings from the command that started it. Owlory's pre-push hook runs the source gate when it checks a sync, and `git -c core.hooksPath=... push` hands that setting to the hook in `GIT_CONFIG_PARAMETERS`. Every test repository then ran Owlory's hooks, which failed 93 tests and errored 167. The suite now drops the inherited `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` before it sets its own. A plain `git push` was never affected.
+- `test_benchmark_run.py`'s lanes test no longer fails on a loaded machine. It expected the `wall s` column, the session's measured time rounded, to be 0, and at a load average of about 24 it read 1. That column is now checked as a whole number of seconds, and every other column exactly.
+
 ## 0.7.2 (2026-12-04)
 
 ### Fixed

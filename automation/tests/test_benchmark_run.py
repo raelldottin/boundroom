@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -89,7 +90,13 @@ RUNNER_REFUSAL = (
 )
 
 
-LANE_A_ROW_NO_EVAL = "| A | one session, raw objective | valid | valid | 0.0% | 0.0% | 0.0% | 0.0% | 0 | - | - | 0.000 | 1 | 0 |"
+# The last column, `wall s`, is the session's measured time, rounded: 0 on an idle machine, but 1 or
+# more under load, so it is checked as a whole number of seconds and every other column exactly.
+LANE_A_ROW_NO_EVAL = re.compile(
+    re.escape("| A | one session, raw objective | valid | valid | 0.0% | 0.0% | 0.0% | 0.0% | 0 | - | - | 0.000 | 1 | ")
+    + r"\d+ \|$",
+    re.MULTILINE,
+)
 
 
 def lanes_args(*flags: str):
@@ -477,7 +484,7 @@ class MainLanesCompareTests(MainCase):
                 "--agent-env", "U12_FORWARDED",
             )  # fmt: skip
         self.assert_lanes_output(result, run_dir)
-        self.assertIn(LANE_A_ROW_NO_EVAL + "\n", result.out)
+        self.assertRegex(result.out, LANE_A_ROW_NO_EVAL)
         self.assertEqual(["A", "lane-comparison.json", "lane-comparison.md"], sorted(p.name for p in run_dir.iterdir()))
         self.assertEqual(["compile.sh", "env-fwdvalue.txt", "main.c"], self.files(run_dir / "A" / "r1" / "inst-a"))
         experiment = self.comparison(run_dir)
