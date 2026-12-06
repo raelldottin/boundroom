@@ -15,6 +15,7 @@ the cost and turns from it, and prints the result's text where Claude Code would
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -295,3 +296,17 @@ class TestReadingTheResult:
 
         assert result.cost_usd is None
         assert not (isinstance(result.cost_usd, float) and math.isnan(result.cost_usd))
+
+
+class TestTheDecisionDigest:
+    def test_the_digest_the_decision_span_records_covers_slice_run(self):
+        """The span joins to the report as printed, slice_run included (test_telemetry_spans.py)."""
+        from automation.tests.test_run_next_core import decision, record, report_kwargs
+
+        slice_run = {"started_at": "t0", "finished_at": "t1", "duration_seconds": 1.0, "runner": None}
+        kwargs = {k: v for k, v in report_kwargs().items() if k != "slice_record"}
+        verdict = run_next.judge_step(record("s1"), decision(), **kwargs, slice_run=slice_run)
+        without = run_next.judge_step(record("s1"), decision(), **kwargs)
+
+        assert verdict.report == without.report | {"slice_run": slice_run}
+        assert verdict.report_sha256 == hashlib.sha256(json.dumps(verdict.report, sort_keys=True).encode("utf-8")).hexdigest()

@@ -653,8 +653,12 @@ def judge_step(
     base_sha: Optional[str],
     head_sha: Optional[str],
     queue_edits: Optional[policy.QueueEdits] = None,
+    slice_run: Optional[dict] = None,
 ) -> Verdict:
-    """From the policy's decision to the decision report, its digest, and the reason the store records."""
+    """From the policy's decision to the decision report, its digest, and the reason the store records.
+
+    *slice_run* (``slice_run_block``) is part of the report, so the digest is of the report as printed.
+    """
     report = make_decision_report(
         slice_record=slice_record,
         decision=decision,
@@ -668,6 +672,8 @@ def judge_step(
     if queue_edits is not None and (queue_edits.notes or queue_edits.protected):
         # Only when someone else changed the queue file, so every other report keeps its shape.
         report["queue_edits"] = queue_edits.report()
+    if slice_run is not None:
+        report["slice_run"] = slice_run
     return Verdict(
         report=report,
         report_sha256=hashlib.sha256(json.dumps(report, sort_keys=True).encode("utf-8")).hexdigest(),
@@ -1300,6 +1306,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             base_sha=base_commit_sha,
             head_sha=post_run_commit_sha,
             queue_edits=queue_edits,
+            slice_run=slice_run_block(started_at, started, runner_record),
         )
         run.tracer.mark(
             "boundroom.decision",
@@ -1320,7 +1327,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     run.tracer.mark("boundroom.board.record", verdict=decision.queue_status)
     run.tracer.metric("boundroom.slice.decisions", decision=decision.decision, queue_status=decision.queue_status)
 
-    emit(workspace.report(timed(verdict.report)), run.report_file)
+    emit(workspace.report(verdict.report), run.report_file)
 
     return None if verdict.should_continue else 0
 
