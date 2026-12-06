@@ -281,9 +281,11 @@ def render_contract_status_change(change: dict[str, Any]) -> str:
 def find_previous_handoff(
     queue_data: dict[str, Any], slice_record: dict[str, Any], handoff_dir: Path
 ) -> Optional[dict[str, Any]]:
+    # One read of the directory serves every slice tried below.
+    handoffs = policy.HandoffIndex(handoff_dir)
     dependency_ids = list(reversed(slice_record["depends_on"]))
     for dependency_id in dependency_ids:
-        handoff = policy.latest_handoff_for_slice(handoff_dir, dependency_id)
+        handoff = handoffs.latest(dependency_id)
         if handoff is not None:
             return handoff
 
@@ -291,7 +293,7 @@ def find_previous_handoff(
     current_index = next(index for index, record in enumerate(slices) if record["slice_id"] == slice_record["slice_id"])
     for index in range(current_index - 1, -1, -1):
         previous_id = slices[index]["slice_id"]
-        handoff = policy.latest_handoff_for_slice(handoff_dir, previous_id)
+        handoff = handoffs.latest(previous_id)
         if handoff is not None:
             return handoff
     return None

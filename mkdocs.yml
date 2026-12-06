@@ -52,6 +52,7 @@ nav:
   - Troubleshooting: reference/troubleshooting.md
   - Mutation testing: reference/mutation-testing.md
   - Mutation report, November 2026: reference/mutation-report-2026-11.md
+  - Performance analysis, December 2026: reference/performance-analysis-2026-12.md
   - Traceable Agent Runs with Logfire: architecture/agent-telemetry.md
   - Plugin Settings You Can See: architecture/plugin-settings.md
   - Enterprise Readiness (proposed): architecture/enterprise-readiness.md
