@@ -828,6 +828,39 @@ class InterruptTests(TrackRTestCase):
             time.sleep(0.05)
         self.assertFalse(_alive(grandchild))
 
+    def test_a_signal_while_the_command_starts_still_kills_its_group(self) -> None:
+        # SIGTERM can land after Popen has started the command and before subprocess_runner records
+        # its group. Raised there, the interrupt left the group running: the CI flake of the test
+        # above, and a session left spending. The stand-in Popen sends the signal at that instant.
+        pid_file, marker, script = self.tmp / "grandchild.pid", self.tmp / "marker.txt", self.tmp / "child.py"
+        script.write_text(
+            "import os, signal, subprocess, sys, time\nfrom pathlib import Path\n"
+            "from automation.benchmark.trackr import common\n"
+            "common.install_interrupt_handlers()\nreal_popen = subprocess.Popen\n"
+            "def popen_then_signal(*args, **kwargs):\n"
+            "    process = real_popen(*args, **kwargs)\n"
+            "    deadline = time.monotonic() + 30\n"
+            f"    while not (Path({str(pid_file)!r}).exists() and Path({str(pid_file)!r}).read_text().strip()):\n"
+            "        if time.monotonic() > deadline:\n            break\n        time.sleep(0.05)\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return process\n"
+            "subprocess.Popen = popen_then_signal\ntry:\n"
+            f"    common.subprocess_runner(['/bin/sh', '-c', 'sleep 300 & echo $! > {pid_file}; wait'], Path('.'), {{'PATH': '/bin:/usr/bin'}}, 600)\n"
+            f"    Path({str(marker)!r}).write_text('finished')\n"
+            "except common.Interrupted as error:\n"
+            f"    Path({str(marker)!r}).write_text('interrupted ' + str(error.signum))\n    sys.exit(143)\n"
+        )
+        child = subprocess.Popen([sys.executable, str(script)], cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+        self.addCleanup(child.kill)
+        self.assertEqual(child.wait(timeout=60), 143)
+        self.assertEqual(marker.read_text(), f"interrupted {int(signal.SIGTERM)}")
+        grandchild = int(pid_file.read_text())
+        self.addCleanup(_kill_quietly, grandchild)
+        deadline = time.monotonic() + 10
+        while _alive(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(_alive(grandchild), "the command's group outlived the interrupt")
+
     def test_an_interrupted_session_is_recorded_and_the_interrupt_goes_on(self) -> None:
         runner = FakeRunner(interrupt_on=lambda argv: argv[0] != sandbox.SANDBOX_EXEC and "-p" in argv)
         with self.assertRaises(Interrupted):
@@ -849,6 +882,13 @@ class InterruptTests(TrackRTestCase):
         while _alive(int(pid_file.read_text())) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(_alive(int(pid_file.read_text())))
+
+
+def _kill_quietly(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _alive(pid: int) -> bool:

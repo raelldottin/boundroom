@@ -124,8 +124,33 @@ ACTIVE_GROUPS: set[int] = set()
 INTERRUPT_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
+# While subprocess_runner starts a command and records its group, an interrupt waits for it to
+# finish: raised in between, it would leave a running group that nobody kills.
+_DEFERRED_SIGNALS: list[int] = []
+_deferring = 0
+
+
 def _raise_interrupted(signum: int, frame: Any) -> None:
+    if _deferring:
+        _DEFERRED_SIGNALS.append(signum)
+        return
     raise Interrupted(signum)
+
+
+class _InterruptsDeferred:
+    """Hold interrupts inside the block, then raise the first one on leaving it, over any other exception."""
+
+    def __enter__(self) -> None:
+        global _deferring
+        _deferring += 1
+
+    def __exit__(self, *exc: object) -> None:
+        global _deferring
+        _deferring -= 1
+        if not _deferring and _DEFERRED_SIGNALS:
+            signum = _DEFERRED_SIGNALS[0]
+            _DEFERRED_SIGNALS.clear()
+            raise Interrupted(signum)
 
 
 def kill_active_groups() -> None:
@@ -176,11 +201,15 @@ def subprocess_runner(argv: Sequence[str], cwd: Path, env: Mapping[str, str], ti
         tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out,
         tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err,
     ):
-        process = subprocess.Popen(
-            list(argv), cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True
-        )
-        ACTIVE_GROUPS.add(process.pid)
+        process: Optional[subprocess.Popen[bytes]] = None
         try:
+            # An interrupt that lands while the command starts is raised once its group is recorded,
+            # here inside the try, so the handlers below kill that group.
+            with _InterruptsDeferred():
+                process = subprocess.Popen(
+                    list(argv), cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True
+                )
+                ACTIVE_GROUPS.add(process.pid)
             try:
                 process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -193,16 +222,19 @@ def subprocess_runner(argv: Sequence[str], cwd: Path, env: Mapping[str, str], ti
                     process.wait()
         except BaseException:
             kill_active_groups()
-            process.wait()
+            if process is not None:
+                process.wait()
             raise
         finally:
             # Whatever the command left running in its group goes too.
-            _kill_group(process.pid, signal.SIGTERM)
-            _kill_group(process.pid, signal.SIGKILL)
-            ACTIVE_GROUPS.discard(process.pid)
+            if process is not None:
+                _kill_group(process.pid, signal.SIGTERM)
+                _kill_group(process.pid, signal.SIGKILL)
+                ACTIVE_GROUPS.discard(process.pid)
         out.seek(0)
         err.seek(0)
         stdout, stderr = out.read(), err.read()
+    assert process is not None  # Popen either returned or raised out of the try above.
     return Completed(
         returncode=TIMEOUT_RETURNCODE if timed_out else process.returncode,
         stdout=stdout,
