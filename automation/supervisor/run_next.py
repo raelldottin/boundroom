@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from automation.context import memory
-from automation.context.build_context import build_context_bundle
+from automation.context.build_context import build_context_bundle, slice_brief
 from automation.supervisor import (
     board_backend,
     kanban_projection,
@@ -1415,6 +1415,7 @@ def render_prompt(repo_root: Path, slice_record: dict, context_bundle: dict, han
         "__DIFF_BUDGET__": str(slice_record["max_files_changed"]),
         "__DEPENDENCIES__": format_value_list(slice_record["depends_on"], empty_message="- none"),
         "__SLICE_NOTES__": slice_record["notes"] or "None.",
+        "__SLICE_BRIEF__": format_slice_brief(slice_brief(slice_record)),
         "__POLICY_SENTENCE__": context_bundle["policy_sentence"],
         "__ADJACENT_SLICE_CANDIDATES__": format_adjacent_slices(context_bundle["queue"]["adjacent_queued_slices"]),
         "__PREVIOUS_HANDOFF_SUMMARY__": context_bundle["previous_handoff_summary"],
@@ -1429,6 +1430,9 @@ def render_prompt(repo_root: Path, slice_record: dict, context_bundle: dict, han
     if unknown:
         raise policy.ConfigError("unknown_prompt_placeholder: " + ", ".join(sorted(unknown)))
     rendered_slice_prompt = slice_prompt
+    if not replacements["__SLICE_BRIEF__"]:
+        # Its own line, so a slice without a brief gets the prompt it got before the placeholder existed.
+        rendered_slice_prompt = rendered_slice_prompt.replace("__SLICE_BRIEF__\n", "")
     for token, value in replacements.items():
         rendered_slice_prompt = rendered_slice_prompt.replace(token, value)
     sections = [base_prompt.strip(), rules, rendered_slice_prompt.strip()]
@@ -1439,6 +1443,11 @@ def format_value_list(values: list[str], empty_message: str = "- none") -> str:
     if not values:
         return empty_message
     return "\n".join(f"- `{value}`" for value in values)
+
+
+def format_slice_brief(brief: dict[str, list[str]]) -> str:
+    """The slice brief's fields as the slice prompt lists its other fields, or "" when it has none."""
+    return "\n".join(f"- `{field}`:\n{format_plain_list(values)}" for field, values in brief.items())
 
 
 def format_plain_list(values: list[str], empty_message: str = "- none") -> str:

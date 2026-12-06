@@ -480,9 +480,8 @@ def test_a_kill_with_two_lanes_in_flight_leaves_both_for_reconcile(tmp_path, sta
     assert repo.statuses() == {A: "in_progress", B: "in_progress"}
 
     # run_next refuses a queue with two slices in_progress; run_lanes allows it only to say what to do.
-    # The uncaught ValueError is how run_next has always refused a queue that breaks its integrity rules.
-    with pytest.raises(ValueError, match="at most one slice may be in_progress"):
-        run_next_over(repo, [], monkeypatch)
+    refused_by_run_next = run_next_over(repo, [], monkeypatch)
+    assert refused_by_run_next.exit_code == 2 and "at most one slice may be in_progress" in refused_by_run_next.stderr
     refused = run_lanes_over(repo, [], monkeypatch)
     assert refused.exit_code == 2 and "run 'run_lanes --reconcile'" in refused.stderr
 
@@ -532,8 +531,8 @@ def test_reconcile_finishes_a_merged_lane_whose_status_write_was_lost(tmp_path, 
 
 def test_two_slices_in_progress_without_lane_records_are_refused_by_both_supervisors(tmp_path, state, monkeypatch):
     repo = lanes_repo(tmp_path, {}, at(A, 10, "docs/a/", status="in_progress"), at(B, 20, "docs/b/", status="in_progress"))
-    with pytest.raises(ValueError, match="at most one slice may be in_progress"):
-        run_next_over(repo, [], monkeypatch)
+    refused_by_run_next = run_next_over(repo, [], monkeypatch)
+    assert refused_by_run_next.exit_code == 2 and "at most one slice may be in_progress" in refused_by_run_next.stderr
     refused = run_lanes_over(repo, [], monkeypatch)
     assert refused.exit_code == 2 and f"in_progress slice {A}; run 'run_lanes --reconcile'" in refused.stderr
 
