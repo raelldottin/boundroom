@@ -6,6 +6,8 @@ Related: [SPEC-001](control-plane.md) section D (delegation), [the Symphony deci
 
 Proposed extension, not implemented: [SPEC-016](batch-execution.md) maps runner-native batch work onto lanes and lane plans.
 
+Proposed extension, not implemented: [SPEC-017](super-team.md) runs one slice as a super team: reviewers can send blocking findings back to fix lanes, a verifier can check each lane before it lands, and a council can write the lane plan.
+
 ## The request
 
 The owner asked (2026-11-26) that Boundroom's lanes supervise dynamic workflows, and that the number of lanes scale with demand. Asked which lanes, the owner chose both:
