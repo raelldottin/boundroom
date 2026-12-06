@@ -72,6 +72,17 @@ The SBOM is also attested against the archive, as a CycloneDX predicate (`--pred
 4. **Run the consumer's own check** (Owlory: `make repo-automation-check`) and let its required checks run on the pull request. The consumer's owner approves and merges it.
 5. **Update the plugin** to the same tag, if you use it: change the marketplace source to the new tag, then update the plugin. Only a rename, as in 0.3.0, needs an uninstall and reinstall.
 
+### From 0.7.2 to 0.8.0 (a bounded runner without a profile, a run log in every report, optional slice fields)
+
+Sync as usual. What a consumer needs to know:
+
+- **A Claude Code runner with no runner profile is bounded.** `run_agent.sh` launched directly, or a supervised run with only `BOUNDROOM_CLAUDE_PERMISSION_MODE` set, now starts in `acceptEdits` with a $5 `--max-budget-usd` cap, where before it ran in `bypassPermissions` with no cap. A run under a profile, including the default `bounded`, is unchanged. **What to do:** if such a run needs more, allow it in your own Claude Code settings or run it under the supervisor's profiles. To get the old mode back, set `BOUNDROOM_CLAUDE_PERMISSION_MODE=bypassPermissions`, and to raise the cap, set `BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD`. The cap can't be turned off.
+- **Every report has a `slice_run` block** with the run's start, finish and duration, and the runner's exit code, seconds, and Claude Code's `cost_usd` and `turns`. A Claude Code runner under the supervisor now writes its result as JSON to the file in `BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE`, and the supervisor prints the result's text where Claude Code printed it before. A custom agent command doesn't use the variable, so its reports have no cost.
+- **Three optional slice fields,** `acceptance_criteria`, `edge_cases` and `non_goals`, reach the runner through the context bundle. `automation/prompts` is a template directory, so a sync keeps your own `slice.md`. **What to do, optionally:** add the `__SLICE_BRIEF__` line after `notes` in your `slice.md` to show the fields in the slice brief too.
+- **An invalid queue stops with `stop:` and exit 2** instead of a traceback with exit 1. A script that read exit 1 for an invalid queue should read 2.
+
+See the [changelog](https://github.com/raelldottin/boundroom/blob/main/CHANGELOG.md) for the fixes and the faster previous-handoff lookup.
+
 ### From 0.7.1 to 0.7.2 (fixes only)
 
 Sync as usual; nothing a consumer configures changes. The synced files now pass pyright in basic mode. The synced tests that need pytest or the `boundroom[telemetry]` extra now skip without them, where they used to fail.
