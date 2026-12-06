@@ -1207,25 +1207,46 @@ def next_slice_eligibility(
     )
 
 
-def latest_handoff_for_slice(handoff_dir: Path, slice_id: str) -> Optional[dict[str, Any]]:
-    matches: list[tuple[str, dict[str, Any]]] = []
-    for candidate in sorted(handoff_dir.glob("*.json")):
-        try:
-            payload = load_handoff(candidate)
-        except (ValueError, ConfigError, OSError):
-            # load_json raises ConfigError for invalid JSON. A file that can't be read is skipped, so one bad
-            # handoff can't stop every later run before it claims a slice.
-            payload = load_legacy_handoff_for_context(candidate)
-            if payload is None:
+class HandoffIndex:
+    """Every handoff in *handoff_dir*, each file read once, looked up by the slice it reports on.
+
+    A slice's latest handoff is its valid or legacy handoff with the greatest
+    ``"<timestamp>:<file name>"``. Files are read when the index is built and validated only when
+    their slice is looked up, so trying many slices (``build_context.find_previous_handoff``)
+    costs one read of the directory rather than one per slice.
+    """
+
+    def __init__(self, handoff_dir: Path) -> None:
+        # slice_id -> (file name, payload), in file-name order.
+        self._candidates: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for candidate in sorted(handoff_dir.glob("*.json")):
+            try:
+                payload = load_json(candidate)
+            except (OSError, ConfigError, ValueError):
+                # A file that can't be read or decoded (invalid JSON, not UTF-8, a number too long to parse, a
+                # directory) is skipped, so one bad handoff can't stop every later run before it claims a slice.
                 continue
-        if payload["slice_id"] != slice_id:
-            continue
+            # Only an object whose slice_id is a string can be a valid or legacy handoff of a slice.
+            if isinstance(payload, dict) and isinstance(payload.get("slice_id"), str):
+                self._candidates.setdefault(payload["slice_id"], []).append((candidate.name, payload))
 
-        matches.append((f"{payload.get('timestamp', '')}:{candidate.name}", payload))
+    def latest(self, slice_id: str) -> Optional[dict[str, Any]]:
+        matches = [
+            (f"{payload.get('timestamp', '')}:{name}", payload)
+            for name, payload in self._candidates.get(slice_id, [])
+            # Every handoff valid against today's schema also has the legacy keys, so the cheap check
+            # decides first and the schema validation runs only for what it rejects.
+            if _is_legacy_handoff(payload) or validate_document(payload, Handoff).is_valid
+        ]
+        # The latest key wins; of equal keys (a timestamp with a colon can make two), max keeps the first.
+        latest = max(matches, key=lambda match: match[0], default=None)
+        return latest[1] if latest else None
 
-    # The latest key wins; of equal keys (a timestamp with a colon can make two), max keeps the first.
-    latest = max(matches, key=lambda match: match[0], default=None)
-    return latest[1] if latest else None
+
+def latest_handoff_for_slice(handoff_dir: Path, slice_id: str) -> Optional[dict[str, Any]]:
+    """The latest handoff for *slice_id* in *handoff_dir*. To look up several slices, build one
+    ``HandoffIndex`` instead, so the directory is read once."""
+    return HandoffIndex(handoff_dir).latest(slice_id)
 
 
 def load_legacy_handoff_for_context(handoff_path: Path) -> Optional[dict[str, Any]]:
@@ -1233,9 +1254,12 @@ def load_legacy_handoff_for_context(handoff_path: Path) -> Optional[dict[str, An
         payload = load_json(handoff_path)
     except (OSError, ConfigError):
         return None
+    return payload if _is_legacy_handoff(payload) else None
 
+
+def _is_legacy_handoff(payload: Any) -> bool:
     if not isinstance(payload, dict):
-        return None
+        return False
 
     required_legacy_keys = {
         "slice_id",
@@ -1248,12 +1272,7 @@ def load_legacy_handoff_for_context(handoff_path: Path) -> Optional[dict[str, An
         "recommended_next_reason",
         "timestamp",
     }
-    if not required_legacy_keys.issubset(payload):
-        return None
-    if "residual_risks" not in payload and "risks" not in payload:
-        return None
-
-    return payload
+    return required_legacy_keys.issubset(payload) and ("residual_risks" in payload or "risks" in payload)
 
 
 def make_handoff_filename(slice_id: str, timestamp_token: str) -> str:
