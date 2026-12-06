@@ -6,6 +6,10 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 
 ## Unreleased
 
+### Added
+
+- Three optional slice fields, `acceptance_criteria`, `edge_cases` and `non_goals`: lists of plain sentences on a queue's slice record or a Kanban overlay's approval. The runner sees each one that is set in the context bundle's `slice` section, as an execution constraint, and in the slice brief, through a new `__SLICE_BRIEF__` placeholder in `automation/prompts/slice.md`. They guide the runner and decide nothing about a handoff. A slice that sets none gets exactly the bundle and prompt it got before. `automation/prompts` is a template directory, so a sync keeps a consumer's own `slice.md`: the fields still reach its runner through the bundle and the constraints, and adding the `__SLICE_BRIEF__` line after `notes` shows them in the brief too.
+
 ### Changed
 
 - **A Claude Code runner with no runner profile is bounded by default.** This covers `run_agent.sh` launched directly, and a supervised run with only `BOUNDROOM_CLAUDE_PERMISSION_MODE` set. It now starts in `acceptEdits`, not `bypassPermissions`, and it gets a `--max-budget-usd` cap of $5, as a profile does. Before, it had no cap. `acceptEdits` is the mode of SPEC-008's default ceiling, `edits`. A headless run asks nobody, so it denies what it would ask about: Bash beyond the file commands (`mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp`, `sed`), writes outside the repository, and writes to `.git` or `.claude`. It doesn't use the `bounded` profile's `dontAsk`, because without the slice allowlist `dontAsk` would deny every edit, the handoff included. If a run needs more, allow it in your own Claude Code settings or run it under the supervisor's profiles. A run under a profile, including the default `bounded`, is unchanged.
@@ -20,6 +24,7 @@ Headings are `## <version> (<YYYY-MM-DD>)`, and `Tools/changelog_section.py` rea
 - A handoff file that can't be decoded no longer stops the run. That covers a file that isn't valid UTF-8 (`UnicodeDecodeError`) and one with a number too long to parse (`ValueError`). Like a file that isn't valid JSON, it is skipped when the supervisor looks for a previous handoff.
 - Boundroom's test suite no longer picks up git settings from the command that started it. Owlory's pre-push hook runs the source gate when it checks a sync, and `git -c core.hooksPath=... push` hands that setting to the hook in `GIT_CONFIG_PARAMETERS`. Every test repository then ran Owlory's hooks, which failed 93 tests and errored 167. The suite now drops the inherited `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` before it sets its own. A plain `git push` was never affected.
 - `test_benchmark_run.py`'s lanes test no longer fails on a loaded machine. It expected the `wall s` column, the session's measured time rounded, to be 0, and at a load average of about 24 it read 1. That column is now checked as a whole number of seconds, and every other column exactly.
+- An invalid queue stops `run_next.py`, `run_lanes.py` and `build_context.py` with `stop:` and the validation errors, exit 2, instead of a Python traceback. When the errors name a field the queue contract doesn't have, a hint points at `automation/schemas/slice.schema.json`. Before, a queue using a field from a newer Boundroom made `run_next.py --dry-run` exit 1 with a traceback. The error is `policy.InvalidQueue`, still a `ValueError` for code that catches one.
 
 ## 0.7.2 (2026-12-04)
 

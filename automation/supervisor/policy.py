@@ -265,6 +265,21 @@ class ConfigError(Exception):
     """
 
 
+class InvalidQueue(ConfigError, ValueError):
+    """A queue that fails its schema or the integrity rules (``check_queue``).
+
+    A ``ConfigError``, so the CLI entry points stop with the message instead of a traceback, and still
+    a ``ValueError``, which is what callers caught before it existed.
+    """
+
+
+# Added once to a schema failure that names a field the queue contract doesn't have.
+UNKNOWN_QUEUE_FIELD_HINT = (
+    "hint: automation/schemas/slice.schema.json lists every field this version of Boundroom accepts. "
+    "Check the field's spelling, or update Boundroom if the field is newer than this copy."
+)
+
+
 def load_json(path: Path) -> Any:
     try:
         with path.open("r", encoding="utf-8") as handle:
@@ -343,14 +358,17 @@ def load_queue(queue_path: Path, *, lane_slice_ids: Collection[str] = ()) -> dic
 
 
 def check_queue(queue_data: Any, *, lane_slice_ids: Collection[str] = ()) -> dict[str, Any]:
-    """*queue_data* if it is valid against the queue schema and the integrity rules, else ``ValueError`` (``load_queue``)."""
+    """*queue_data* if it is valid against the queue schema and the integrity rules, else ``InvalidQueue`` (``load_queue``)."""
     validation = validate_document(queue_data, SliceQueue)
     if not validation.is_valid:
-        raise ValueError("Invalid queue file:\n- " + "\n- ".join(validation.errors))
+        message = "Invalid queue file:\n- " + "\n- ".join(validation.errors)
+        if any(error.endswith(": additional property not allowed") for error in validation.errors):
+            message += "\n" + UNKNOWN_QUEUE_FIELD_HINT
+        raise InvalidQueue(message)
 
     integrity_errors = validate_queue_integrity(queue_data, lane_slice_ids=lane_slice_ids)
     if integrity_errors:
-        raise ValueError("Queue integrity failure:\n- " + "\n- ".join(integrity_errors))
+        raise InvalidQueue("Queue integrity failure:\n- " + "\n- ".join(integrity_errors))
 
     return queue_data
 

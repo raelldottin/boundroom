@@ -94,6 +94,10 @@ class KanbanSlicePolicy(Contract):
     recommended_unblocker: str = ""
     manual_proof: StrList = Field(default_factory=list)
     required_proof_level: Annotated[ProofLevel, Omittable]
+    # The slice brief, as on a queue's slice record.
+    acceptance_criteria: Annotated[StrList, Omittable]
+    edge_cases: Annotated[StrList, Omittable]
+    non_goals: Annotated[StrList, Omittable]
     # The JSON-queue slice this task stands for, for the shadow diff only. Never projected.
     queue_slice_id: Optional[NonEmptyStr] = None
 

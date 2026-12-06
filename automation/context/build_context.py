@@ -104,6 +104,21 @@ def build_context_bundle(
     return bundle
 
 
+# The slice brief's optional fields, in the order the bundle and the prompt show them. A slice that sets
+# none gets the bundle and prompt it got before they existed.
+SLICE_BRIEF_FIELDS = ("acceptance_criteria", "edge_cases", "non_goals")
+SLICE_BRIEF_CONSTRAINTS = {
+    "acceptance_criteria": "Meet every item in acceptance_criteria, and say in the handoff summary how each was met",
+    "edge_cases": "Handle every item in edge_cases, with a test where one fits",
+    "non_goals": "Leave every item in non_goals out of this slice",
+}
+
+
+def slice_brief(slice_record: dict[str, Any]) -> dict[str, list[str]]:
+    """The slice brief fields *slice_record* sets, absent and empty ones left out."""
+    return {field: slice_record[field] for field in SLICE_BRIEF_FIELDS if slice_record.get(field)}
+
+
 def summarize_slice(slice_record: dict[str, Any]) -> dict[str, Any]:
     return {
         "slice_id": slice_record["slice_id"],
@@ -116,6 +131,7 @@ def summarize_slice(slice_record: dict[str, Any]) -> dict[str, Any]:
         "depends_on": slice_record["depends_on"],
         "max_files_changed": slice_record["max_files_changed"],
         "notes": slice_record["notes"],
+        **slice_brief(slice_record),
     }
 
 
@@ -181,6 +197,7 @@ def build_execution_constraints(slice_record: dict[str, Any]) -> list[str]:
         "Preserve ownership boundaries for domain, application, and adapter code",
         f"Run required validations exactly: {', '.join(slice_record['required_validations'])}",
         "Name the highest proof level reached and any relevant missing proof levels",
+        *(SLICE_BRIEF_CONSTRAINTS[field] for field in slice_brief(slice_record)),
         "Write one honest JSON handoff before exiting",
     ]
 

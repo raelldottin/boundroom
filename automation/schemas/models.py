@@ -241,6 +241,11 @@ class SliceRecord(Contract):
     exclusive: Annotated[bool, Omittable]
     # SPEC-014: the slice's runner may hand run_lanes a lane plan, within these limits. Absent, it may not.
     delegation: Annotated[Delegation, Omittable]
+    # The slice brief: plain sentences the runner is shown, in the context bundle and the prompt. None decides
+    # whether a handoff passes, so a run can't be judged on them.
+    acceptance_criteria: Annotated[StrList, Omittable]
+    edge_cases: Annotated[StrList, Omittable]
+    non_goals: Annotated[StrList, Omittable]
 
 
 class SliceQueue(Contract):

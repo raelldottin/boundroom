@@ -16,6 +16,7 @@ __VALIDATION_OWNERSHIP__
 - `depends_on`:
 __DEPENDENCIES__
 - `notes`: __SLICE_NOTES__
+__SLICE_BRIEF__
 
 Policy reminder:
 

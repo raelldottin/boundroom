@@ -246,6 +246,33 @@
         "delegation": {
           "$ref": "#/$defs/Delegation",
           "default": null
+        },
+        "acceptance_criteria": {
+          "default": null,
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Acceptance Criteria",
+          "type": "array"
+        },
+        "edge_cases": {
+          "default": null,
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Edge Cases",
+          "type": "array"
+        },
+        "non_goals": {
+          "default": null,
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Non Goals",
+          "type": "array"
         }
       },
       "required": [

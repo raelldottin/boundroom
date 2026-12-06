@@ -113,6 +113,7 @@ Each slice record includes:
 - `notes`: concise operator note for the slice
 - `entry_condition`: required for `blocked` and `deferred` slices; names the external fact or explicit decision that must become true before the slice may run
 - `recommended_unblocker`: optional slice ID that prepares or satisfies the blocked slice's entry condition
+- `acceptance_criteria`, `edge_cases`, `non_goals`: optional lists of plain sentences: what done means, what the runner should watch for, and what is out of scope. The runner sees each one that is set in the slice brief, the context bundle's `slice` section and the execution constraints. They guide the runner and decide nothing: the supervisor judges a handoff on the fields above, not on these. A Kanban overlay's approval takes them too.
 
 `allowed_paths` are prefix-based, not glob-based. `owlory_xcode/Owlory/Features/Today/` allows any file under that directory. `README.md` allows only that file.
 Use `blocked` or `deferred` instead of leaving work `queued` when it is parked behind external input. This keeps `make clean-stop` meaningful: no `queued` or `in_progress` slice should remain when the repo is truly at a clean stop.
