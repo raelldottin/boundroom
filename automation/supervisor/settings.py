@@ -774,6 +774,13 @@ SETTINGS: tuple[Setting, ...] = (
         env="BOUNDROOM_CLAUDE_RUNNER_SETTINGS",
     ),
     Setting(
+        "claude_runner_result_file",
+        "internal",
+        "internal",
+        "Set for run_agent.sh: where Claude Code writes its JSON result, for the report's cost and turns.",
+        env="BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE",
+    ),
+    Setting(
         "claude_runner_budget_usd",
         "internal",
         "internal",

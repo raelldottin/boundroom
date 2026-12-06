@@ -280,6 +280,13 @@ case "$agent_runner" in
       echo "Claude Code CLI not found. Set BOUNDROOM_CLAUDE_BIN or install claude." >&2
       exit 69
     fi
+    # The supervisor's file for Claude Code's JSON result, from which it reads the session's cost and
+    # prints the result's text. Set only by the supervisor: run by hand, Claude Code prints its text.
+    output_args=()
+    if [[ -n "${BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE:-}" ]]; then
+      output_args=(--output-format json)
+      exec >"$BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE"
+    fi
     if [[ -n "${BOUNDROOM_CLAUDE_RUNNER_SETTINGS:-}" ]]; then
       # A runner profile chosen by the supervisor (SPEC-008): its mode, its per-slice settings file
       # (or the operator's own, for custom, whose file sets the mode) and a budget cap.
@@ -298,6 +305,7 @@ case "$agent_runner" in
     exec "$claude_bin" --print \
       --input-format text \
       --no-session-persistence \
+      ${output_args[@]+"${output_args[@]}"} \
       "${profile_args[@]}" \
       --add-dir "$repo_root" \
       < "$prompt_file"

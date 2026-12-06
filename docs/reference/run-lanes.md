@@ -2,7 +2,7 @@
 
 `automation/supervisor/run_lanes.py` runs queued slices the way `run_next.py` does, with each slice in its own Git worktree, a **lane** ([SPEC-014](../architecture/supervised-lanes.md)). When the queue's `policy.max_lanes` is above 1, it runs **several lanes at once**. A slice that opts in with `delegation` may split its own work into [child lanes](#lane-plans-delegation-inside-a-slice) the supervisor checks and judges. It works with the **JSON queue only**.
 
-With one lane, `run_lanes` makes the same queue writes, prints the same decision reports and exits with the same codes as `run_next` over the same queue. Only the fields that name the worktree differ (SPEC-014 invariant 6). `automation/tests/test_run_lanes_parity.py` checks that on a corpus of queues, from a clean `done` to a refusal. The [differences](#how-it-differs-from-run_next) below are the ones the spec asks for.
+With one lane, `run_lanes` makes the same queue writes, prints the same decision reports and exits with the same codes as `run_next` over the same queue. Only the fields that name the worktree differ (SPEC-014 invariant 6), besides the clock readings in each report's `slice_run`. `automation/tests/test_run_lanes_parity.py` checks that on a corpus of queues, from a clean `done` to a refusal. The [differences](#how-it-differs-from-run_next) below are the ones the spec asks for.
 
 ```
 python automation/supervisor/run_lanes.py --queue automation/queue/slices.json --single-slice

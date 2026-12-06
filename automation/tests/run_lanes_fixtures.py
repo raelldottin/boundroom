@@ -535,7 +535,8 @@ def normalize(value: Any, repositories: list[Path], lane_roots: list[Path], *, d
     """*value* with the worktree a slice ran in replaced by ``<worktree>``, and the *drop* keys left out.
 
     These are the fields SPEC-014 invariant 6 allows to differ: the worktree, so the handoff path
-    under it, and the report's ``lane`` block that names it. A lane worktree is its lane root and
+    under it, and the report's ``lane`` block that names it. The clock readings in a report's
+    ``slice_run`` are replaced too, as they differ between two runs of run_next itself. A lane worktree is its lane root and
     attempt id; run_next's is the repository. *repositories* also holds each run's agent directory,
     which the test's agent command names.
     """
@@ -544,9 +545,26 @@ def normalize(value: Any, repositories: list[Path], lane_roots: list[Path], *, d
     return _replace(value, patterns, drop)
 
 
+def _timeless(slice_run: Any) -> Any:
+    """A report's ``slice_run`` with its clock readings replaced: two runs of run_next itself differ there.
+
+    Whether a runner ran, its exit code and what it reported are kept, so they are compared.
+    """
+    if not isinstance(slice_run, dict):
+        return slice_run
+    timeless = {**slice_run, **{key: "<time>" for key in ("started_at", "finished_at", "duration_seconds") if key in slice_run}}
+    if isinstance(slice_run.get("runner"), dict):
+        timeless["runner"] = {**slice_run["runner"], "seconds": "<time>"}
+    return timeless
+
+
 def _replace(value: Any, patterns: list[re.Pattern[str]], drop: tuple[str, ...]) -> Any:
     if isinstance(value, dict):
-        return {key: _replace(item, patterns, drop) for key, item in value.items() if key not in drop}
+        return {
+            key: _replace(_timeless(item) if key == "slice_run" else item, patterns, drop)
+            for key, item in value.items()
+            if key not in drop
+        }
     if isinstance(value, list):
         return [_replace(item, patterns, drop) for item in value]
     if isinstance(value, str):

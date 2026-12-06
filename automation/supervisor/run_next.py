@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Collection, Generator, Mapping, Optional, Sequence, TypeVar
 
@@ -697,6 +698,56 @@ class Launch:
     timeout_seconds: float
 
 
+# Set for run_agent.sh's Claude Code runner: the file it has Claude Code write its JSON result to, so the
+# supervisor can read the session's cost without the telemetry extra (settings.py, claude_runner_result_file).
+RUNNER_RESULT_ENV = "BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE"
+
+
+@dataclass(frozen=True)
+class RunnerResult:
+    """What a runner's result file said: Claude Code's cost and turns, and the text to print in its place.
+
+    The runner reports these about itself, so they are a record, never evidence a gate reads.
+    """
+
+    cost_usd: Optional[float]
+    turns: Optional[int]
+    printed: str
+
+
+def _count(value: object, kind: type) -> Optional[float | int]:
+    """*value* when it is a finite, non-negative number of *kind* (a bool is not one), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if kind is int and not isinstance(value, int):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value) if kind is float else value
+
+
+def read_runner_result(text: str) -> RunnerResult:
+    """Read Claude Code's ``--output-format json`` result. Anything else is printed as it came, with no cost."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return RunnerResult(None, None, text)
+    if not isinstance(data, dict):
+        return RunnerResult(None, None, text)
+    message = data.get("result")
+    printed = message if isinstance(message, str) else ""
+    if printed and not printed.endswith("\n"):
+        printed += "\n"
+    cost = _count(data.get("total_cost_usd"), float)
+    turns = _count(data.get("num_turns"), int)
+    return RunnerResult(None if cost is None else float(cost), None if turns is None else int(turns), printed)
+
+
+def utc_timestamp(moment: datetime) -> str:
+    """*moment* as a report records it: ISO 8601 in UTC, to the millisecond, ending in Z."""
+    return moment.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 Result = TypeVar("Result")
 # One slice's steps (slice_steps): they yield the agent command, are sent its exit code, and return
 # the run's exit code when the slice stops the run, or None when the run may go on.
@@ -956,7 +1007,15 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     """Claim, run and judge one selected slice. Yields the agent command to run, and is sent its exit code.
 
     Returns the run's exit code when this slice stops the run, or None when the run may go on.
+    Every report it emits has a ``slice_run`` block (``slice_run_block``).
     """
+    started_at, started = datetime.now(timezone.utc), time.monotonic()
+    # The runner's session, once one started: slice_run_block's runner.
+    runner_record: Optional[dict] = None
+
+    def timed(report: dict) -> dict:
+        return report | {"slice_run": slice_run_block(started_at, started, runner_record)}
+
     run.tracer.mark("boundroom.select", slice_id=next_slice["slice_id"])
     refused = None if workspace.in_lane else delegation_refusal(next_slice)
     if refused:
@@ -1013,7 +1072,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             queue_data=queue_data,
             include_blocked=run.args.include_blocked,
         )
-        emit(report, run.report_file)
+        emit(timed(report), run.report_file)
         return 0
 
     # The commit the slice starts from, read before anything is claimed: its own commits are
@@ -1076,7 +1135,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             base_sha=base_commit_sha,
             head_sha=head_sha,
         )
-        emit(workspace.report(report), run.report_file)
+        emit(workspace.report(timed(report)), run.report_file)
         return failure.exit_code
 
     # From the claim until the verdict is recorded, any error fails the slice through record_failure().
@@ -1091,6 +1150,8 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         owned_before = policy.owned_digests(work_root, dirty_paths_before_judging, owned_paths)
         session_started = time.monotonic()
         session_outcome = "error"
+        session_exit: Optional[int] = None
+        reported: list[RunnerResult] = []
         try:
             # What Boundroom knows for certain about the runner, under boundroom.* names. The model,
             # tokens and provider are the runner's, unseen here, so no gen_ai.* attribute is set.
@@ -1115,7 +1176,9 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                     extra_env=runner_telemetry.variables,
                     environ=run.environ,
                     lane=workspace.in_lane,
+                    on_result=reported.append,
                 )
+                session_exit = exit_code
                 session_outcome = telemetry_metrics.session_outcome(exit_code)
                 run.tracer.annotate(session, exit_code=exit_code)
                 if exit_code != 0:
@@ -1123,8 +1186,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         except Exception as error:  # pragma: no cover - last-resort queue recovery
             if isinstance(error, subprocess.TimeoutExpired):
                 session_outcome = "timeout"
+            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported)
             return record_failure(fail(f"Supervisor error while running slice: {error}", "supervisor_error"))
         finally:
+            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported)
             run.tracer.metric(
                 "boundroom.agent_session.duration",
                 time.monotonic() - session_started,
@@ -1255,7 +1320,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     run.tracer.mark("boundroom.board.record", verdict=decision.queue_status)
     run.tracer.metric("boundroom.slice.decisions", decision=decision.decision, queue_status=decision.queue_status)
 
-    emit(workspace.report(verdict.report), run.report_file)
+    emit(workspace.report(timed(verdict.report)), run.report_file)
 
     return None if verdict.should_continue else 0
 
@@ -1272,9 +1337,15 @@ def agent_steps(
     extra_env: Optional[dict[str, str]] = None,
     environ: Optional[Mapping[str, str]] = None,
     lane: bool = False,
+    on_result: Optional[Callable[[RunnerResult], None]] = None,
 ) -> Generator[Launch, int, int]:
     """Prepare the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``),
     yield it to be run, and return the exit code it is sent. Its prompt and context files last until then.
+
+    With *on_result*, run_agent.sh's Claude Code runner writes its JSON result to a file of the
+    supervisor's (``RUNNER_RESULT_ENV``). Once the runner exits, the result's text is printed where
+    Claude Code would have printed it, and *on_result* gets what the file said. Another runner leaves
+    the file empty, so nothing is printed and the result has no cost.
 
     A *lane*'s runner (SPEC-014) may not push: its prompt says so, its settings are
     ``runner_profile.lane_settings`` and its environment ``runner_profile.lane_environment``, whatever its profile.
@@ -1307,6 +1378,21 @@ def agent_steps(
         slice_id=slice_record["slice_id"],
     )
 
+    result_path: Optional[Path] = None
+    if on_result is not None:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".result.json", delete=False) as result_handle:
+            result_path = Path(result_handle.name)
+        extra_env = {**(extra_env or {}), RUNNER_RESULT_ENV: str(result_path)}
+
+    def finished(exit_code: int) -> int:
+        if result_path is not None and on_result is not None:
+            result = read_runner_result(result_path.read_text(encoding="utf-8", errors="replace"))
+            if result.printed:
+                sys.stdout.write(result.printed)
+                sys.stdout.flush()
+            on_result(result)
+        return exit_code
+
     try:
         # Only telemetry's trace context and, when asked for, the runner's exporter (SPEC-006 UD-9).
         base = os.environ if environ is None else environ
@@ -1318,15 +1404,17 @@ def agent_steps(
             remotes = runner_profile.configured_remotes(repo_root, env or base)
             env = runner_profile.lane_environment(env or base, remotes)
         if profile is None:
-            return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
+            return finished((yield Launch(formatted_command, repo_root, env, timeout_seconds)))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
             slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root, lane=lane
         ) as env:
-            return (yield Launch(formatted_command, repo_root, env, timeout_seconds))
+            return finished((yield Launch(formatted_command, repo_root, env, timeout_seconds)))
     finally:
         prompt_path.unlink(missing_ok=True)
         context_path.unlink(missing_ok=True)
+        if result_path is not None:
+            result_path.unlink(missing_ok=True)
 
 
 def repo_relative(path: Path, repo_root: Path) -> str:
@@ -1511,6 +1599,33 @@ def make_decision_report(
             "autonomous_run_limit": autonomous_limit,
         }
     )
+
+
+def runner_session(exit_code: Optional[int], seconds: float, reported: Sequence[RunnerResult]) -> dict:
+    """A runner session as ``slice_run_block`` records it, from its exit code, its length and what it reported."""
+    result = reported[0] if reported else None
+    return {
+        "exit_code": exit_code,
+        "seconds": round(seconds, 3),
+        "cost_usd": None if result is None else result.cost_usd,
+        "turns": None if result is None else result.turns,
+    }
+
+
+def slice_run_block(started_at: datetime, started: float, runner: Optional[dict]) -> dict:
+    """When a slice's steps began and this report was made, how long that took, and its runner's session.
+
+    *runner* is ``None`` when no runner started. Its ``exit_code`` is ``None`` when the runner never
+    exited, as when it was killed at its timeout; ``cost_usd`` and ``turns`` are what Claude Code
+    reported, ``None`` from any other runner.
+    """
+    finished_at = started_at + timedelta(seconds=time.monotonic() - started)
+    return {
+        "started_at": utc_timestamp(started_at),
+        "finished_at": utc_timestamp(finished_at),
+        "duration_seconds": round((finished_at - started_at).total_seconds(), 3),
+        "runner": runner,
+    }
 
 
 def _with_telemetry(telemetry: Optional[dict], runner_profile: Optional[dict] = None) -> dict:
