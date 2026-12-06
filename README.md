@@ -17,7 +17,10 @@ Reusable supervised automation for bounded agent work.
 - Supervisor policy checks for dependencies, allowed paths, diff budgets, and validation ownership.
 - JSON handoff contracts that preserve what changed, what passed, and what risk remains.
 - Prompt fragments for fresh slice runs and manual review.
-- Sync tooling for keeping this reusable package current while extraction from Owlory continues.
+- Supervised lanes ([SPEC-014](docs/architecture/supervised-lanes.md)): with `run_lanes.py`, a slice whose queue entry allows delegation can hand the supervisor a lane plan, which the supervisor checks, runs as child lanes and judges.
+- Claude Code runner profiles (`parent`, `bounded`, `edits`, `unbounded`, `custom`), `bounded` by default, with a ceiling and a budget cap ([settings reference](docs/reference/settings.md)).
+- An optional effectiveness benchmark under `automation/benchmark/` that consumers can leave out ([its guide](docs/workflows/effectiveness-benchmark.md)). Each run needs the owner's approval.
+- Sync tooling that delivers this package to consumer repositories from a released tag or a pinned commit.
 
 ## What It Does Not Provide
 
@@ -31,14 +34,21 @@ Each consuming repository owns its queue, validation commands, domain docs, hand
 ## Layout
 
 - `automation/README.md` - detailed harness model and operating rules.
+- `automation/benchmark/` - the optional ProgramBench effectiveness benchmark. The supervisor never imports it.
 - `automation/context/` - bounded context bundle generation.
 - `automation/examples/` - example queue and handoff payloads.
+- `automation/ontology/` - the control-plane model behind the knowledge graph ([SPEC-015](docs/architecture/information-hierarchy.md)).
 - `automation/prompts/` - base, slice, and review prompt fragments.
+- `automation/reusable-manifest.json` - which files a sync delivers to consumers, and which are optional.
 - `automation/schemas/` - Pydantic contract models for queues and handoffs, plus the JSON Schemas generated from them.
-- `automation/supervisor/` - queue selection, stop policy, validation replay, and agent launch orchestration.
+- `automation/supervisor/` - queue selection, stop policy, validation replay, supervised lanes, runner profiles, and agent launch orchestration.
 - `automation/tests/` - harness regression tests.
+- `automation/vocabulary/` - the controlled vocabulary (`terms.json`) and the generator that builds the glossary, the proof-ladder module and other pages from it.
 - `docs/workflows/boundroom.md` - extraction, sync, and consumer-adoption contract.
+- `plugins/boundroom/` - the agent-harness plugin (see [Agent Plugin](#agent-plugin)).
 - `Tools/boundroom-sync.sh` - manifest-owned sync/check/update tool.
+- `Tools/check-commit-trailers.sh`, `Tools/check_plugin_version.py`, `Tools/changelog_section.py`, `Tools/release_sbom.py` - commit and release checks, release notes, and the release SBOM.
+- `Tools/mutate/` - mutation testing ([guide](docs/reference/mutation-testing.md)).
 
 ## Quick Start
 
@@ -76,13 +86,21 @@ For real adoption, copy the example queue shape into your repository, replace th
 
 ## Continuous Integration
 
-The GitHub Actions configuration in `.github/` includes:
+A pull request into `main` needs five required checks: `make reusable-check (3.11)`,
+`make reusable-check (3.12)`, `Tests + coverage comment`, `No agent attribution trailers`
+and `Review dependency graph diff`. The GitHub Actions configuration in `.github/` includes:
 
-- **Lint** (`.github/workflows/lint.yml`) — `uv`-driven `ruff check`,
-  `ruff format --check`, and `ty check` across `automation/` and `Tools/` on
+- **Quality gate** (`.github/workflows/lint.yml`) — runs `make reusable-check`,
+  the same gate a consumer's sync runs before importing: `ruff check`,
+  `ruff format --check`, `ty check`, the generated schema, settings-reference
+  and vocabulary checks, and the full `automation/tests` suite. It runs on
   the [support matrix](#support-matrix): Python 3.11 to 3.14 on Linux, and
-  Python 3.12 on macOS. Ruff and ty configuration lives in `pyproject.toml`;
+  Python 3.12 on macOS, and fails when `uv.lock` doesn't match
+  `pyproject.toml`. Ruff and ty configuration lives in `pyproject.toml`;
   the toolchain is pinned in `uv.lock`.
+- **Commit hygiene** (`.github/workflows/commit-hygiene.yml`) — on pull
+  requests, `Tools/check-commit-trailers.sh` fails any added commit that
+  carries an agent attribution trailer.
 - **Coverage** (`.github/workflows/coverage.yml`) — runs the full
   `automation/tests` suite under `pytest --cov` on Python 3.12, measuring
   `automation/` and the top-level `Tools/*.py`, fails below
@@ -97,12 +115,30 @@ The GitHub Actions configuration in `.github/` includes:
 - **Dependency Graph Review** (`.github/workflows/dependency-review.yml`) —
   `actions/dependency-review-action` runs on pull requests and fails the PR
   if it introduces a high-severity vulnerability.
+- **CodeQL** (`.github/workflows/codeql.yml`) — code scanning of the Python
+  code and the workflows on push to `main`, pull requests and a weekly
+  schedule.
+- **Swarm Wiki compiler** (`.github/workflows/swarm-wiki-compiler.yml`) —
+  builds and checks a Hindsight-backed wiki with the pinned
+  [hermes-swarm-protocol](https://github.com/raelldottin/hermes-swarm-protocol)
+  compiler, and runs the compiler's acceptance tests at that pin.
 - **Publish Documentation** (`.github/workflows/publish-docs.yml`) — builds
-  the MkDocs Material site from `mkdocs.yml` + `docs/` on every push to
-  `main` (or on `docs/` changes). Deploy step probes the Pages API and
+  the MkDocs Material site from `mkdocs.yml` + `docs/` on a push to `main`
+  that changes `docs/`, `mkdocs.yml`, the workflow itself, `pyproject.toml`
+  or `uv.lock`, or when run by hand. Deploy step probes the Pages API and
   skips with a notice until Pages is enabled.
+- **Release** (`.github/workflows/release.yml`) — on a `v*` tag, which only
+  a person can create, refuses a malformed tag or one not on `main`, reruns
+  the quality gate, and publishes the archive, its `.sha256`, an SBOM and
+  signed build provenance.
+- **Mutation score** (`.github/workflows/mutation.yml`) — advisory and run
+  by hand only: how many planted bugs the tests catch
+  ([guide](docs/reference/mutation-testing.md)).
+- **Effectiveness Benchmark** (`.github/workflows/effectiveness-benchmark.yml`)
+  — run by hand only, with the owner's approval for each run
+  ([guide](docs/workflows/effectiveness-benchmark.md)).
 - **Dependabot** (`.github/dependabot.yml`) — weekly updates for the
-  `github-actions` and `pip` ecosystems with labeled PRs.
+  `github-actions` and `uv` ecosystems with labeled PRs.
 
 ### Manual setup that remains
 
@@ -116,7 +152,7 @@ live end-to-end:
 
 ## Agent Plugin
 
-`plugins/boundroom/` is one plugin for Claude Code, Codex and Hermes, specified in [SPEC-002](docs/architecture/agent-plugin.md). It was first released in `v0.2.0`, as `repo-automation@repo-automation`; from `v0.3.0` it is `boundroom@boundroom`, and [SPEC-005](docs/architecture/boundroom-rename.md#moving-an-installed-plugin) says how to move an install. It holds six skills and no supervisor code: status, run-next, run-lanes, evaluate-handoff, sync and settings. Each skill drives the Boundroom copy already synced into the repository you work in, and stops if there isn't one. The run-next skill runs `run_next.py --single-slice`, which runs at most one slice. The run-lanes skill, new after `v0.5.3`, runs `run_lanes.py` once, at the queue's own lane ceiling or a lower one the user gives.
+`plugins/boundroom/` is one plugin for Claude Code, Codex and Hermes, specified in [SPEC-002](docs/architecture/agent-plugin.md). It was first released in `v0.2.0`, as `repo-automation@repo-automation`; from `v0.3.0` it is `boundroom@boundroom`, and [SPEC-005](docs/architecture/boundroom-rename.md#moving-an-installed-plugin) says how to move an install. It holds six skills and no supervisor code: status, run-next, run-lanes, evaluate-handoff, sync and settings. Each skill drives the Boundroom copy already synced into the repository you work in, and stops if there isn't one. The run-next skill runs `run_next.py --single-slice`, which runs at most one slice. The run-lanes skill, added in `v0.6.0`, runs `run_lanes.py` once, at the queue's own lane ceiling or a lower one the user gives.
 
 Install from a release tag, such as `v0.7.2`, not from `main`:
 
