@@ -1166,8 +1166,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             include_blocked=run.args.include_blocked,
         )
         emit(timed(report), run.report_file)
-        run.watch.recorded(run.report_file)  # the supervisor's own write, wherever it is
-        return 0
+        return 0  # a dry run ends the run, so no window or later look will see the report file
 
     # The commit the slice starts from, read before anything is claimed: its own commits are
     # measured from here, for the scope check and the git diff --check replay.

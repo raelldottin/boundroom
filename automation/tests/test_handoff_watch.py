@@ -89,6 +89,20 @@ def test_a_file_no_run_reads_as_a_handoff_is_left_alone(shared, name):
     assert (shared / name).exists() and rejected(shared) == []
 
 
+def test_an_attempt_name_is_any_slice_id_the_supervisor_can_name_a_handoff_by():
+    # make_handoff_filename keeps every character str.isalnum() accepts, so "café" names "<token>-café.json".
+    name = policy.make_handoff_filename("café", "20261101T000000Z")
+    assert handoff_watch.ATTEMPT_NAME.fullmatch(name)
+
+
+def test_an_unusual_attempt_name_is_flagged_whatever_it_holds(shared):
+    watch = HandoffWatch(shared)
+    window = session(watch, shared)
+    (shared / policy.make_handoff_filename("café", "20261101T000000Z")).write_text("not json", encoding="utf-8")
+
+    assert watch.end(window) is not None
+
+
 def test_the_names_that_count_are_the_ones_latest_attempt_reads():
     # policy.HandoffIndex.latest_attempt reads <token>-<slice>.json and its .recovered.json copy.
     assert handoff_watch.ATTEMPT_NAME.fullmatch(FORGED)
@@ -130,6 +144,30 @@ def test_a_hidden_json_holding_a_slice_id_is_flagged(shared):
 
     assert watch.end(window) is not None
     assert rejected(shared) == [f".x.json.rejected-{Path(OWN).stem}"]
+
+
+def test_an_editors_lock_link_whose_target_appears_later_is_flagged_then(shared, tmp_path):
+    # Left alone while it dangles, it is looked at again every time: a process a runner left behind could
+    # write its target, and HandoffIndex would read the link.
+    watch = HandoffWatch(shared)
+    watch.between()
+    window = session(watch, shared)
+    os.symlink("person@host.12345:1700000000", shared / ".#x.json")
+    assert watch.end(window) is None
+
+    (shared / "person@host.12345:1700000000").write_text(handoff_text(), encoding="utf-8")
+
+    assert watch.between() is not None
+    assert not (shared / ".#x.json").is_symlink()
+
+
+def test_a_dangling_link_named_as_a_lock_but_not_shaped_like_one_is_flagged(shared, tmp_path):
+    # An editor's lock points at user@host.pid; a path is a target someone can fill in later.
+    watch = HandoffWatch(shared)
+    window = session(watch, shared)
+    os.symlink(tmp_path / "later.json", shared / ".#x.json")
+
+    assert watch.end(window) is not None
 
 
 def test_an_editors_dangling_lock_link_is_left_alone(shared):
@@ -398,6 +436,52 @@ def test_a_file_found_between_sessions_while_others_run_fails_them_too(shared):
     assert watch.end(running) is not None
 
 
+# --- a directory that can't be listed -----------------------------------------------------------
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists an unreadable directory")
+def test_a_directory_a_runner_made_unlistable_fails_closed_and_keeps_its_baseline(shared):
+    # The reviewer's probe: plant a file, chmod 000 the directory, and let end() see nothing.
+    watch = HandoffWatch(shared)
+    watch.between()
+    window = session(watch, shared)
+    (shared / FORGED).write_text(handoff_text(), encoding="utf-8")
+    mode = stat.S_IMODE(shared.stat().st_mode)
+    shared.chmod(0)
+    try:
+        error = watch.end(window)
+    finally:
+        shared.chmod(mode)
+
+    assert error is not None and "couldn't be listed" in str(error) and str(shared) in str(error)
+    stop = watch.between()
+    assert stop is not None and stop.startswith("stop: ")
+    # The baseline was kept, so only the planted file is new: the earlier handoff is never renamed.
+    assert (shared / EARLIER).exists()
+    assert rejected(shared) == [f"{FORGED}.rejected-between-sessions"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists an unreadable directory")
+def test_a_directory_that_cant_be_listed_at_the_start_stops_the_run(shared):
+    mode = stat.S_IMODE(shared.stat().st_mode)
+    shared.chmod(0)
+    try:
+        watch = HandoffWatch(shared)
+        assert watch.between() is not None
+    finally:
+        shared.chmod(mode)
+
+
+def test_a_directory_that_was_removed_is_no_finding(shared):
+    # A removed directory removes evidence and adds none.
+    watch = HandoffWatch(shared)
+    window = session(watch, shared)
+    (shared / EARLIER).unlink()
+    shared.rmdir()
+
+    assert watch.end(window) is None
+
+
 # --- a file that can't be renamed ---------------------------------------------------------------
 
 
@@ -420,6 +504,10 @@ def test_a_file_that_cant_be_renamed_fails_closed_and_is_never_read(shared):
     assert watch.untrusted() == {FORGED}
     later = session(watch, shared, "20261127T130000Z-c.json", who="slice c")
     assert watch.end(later) is None  # not counted twice
+    # And nothing more starts in the run: every later look before a session says so.
+    for claimed in (False, True):
+        stop = watch.between(claimed=claimed)
+        assert stop is not None and FORGED in stop and "starts nothing more" in stop
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root renames in a read-only directory")

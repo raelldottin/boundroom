@@ -708,3 +708,30 @@ def test_a_tampering_child_sessions_exit_code_is_still_recorded(tmp_path, monkey
     ]
     assert (child["status"], child["status_description"]) == ("ERROR", handoff_watch.TAMPERED)
     assert child["attributes"].get("exit_code") == 0
+
+
+def two_lanes(tmp_path, monkeypatch, *records: dict) -> Repo:
+    isolate_environment(monkeypatch, tmp_path / "state")
+    return make_repo(
+        tmp_path,
+        queue_document(list(records), handoff_timeout_seconds=600, max_lanes=2, integration_validations=["true"]),
+    )
+
+
+def test_a_failure_report_in_the_handoff_directory_isnt_another_lanes_tampering(tmp_path, monkeypatch):
+    # Lane a fails while lane b runs, and its failure report goes to a --report-file in the shared directory.
+    repo = two_lanes(
+        tmp_path,
+        monkeypatch,
+        slice_record("a-slice", 10, allowed_paths=["docs/a/"]),
+        slice_record("b-slice", 20, allowed_paths=["docs/b/"]),
+    )
+    repo.behave({"a-slice": "exit:3", "b-slice": "after:a-slice=failed;done"})
+    outside = tmp_path / "outside-handoffs"
+    outside.mkdir()
+    flags = ["--handoff-dir", str(outside), "--report-file", str(outside / "reports.json")]
+
+    outcome = run_lanes_over(repo, flags, monkeypatch)
+
+    assert repo.statuses() == {"a-slice": "failed", "b-slice": "done"}, outcome.stderr
+    assert not list(outside.glob("*.rejected-*"))

@@ -18,7 +18,8 @@ after a session ended, such as by a process its runner left behind, is found too
 that isn't a directory, that is new or whose contents changed, and that is named as the supervisor
 names an attempt or its ``.recovered.json`` copy (the names ``policy.HandoffIndex.latest_attempt``
 reads), is a symbolic link, or holds a JSON object with a string ``slice_id``. A
-``.DS_Store``, an editor's temporary file or dangling ``.#<name>`` lock link, a ``Makefile`` or a
+``.DS_Store``, an editor's temporary file or dangling ``.#<name>`` lock link to ``user@host.pid``
+(looked at again every time, so a target created later is flagged), a ``Makefile`` or a
 ``package.json`` is left alone. An entry whose inode, size, modification time and change time are
 unchanged is unchanged. When any of them moved, its contents decide, against a hash taken when the
 run first listed the directory: a touch, a hard link or an extended attribute moves the times and
@@ -28,7 +29,10 @@ can't be set back, and is compared.
 **What happens.** Each flagged file is renamed to ``<name>.rejected-<label>``, kept as evidence,
 never deleted, and never read as a handoff, and the session fails with ``handoff_dir_tampered``. A
 file the supervisor can't rename fails the session the same way, names the file for a person to
-remove, and is ignored for the rest of the run (``untrusted``). A failure stops the run.
+remove, and is ignored for the rest of the run (``untrusted``). So does a watched directory that
+can't be listed, such as one a runner made unreadable: its baseline is kept, so when it can be
+listed again only what is new counts. After either, every later look (``between``) stops: the run,
+under ``run_lanes`` too, starts no more sessions. A failure stops the run.
 
 **Who fails.** A file in a session's own directory fails that session only, whoever wrote it: it is
 attributed to the directory's owner. A file in the shared directory fails every session whose window
@@ -43,8 +47,11 @@ carries or keeps, ``.plan-N.json`` copies, and the ``--report-file`` after each 
   person or a tool, is the next run's starting point and isn't flagged.
 - A removed file isn't counted: removing evidence adds none.
 - A symbolic link is judged by itself, not by its target. A link the run first saw is not looked at
-  again when only its target changes, and an editor's dangling lock link is not looked at again
-  if its target is later created.
+  again when only its target changes, unless it is an editor's lock link.
+- With a ``--handoff-dir`` outside the repository, every lane's runner writes its handoff into the
+  shared directory. A runner that writes it under a temporary ``.json`` name and then renames it
+  can be caught mid-write by another lane's session ending: the temporary file is flagged, and every
+  session running then fails.
 - A validation the supervisor replays, or any other command it runs, that writes a ``.json``
   holding a ``slice_id`` into the shared directory is flagged like a runner's write.
 
@@ -71,7 +78,9 @@ from automation.supervisor import policy
 TAMPERED = "handoff_dir_tampered"
 # The names an attempt's handoff is read by (``policy.HandoffIndex.latest_attempt``, ``repeat_failure``): the
 # supervisor's name for it (``policy.make_handoff_filename``), or that name's ``.recovered.json`` copy.
-ATTEMPT_NAME = re.compile(policy.HANDOFF_TOKEN_PATTERN + r"-[A-Za-z0-9_-]+(?:\.recovered)?\.json")
+# ``make_handoff_filename`` keeps every character ``str.isalnum`` accepts, which ``\w`` matches, so
+# ``<token>-café.json`` is an attempt's name too; a ``.plan-N.json`` copy is not.
+ATTEMPT_NAME = re.compile(policy.HANDOFF_TOKEN_PATTERN + r"-[\w-]+(?:\.recovered)?\.json")
 SUFFIX = ".json"
 
 
@@ -128,13 +137,15 @@ def _entry(path: Path, *, digest: bool) -> Optional[Entry]:
     )
 
 
-def listing(directory: Path, *, digests: bool = False) -> dict[str, Entry]:
-    """Every ``.json`` entry of *directory* but its directories; empty when it can't be listed."""
+def listing(directory: Path, *, digests: bool = False) -> Optional[dict[str, Entry]]:
+    """Every ``.json`` entry of *directory* but its directories; empty when it doesn't exist, None when it can't be listed."""
     try:
         # Hidden names too: pathlib's glob("*.json") matches them from Python 3.12, so HandoffIndex reads them.
         names = [entry.name for entry in os.scandir(directory) if entry.name.endswith(SUFFIX)]
+    except FileNotFoundError:
+        return {}  # gone, or not made yet: no evidence in it
     except OSError:
-        return {}
+        return None
     found: dict[str, Entry] = {}
     for name in names:
         entry = _entry(directory / name, digest=digests)
@@ -147,7 +158,7 @@ def readable_as_handoff(path: Path, entry: Entry) -> bool:
     """Whether a later run could read *path* as a handoff: named as an attempt, a link, or holding a ``slice_id``."""
     if entry.link:
         # An editor's lock, such as Emacs's dangling .#<name> link, reads as nothing; any other link is never the supervisor's.
-        return not (path.name.startswith(".#") and not path.exists())
+        return not lock_link(path)
     if ATTEMPT_NAME.fullmatch(path.name):
         return True
     try:
@@ -155,6 +166,19 @@ def readable_as_handoff(path: Path, entry: Entry) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(payload, dict) and isinstance(payload.get("slice_id"), str)
+
+
+def lock_link(path: Path) -> bool:
+    """Whether *path* is an editor's lock: a dangling ``.#<name>`` link to ``user@host.pid``, with no ``/`` in its target.
+
+    It reads as nothing while it dangles. Its target is a name in the same directory, which something
+    could create later, so the watch looks at a lock link again every time, whatever its metadata.
+    """
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return path.name.startswith(".#") and "/" not in target and "@" in target and not path.exists()
 
 
 def _same_file(path: Path, expected: Path) -> bool:
@@ -189,9 +213,10 @@ class Finding:
 
     renamed: list[Path] = field(default_factory=list)
     stuck: list[Path] = field(default_factory=list)
+    unlisted: list[Path] = field(default_factory=list)
 
     def __bool__(self) -> bool:
-        return bool(self.renamed or self.stuck)
+        return bool(self.renamed or self.stuck or self.unlisted)
 
     def describe(self) -> str:
         parts = []
@@ -203,6 +228,12 @@ class Finding:
             parts.append(
                 "These couldn't be renamed, so this run starts nothing more and ignores them; a person must look at and "
                 "remove each before the next run: " + ", ".join(str(path) for path in self.stuck) + "."
+            )
+        if self.unlisted:
+            parts.append(
+                "These handoff directories couldn't be listed, so what was added there can't be told, and this run "
+                "starts nothing more; a person must restore their permissions and look at what is in them before the "
+                "next run: " + ", ".join(str(path) for path in self.unlisted) + "."
             )
         return " ".join(parts)
 
@@ -245,7 +276,10 @@ class HandoffWatch:
 
     def _baseline(self, directory: Path) -> dict[str, Entry]:
         if directory not in self.baselines:
-            self.baselines[directory] = listing(directory, digests=True)
+            found = listing(directory, digests=True)
+            if found is None:
+                self.stuck.add(directory)  # fail closed: a directory the run can't watch stops it
+            self.baselines[directory] = found or {}
         return self.baselines[directory]
 
     def begin(self, *private: Path, expected: Path, who: str) -> Window:
@@ -301,22 +335,29 @@ class HandoffWatch:
         first = self.shared not in self.baselines
         self._baseline(self.shared)
         ended, self.last = self.last, ()
-        if first:
-            return None
-        found = self._look_shared("between-sessions")
-        if not found:
-            return None
-        if self.open:
-            self._record_event(found)
-        sessions = ", ".join((*ended, *(item.who for item in self.open))) or "no session of this run"
-        return (
-            f"stop: files that a later run would read as handoffs appeared in the repository's handoff directory "
-            f"{self.shared} after a runner session ended, and only the supervisor writes there. They may come from a "
-            f"process a runner left behind, or a person or a tool editing the directory; the sessions that ran since "
-            f"the last look: {sessions}. "
-            + ("The session that would have read them didn't start. " if claimed else "Nothing was claimed. ")
-            + found.describe()
-        )
+        found = Finding() if first else self._look_shared("between-sessions")
+        outcome = "The session that would have read them didn't start. " if claimed else "Nothing was claimed. "
+        if found:
+            if self.open:
+                self._record_event(found)
+            sessions = ", ".join((*ended, *(item.who for item in self.open))) or "no session of this run"
+            return (
+                f"stop: files that a later run would read as handoffs appeared in the repository's handoff directory "
+                f"{self.shared} after a runner session ended, and only the supervisor writes there. They may come from a "
+                f"process a runner left behind, or a person or a tool editing the directory; the sessions that ran since "
+                f"the last look: {sessions}. " + outcome + found.describe()
+            )
+        if self.stuck:
+            # Once something couldn't be renamed or listed, this run starts nothing more, under run_lanes too.
+            return (
+                "stop: the handoff watch found earlier in this run what it couldn't rename or list, so this run "
+                "starts nothing more: "
+                + ", ".join(str(path) for path in sorted(self.stuck))
+                + ". "
+                + outcome
+                + "A person must look at and remove or restore each before the next run."
+            )
+        return None
 
     def _record_event(self, found: Finding) -> None:
         event = Event(found, tuple(item.who for item in self.open))
@@ -331,6 +372,12 @@ class HandoffWatch:
     def _look(self, directory: Path, expected: list[Path], label: str, found: Finding) -> None:
         baseline = self._baseline(directory)
         now = listing(directory)
+        if now is None:
+            # Fail closed, and keep the baseline: when the directory can be listed again, only what is new counts.
+            if directory not in self.stuck:
+                self.stuck.add(directory)
+                found.unlisted.append(directory)
+            return
         for name in set(baseline) - set(now):
             del baseline[name]  # removed: no evidence added
         for name in sorted(now):
@@ -338,8 +385,8 @@ class HandoffWatch:
             path = directory / name
             if path in self.stuck:
                 continue
-            if before is not None and before.same_metadata(entry):
-                continue
+            if before is not None and before.same_metadata(entry) and not (entry.link and path.name.startswith(".#")):
+                continue  # a lock link is looked at again: its target may have been created since
             entry = Entry(
                 entry.inode, entry.size, entry.mtime_ns, entry.ctime_ns, entry.link, None if entry.link else _digest(path)
             )

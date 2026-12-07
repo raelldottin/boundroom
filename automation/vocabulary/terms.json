@@ -841,7 +841,7 @@
     {
       "id": "failure-reason/handoff_dir_tampered",
       "prefLabel": "handoff_dir_tampered",
-      "definition": "The runner wrote to a handoff directory beyond its own handoff: a file new or changed beside it, such as another slice's handoff. Each such file is renamed to `<name>.rejected-<handoff>`, kept as evidence and never read as a handoff. Under `run_lanes`, a session that ran at the same time as one that did fails too, since which runner wrote it can't be told.",
+      "definition": "A file a later run would read as a handoff appeared or changed in a handoff directory beside the session's own handoff, such as another slice's handoff, while the session ran: by its runner, by a runner beside it, or, when found before a session starts, by a process a runner left behind, a person or a tool. Each such file is renamed to `<name>.rejected-<handoff>`, kept as evidence and never read as a handoff. Under `run_lanes`, every session that ran at the same time fails too, since which runner wrote it can't be told, and so does a child lane or a parent's revision or manual-proof session that never started because such a file was found before it, or because the run found earlier what it couldn't rename or list.",
       "broader": [
         "failure-reason"
       ],
