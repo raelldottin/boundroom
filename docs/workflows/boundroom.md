@@ -257,6 +257,8 @@ A future repository should consume `boundroom` as a reusable package or template
 
 New repositories must start from examples or templates, not Owlory's live queue, handoffs, proofs, or SecondBrain history.
 
+Automatic updates to new releases are proposed, not implemented: [SPEC-018](https://github.com/raelldottin/boundroom/blob/main/docs/architecture/consumer-auto-update.md) lets a consumer's owner opt in, level by level, through a reviewed change in the consumer. Until then, every sync starts from a person's request.
+
 ## Operator Status
 
 Before a slice, `automation/supervisor/operator_status.py` reports what the supervisor would do next, and from what:
