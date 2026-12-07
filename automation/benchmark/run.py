@@ -215,6 +215,22 @@ def _add_judge_args(parser: argparse.ArgumentParser) -> None:
         default=judge.DEFAULT_JUDGE_TIMEOUT_SECONDS,
         help=f"Seconds per judge session (default: {judge.DEFAULT_JUDGE_TIMEOUT_SECONDS}).",
     )
+    group.add_argument(
+        "--plateau-rounds",
+        type=int,
+        default=judge.DEFAULT_PLATEAU_ROUNDS,
+        help=(
+            "Stop with no_improvement when, over this many rounds, no cell's best test pass fraction rose by "
+            "--plateau-epsilon, or every cell failed the same tests as in the round before. 0 turns it off, "
+            f"as runs before it was added (default: {judge.DEFAULT_PLATEAU_ROUNDS})."
+        ),
+    )
+    group.add_argument(
+        "--plateau-epsilon",
+        type=float,
+        default=judge.DEFAULT_PLATEAU_EPSILON,
+        help=f"Smallest pass-fraction gain that counts as progress, above 0 and at most 1 (default: {judge.DEFAULT_PLATEAU_EPSILON}).",
+    )
 
 
 def lanes_usage_error(args: argparse.Namespace) -> Optional[str]:
@@ -248,6 +264,8 @@ def build_stop_gate(args: argparse.Namespace, env: dict[str, str]) -> Optional[j
         min_repeats=args.min_repeats,
         pass_fraction=args.judge_pass_fraction,
         min_score=args.judge_min_score,
+        plateau_rounds=args.plateau_rounds,
+        plateau_epsilon=args.plateau_epsilon,
     )
 
 

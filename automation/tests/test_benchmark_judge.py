@@ -723,7 +723,8 @@ class StopGateDecisionTests(unittest.TestCase):
         for settings in at_the_ends:
             with self.subTest(**settings):
                 gate = StopGate(judge=judge, **settings)
-                self.assertEqual({**{"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7}, **settings}, gate.settings)
+                defaults = {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7, "plateau_rounds": 2, "plateau_epsilon": 0.01}
+                self.assertEqual({**defaults, **settings}, gate.settings)
 
     def test_a_cell_with_no_test_executions_has_not_passed_the_tests(self) -> None:
         fake = FakeJudge()
@@ -742,7 +743,14 @@ class StopGateDecisionTests(unittest.TestCase):
             _cell(run_dir, "A", 2, "inst", nineteen_of_21)
             cell = self._decide(run_dir, FakeJudge(), lanes=("A",))["cells"][0]
         self.assertEqual(
-            {"lane": "A", "instance_id": "inst", "pass_fraction": 0.9048, "total_tests": 21, "status": "tests_below_threshold"},
+            {
+                "lane": "A",
+                "instance_id": "inst",
+                "pass_fraction": 0.9048,
+                "total_tests": 21,
+                "failing_tests_sha256": judge_module.failing_digest(["t19", "t20"]),
+                "status": "tests_below_threshold",
+            },
             {key: value for key, value in cell.items() if key != "judge_id"},
         )
 
@@ -938,6 +946,309 @@ class StopGateCommandLineTests(unittest.TestCase):
     def test_no_gate_without_the_flag(self) -> None:
         args = run_module.build_parser().parse_args(["lanes", "--run-dir", "out"])
         self.assertIsNone(run_module.build_stop_gate(args, {}))
+
+
+def _eval(passed: int, total: int = 20) -> dict:
+    """ProgramBench's eval with ``passed`` of ``total`` executions passing, the rest failing."""
+    return {"test_results": [{"name": f"t{n}", "status": "passed" if n < passed else "failed"} for n in range(total)]}
+
+
+def _measure(pass_fraction: Optional[float], failing: Optional[list[str]] = None) -> judge_module.CellMeasure:
+    digest = None if failing is None else judge_module.failing_digest(failing)
+    return judge_module.CellMeasure(pass_fraction, digest)
+
+
+CELL_A = ("A", "inst")
+CELL_B = ("B", "inst")
+
+
+def _history(*series: dict) -> list[dict]:
+    """Rounds of measures from each cell's series: ``{CELL_A: [0.5, 0.5]}`` is two rounds of A."""
+    length = {len(values) for values in series[0].values()}.pop()
+    return [{cell: values[index] for cell, values in series[0].items()} for index in range(length)]
+
+
+class PlateauRuleTests(unittest.TestCase):
+    """The pure rule: no cell's best score improved by epsilon over k rounds, or no failing set changed."""
+
+    def _plateaued(self, by_cell: dict, rounds: int = 2, epsilon: float = 0.01) -> bool:
+        history = _history(
+            {
+                cell: [value if isinstance(value, tuple) else _measure(value) for value in values]
+                for cell, values in by_cell.items()
+            }
+        )
+        return judge_module.plateaued(history, rounds, epsilon)
+
+    def test_three_flat_rounds_are_a_plateau(self) -> None:
+        self.assertTrue(self._plateaued({CELL_A: [0.5, 0.5, 0.5], CELL_B: [0.8, 0.8, 0.8]}))
+
+    def test_an_improving_series_is_not(self) -> None:
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.6, 0.7], CELL_B: [0.5, 0.6, 0.7]}))
+
+    def test_one_cell_improving_is_enough_to_go_on(self) -> None:
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.5, 0.5], CELL_B: [0.5, 0.5, 0.9]}))
+
+    def test_an_improvement_anywhere_in_the_last_k_rounds_counts(self) -> None:
+        # k=2: round 2's gain over round 1 is still inside the window at round 3.
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.6, 0.6]}, rounds=2))
+        self.assertTrue(self._plateaued({CELL_A: [0.5, 0.6, 0.6]}, rounds=1))
+        # The best of the window, not its last round: a gain that a worse round follows still counts.
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.7, 0.5]}, rounds=2))
+
+    def test_an_improvement_smaller_than_epsilon_is_a_plateau(self) -> None:
+        self.assertTrue(self._plateaued({CELL_A: [0.5, 0.505, 0.5099]}, epsilon=0.01))
+
+    def test_an_improvement_of_exactly_epsilon_is_not(self) -> None:
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.5, 0.51]}, epsilon=0.01))
+        # 0.57 - 0.56 is 0.00999... in floating point; the records' four places say 0.01.
+        self.assertFalse(self._plateaued({CELL_A: [0.56, 0.56, 0.57]}, epsilon=0.01))
+        self.assertTrue(self._plateaued({CELL_A: [0.5, 0.5, 0.51]}, epsilon=0.02))
+
+    def test_a_worse_round_is_not_an_improvement(self) -> None:
+        self.assertTrue(self._plateaued({CELL_A: [0.6, 0.4, 0.5]}))
+
+    def test_the_best_round_counts_not_the_last(self) -> None:
+        # A lucky round 1 that later rounds never match is not progress.
+        self.assertTrue(self._plateaued({CELL_A: [0.9, 0.5, 0.85]}))
+        # Beating the earlier best by epsilon is.
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.2, 0.6]}))
+
+    def test_fewer_than_k_plus_one_rounds_are_never_a_plateau(self) -> None:
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.5]}, rounds=2))
+        self.assertFalse(self._plateaued({CELL_A: [0.5]}, rounds=1))
+        self.assertTrue(self._plateaued({CELL_A: [0.5, 0.5]}, rounds=1))
+
+    def test_identical_failing_sets_are_a_plateau_though_the_score_rose_earlier(self) -> None:
+        # Round 2 gained 0.3 over round 1, inside the window, so only the failing sets stop it.
+        by_cell = {
+            CELL_A: [_measure(0.2, ["t1", "t2"]), _measure(0.5, ["t2"]), _measure(0.5, ["t2"])],
+            CELL_B: [_measure(0.2, ["t3", "t4"]), _measure(0.9, []), _measure(0.9, [])],
+        }
+        self.assertTrue(self._plateaued(by_cell))
+
+    def test_the_failing_set_is_compared_as_a_set(self) -> None:
+        by_cell = {CELL_A: [_measure(0.2, ["x"]), _measure(0.5, ["t1", "t2"]), _measure(0.5, ["t2", "t1"])]}
+        self.assertTrue(self._plateaued(by_cell))
+
+    def test_one_cell_whose_failing_set_changed_is_not_a_plateau(self) -> None:
+        by_cell = {
+            CELL_A: [_measure(0.2, ["t1", "t2"]), _measure(0.5, ["t2"]), _measure(0.5, ["t2"])],
+            CELL_B: [_measure(0.2, ["t3", "t4"]), _measure(0.5, ["t3"]), _measure(0.5, ["t4"])],
+        }
+        self.assertFalse(self._plateaued(by_cell))
+
+    def test_a_cell_without_a_score_this_round_is_never_a_plateau(self) -> None:
+        # A provider failure or a missing eval is not evidence that nothing improved.
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.5, 0.5], CELL_B: [0.5, 0.5, None]}))
+        failing = {CELL_A: [_measure(0.5, ["t"]), _measure(0.5, ["t"]), _measure(None)]}
+        self.assertFalse(self._plateaued(failing))
+
+    def test_a_cell_with_no_score_before_the_window_is_never_a_plateau(self) -> None:
+        self.assertFalse(self._plateaued({CELL_A: [None, 0.5, 0.5]}, rounds=2))
+
+    def test_a_cell_with_no_score_in_any_round_of_the_window_is_never_a_plateau(self) -> None:
+        # Nothing says the unscored round didn't improve.
+        self.assertFalse(self._plateaued({CELL_A: [0.5, None, 0.5]}, rounds=2))
+        self.assertFalse(self._plateaued({CELL_A: [0.5, 0.5, None, 0.5]}, rounds=2))
+        self.assertTrue(self._plateaued({CELL_A: [0.5, None, 0.5, 0.5]}, rounds=2))
+
+    def test_a_cell_missing_from_the_round_before_has_no_unchanged_failing_set(self) -> None:
+        history = [
+            {CELL_A: _measure(0.1, ["t"])},
+            {CELL_A: _measure(0.5, ["t"])},
+            {CELL_A: _measure(0.5, ["t"]), CELL_B: _measure(0.5, ["t"])},
+        ]
+        self.assertFalse(judge_module.plateaued(history, 2, 0.01))
+
+    def test_a_round_with_no_measured_cell_is_never_a_plateau(self) -> None:
+        self.assertFalse(judge_module.plateaued([{}, {}, {}], 2, 0.01))
+
+    def test_measures_come_from_the_round_record_without_skipped_cells(self) -> None:
+        record = {
+            "cells": [
+                {
+                    "lane": "A",
+                    "instance_id": "i",
+                    "status": "tests_below_threshold",
+                    "pass_fraction": 0.5,
+                    "failing_tests_sha256": "d",
+                },
+                {"lane": "B", "instance_id": "i", "status": "no_eval"},
+                {"lane": "E", "instance_id": "i", "status": "skipped"},
+            ]
+        }
+        self.assertEqual(
+            {("A", "i"): judge_module.CellMeasure(0.5, "d"), ("B", "i"): judge_module.CellMeasure(None, None)},
+            judge_module.round_measures(record),
+        )
+        for unreadable in (None, [], {"cells": "x"}, {"cells": [1]}):
+            with self.subTest(record=unreadable):
+                self.assertEqual({}, judge_module.round_measures(unreadable))
+
+    def test_the_failing_digest_ignores_order_and_repeats(self) -> None:
+        self.assertEqual(judge_module.failing_digest(["b", "a"]), judge_module.failing_digest(["a", "b", "a"]))
+        self.assertNotEqual(judge_module.failing_digest(["a"]), judge_module.failing_digest(["a", "b"]))
+        self.assertNotEqual(judge_module.failing_digest(["a\nb"]), judge_module.failing_digest(["a", "b"]))
+
+
+class StopGatePlateauTests(unittest.TestCase):
+    """The plateau stop inside the gate: on by default, off at plateau_rounds=0."""
+
+    def _rounds(
+        self, run_dir: Path, evals: list[dict], fake: FakeJudge, ceiling: int = 5, lanes=("A", "B"), **gate
+    ) -> list[dict]:
+        stop_gate = StopGate(judge=Judge(REPO_ROOT, runner=fake), **gate)
+        records = []
+        for repeat, eval_data in enumerate(evals, start=1):
+            for lane in lanes:
+                _cell(run_dir, lane, repeat, "inst", eval_data)
+            cells = [lanes_module.Cell(lane, repeat, "inst") for lane in lanes]
+            records.append(stop_gate.decide(run_dir, repeat, cells, ceiling=ceiling))
+        return records
+
+    def _decisions(self, records: list[dict]) -> list[tuple[str, str]]:
+        return [(record["decision"], record["reason"]) for record in records]
+
+    def test_by_default_three_flat_rounds_stop_with_no_improvement(self) -> None:
+        fake = FakeJudge()
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._rounds(Path(tmp), [FAILING_EVAL] * 3, fake)
+        self.assertEqual(
+            [("continue", "below_min_repeats"), ("continue", "tests_not_passed"), ("stop", "no_improvement")],
+            self._decisions(records),
+        )
+        self.assertEqual([], fake.calls)
+        self.assertEqual(
+            {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7, "plateau_rounds": 2, "plateau_epsilon": 0.01},
+            records[-1]["settings"],
+        )
+        self.assertEqual(
+            {judge_module.failing_digest([f"t{n}" for n in range(1, 20)])},
+            {cell["failing_tests_sha256"] for cell in records[-1]["cells"]},
+        )
+
+    def test_turned_off_the_same_rounds_decide_as_before(self) -> None:
+        fake = FakeJudge()
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._rounds(Path(tmp), [FAILING_EVAL] * 4, fake, plateau_rounds=0)
+        self.assertEqual(
+            [("continue", "below_min_repeats")] + [("continue", "tests_not_passed")] * 3,
+            self._decisions(records),
+        )
+        self.assertEqual({"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7}, records[-1]["settings"])
+        self.assertEqual(
+            {"lane", "instance_id", "judge_id", "pass_fraction", "total_tests", "status"},
+            {key for cell in records[-1]["cells"] for key in cell},
+        )
+
+    def test_an_improving_series_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._rounds(Path(tmp), [_eval(10), _eval(12), _eval(14), _eval(16)], FakeJudge())
+        self.assertEqual("tests_not_passed", records[-1]["reason"])
+        self.assertEqual({"continue"}, {record["decision"] for record in records})
+
+    def test_the_minimum_is_the_larger_of_min_repeats_and_k_plus_one(self) -> None:
+        cases = [
+            # (min_repeats, plateau_rounds, the round that stops)
+            (2, 2, 3),
+            (4, 2, 4),
+            (1, 1, 2),
+            (2, 3, 4),
+        ]
+        for min_repeats, plateau_rounds, stops_at in cases:
+            with self.subTest(min_repeats=min_repeats, plateau_rounds=plateau_rounds), tempfile.TemporaryDirectory() as tmp:
+                records = self._rounds(
+                    Path(tmp),
+                    [FAILING_EVAL] * stops_at,
+                    FakeJudge(),
+                    ceiling=9,
+                    min_repeats=min_repeats,
+                    plateau_rounds=plateau_rounds,
+                )
+                self.assertEqual(["continue"] * (stops_at - 1) + ["stop"], [record["decision"] for record in records])
+                self.assertEqual("no_improvement", records[-1]["reason"])
+
+    def test_the_ceiling_is_still_the_reason_at_the_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._rounds(Path(tmp), [FAILING_EVAL] * 3, FakeJudge(), ceiling=3)
+        self.assertEqual(("stop", "ceiling"), (records[-1]["decision"], records[-1]["reason"]))
+
+    def test_the_plateau_never_stands_in_for_the_judge(self) -> None:
+        # Tests saturated in every cell: whether to go on is the judge's call, not the plateau's.
+        fake = FakeJudge(verdict={"score": 3, "good_enough": False})
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._rounds(Path(tmp), [PASSING_EVAL] * 3, fake)
+        self.assertEqual(("continue", "judge_not_passed"), (records[-1]["decision"], records[-1]["reason"]))
+        self.assertEqual(2, len(fake.calls))  # rounds 2 and 3, one each before the first "no"
+
+    def test_a_missing_earlier_round_record_is_not_a_plateau(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            gate = StopGate(judge=Judge(REPO_ROOT, runner=FakeJudge()))
+            for repeat in (1, 2, 3):
+                for lane in ("A", "B"):
+                    _cell(run_dir, lane, repeat, "inst", FAILING_EVAL)
+            # Round 2 was never decided, so nothing says what it scored.
+            gate.decide(run_dir, 1, [lanes_module.Cell(lane, 1, "inst") for lane in ("A", "B")], ceiling=5)
+            record = gate.decide(run_dir, 3, [lanes_module.Cell(lane, 3, "inst") for lane in ("A", "B")], ceiling=5)
+        self.assertEqual(("continue", "tests_not_passed"), (record["decision"], record["reason"]))
+
+    def test_plateau_settings_out_of_range_are_refused(self) -> None:
+        judge = Judge(REPO_ROOT, runner=FakeJudge())
+        cases: tuple[tuple[dict[str, Any], str], ...] = (
+            ({"plateau_rounds": -1}, "plateau_rounds must be 0 \\(off\\) or more, got -1"),
+            ({"plateau_epsilon": 0.0}, "plateau_epsilon must be above 0 and at most 1, got 0.0"),
+            ({"plateau_epsilon": -0.5}, "plateau_epsilon must be above 0 and at most 1, got -0.5"),
+            ({"plateau_epsilon": 1.01}, "plateau_epsilon must be above 0 and at most 1, got 1.01"),
+        )
+        for settings, message in cases:
+            with self.subTest(**settings), self.assertRaisesRegex(ValueError, message):
+                StopGate(judge=judge, **settings)
+
+    def test_plateau_settings_at_the_ends_of_their_ranges_are_allowed(self) -> None:
+        judge = Judge(REPO_ROOT, runner=FakeJudge())
+        self.assertNotIn("plateau_rounds", StopGate(judge=judge, plateau_rounds=0).settings)
+        self.assertEqual(1, StopGate(judge=judge, plateau_rounds=1).settings["plateau_rounds"])
+        self.assertEqual(1.0, StopGate(judge=judge, plateau_epsilon=1.0).settings["plateau_epsilon"])
+
+
+class PlateauExperimentTests(unittest.TestCase):
+    def _run(self, run_dir: Path, repeats: int, **gate) -> dict:
+        comparison = lanes_module.run_experiment(
+            run_dir=run_dir,
+            instances=["inst-a"],
+            adapter_factory=_factory,
+            repo_root=REPO_ROOT,
+            lanes=["A", "B"],
+            repeats=repeats,
+            eval_runner=RecordedEvalRunner(lambda _instance_id: FAILING_EVAL),
+            stop_gate=StopGate(judge=Judge(REPO_ROOT, runner=FakeJudge()), **gate),
+        )
+        assert comparison is not None
+        return comparison
+
+    def test_every_lane_stops_together_at_the_plateau(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            comparison = self._run(run_dir, repeats=6)
+            for lane in ("A", "B"):
+                self.assertTrue((run_dir / lane / "r3" / "inst-a" / "inst-a.eval.json").is_file())
+                self.assertFalse((run_dir / lane / "r4").exists())
+            markdown = lanes_module.render_comparison_markdown(comparison)
+        gate = comparison["stop_gate"]
+        self.assertEqual((3, 6, "no_improvement"), (gate["repeats_run"], gate["ceiling"], gate["stopped_by"]))
+        self.assertEqual([3, 3], [lane["attempts"] for lane in comparison["lanes"]])
+        self.assertIn("Ran 3 of at most 6 repeats; stopped by no_improvement", markdown)
+        self.assertIn("by at least 1.0% of the tests over the last 2 rounds", markdown)
+
+    def test_turned_off_the_run_goes_to_the_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            comparison = self._run(Path(tmp), repeats=4, plateau_rounds=0)
+            markdown = lanes_module.render_comparison_markdown(comparison)
+        self.assertEqual((4, "ceiling"), (comparison["stop_gate"]["repeats_run"], comparison["stop_gate"]["stopped_by"]))
+        self.assertNotIn("no_improvement", markdown)
+        self.assertNotIn("over the last", markdown)
 
 
 if __name__ == "__main__":

@@ -163,6 +163,8 @@ class ParserDefaultsTests(unittest.TestCase):
             "judge_min_score": 7,
             "judge_timeout": 600,
             "judge_agent_cmd": None,
+            "plateau_rounds": 2,
+            "plateau_epsilon": 0.01,
             "instances": None,
             "all": False,
         }
@@ -234,12 +236,23 @@ class BuildStopGateTests(unittest.TestCase):
 
     def test_gate_settings_come_from_the_flags(self) -> None:
         cases = [
-            ("defaults", [], {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7}),
+            (
+                "defaults",
+                [],
+                {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7, "plateau_rounds": 2, "plateau_epsilon": 0.01},
+            ),
             (
                 "flags",
                 ["--min-repeats", "3", "--judge-pass-fraction", "0.5", "--judge-min-score", "4"],
-                {"min_repeats": 3, "pass_fraction": 0.5, "min_score": 4},
+                {"min_repeats": 3, "pass_fraction": 0.5, "min_score": 4, "plateau_rounds": 2, "plateau_epsilon": 0.01},
             ),
+            (
+                "plateau flags",
+                ["--plateau-rounds", "1", "--plateau-epsilon", "0.05"],
+                {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7, "plateau_rounds": 1, "plateau_epsilon": 0.05},
+            ),
+            # Off: the settings an earlier experiment recorded, exactly.
+            ("plateau off", ["--plateau-rounds", "0"], {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7}),
         ]
         for name, flags, expected in cases:
             with self.subTest(name):
@@ -529,7 +542,10 @@ class MainLanesCompareTests(MainCase):
         )  # fmt: skip
         self.assert_lanes_output(result, run_dir)
         gate = self.comparison(run_dir)["stop_gate"]
-        self.assertEqual({"min_repeats": 2, "pass_fraction": 0.5, "min_score": 4}, gate["settings"])
+        self.assertEqual(
+            {"min_repeats": 2, "pass_fraction": 0.5, "min_score": 4, "plateau_rounds": 2, "plateau_epsilon": 0.01},
+            gate["settings"],
+        )
         self.assertTrue((run_dir / "judge" / "r1").is_dir())
         self.assertTrue((run_dir / "judge" / "r2").is_dir())
 
@@ -559,6 +575,16 @@ class MainUsageErrorTests(MainCase):
                 "pass fraction 1.5",
                 ["--judge", "--eval", "--repeats", "2", "--judge-pass-fraction", "1.5"],
                 "pass_fraction must be between 0 and 1, got 1.5",
+            ),
+            (
+                "plateau rounds -1",
+                ["--judge", "--eval", "--repeats", "2", "--plateau-rounds", "-1"],
+                "plateau_rounds must be 0 (off) or more, got -1",
+            ),
+            (
+                "plateau epsilon 0",
+                ["--judge", "--eval", "--repeats", "2", "--plateau-epsilon", "0"],
+                "plateau_epsilon must be above 0 and at most 1, got 0.0",
             ),
         ]
         for name, flags, message in cases:
