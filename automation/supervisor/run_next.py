@@ -1592,6 +1592,7 @@ def render_prompt(repo_root: Path, slice_record: dict, context_bundle: dict, han
         "__SLICE_BRIEF__": format_slice_brief(slice_brief(slice_record)),
         "__POLICY_SENTENCE__": context_bundle["policy_sentence"],
         "__ADJACENT_SLICE_CANDIDATES__": format_adjacent_slices(context_bundle["queue"]["adjacent_queued_slices"]),
+        "__PREVIOUS_ATTEMPT__": format_previous_attempt(context_bundle.get("previous_attempt_summary")),
         "__PREVIOUS_HANDOFF_SUMMARY__": context_bundle["previous_handoff_summary"],
         "__QUEUE_METADATA_JSON__": json.dumps(context_bundle["queue"], indent=2, ensure_ascii=False),
         "__EXECUTION_CONSTRAINTS__": format_plain_list(context_bundle["execution_constraints"]),
@@ -1607,10 +1608,26 @@ def render_prompt(repo_root: Path, slice_record: dict, context_bundle: dict, han
     if not replacements["__SLICE_BRIEF__"]:
         # Its own line, so a slice without a brief gets the prompt it got before the placeholder existed.
         rendered_slice_prompt = rendered_slice_prompt.replace("__SLICE_BRIEF__\n", "")
+    if not replacements["__PREVIOUS_ATTEMPT__"]:
+        # Likewise for a slice never run before: the prompt it got before the placeholder existed.
+        rendered_slice_prompt = rendered_slice_prompt.replace("__PREVIOUS_ATTEMPT__\n", "")
     for token, value in replacements.items():
         rendered_slice_prompt = rendered_slice_prompt.replace(token, value)
     sections = [base_prompt.strip(), rules, rendered_slice_prompt.strip()]
     return "\n\n".join(section for section in sections if section) + "\n"
+
+
+PREVIOUS_ATTEMPT_HEADING = (
+    "This slice was run before and is queued again. Its last attempt, below, says how that run ended; "
+    "work out why before you start, and don't repeat what failed:"
+)
+
+
+def format_previous_attempt(summary: Optional[str]) -> str:
+    """The prompt's section for the slice's own last attempt, ending in a blank line; "" for a slice never run before."""
+    if not summary:
+        return ""
+    return f"{PREVIOUS_ATTEMPT_HEADING}\n\n{summary}\n"
 
 
 def format_value_list(values: list[str], empty_message: str = "- none") -> str:

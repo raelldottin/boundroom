@@ -260,7 +260,7 @@ def test_the_previous_handoff_summary_lists_every_field_present():
         "summary": "Did it.",
         "files_touched": ["a.py", "b.py"],
         "validations_passed": ["make a", "make b"],
-        "validations_failed": [],
+        "validations_failed": ["make c"],
         "proof_level": "unit",
         "missing_proof_levels": ["ui", "device"],
         "contract_status_changes": [{"contract": "C1", "before": "x", "after": "y", "proof": ["p1", "p2"]}, {}],
@@ -277,6 +277,7 @@ def test_the_previous_handoff_summary_lists_every_field_present():
         "- Did it.\n"
         "- Files touched: `a.py`, `b.py`\n"
         "- Validations passed: `make a`, `make b`\n"
+        "- Validations failed: `make c`\n"
         "- Proof level: `unit`\n"
         "- Missing proof levels: `ui`, `device`\n"
         "- Contract status changes: C1: x -> y (`p1`, `p2`); unknown contract: unknown -> unknown (`no proof listed`)\n"
@@ -294,7 +295,7 @@ def test_the_previous_handoff_summary_leaves_out_empty_fields():
         "summary": "Nothing.",
         "files_touched": [],
         "validations_passed": [],
-        "validations_failed": ["make a"],
+        "validations_failed": [],
         "proof_level": "",
         "missing_proof_levels": [],
         "contract_status_changes": [],
@@ -308,6 +309,20 @@ def test_the_previous_handoff_summary_leaves_out_empty_fields():
 
     assert bc.render_previous_handoff_summary(handoff) == "- Previous slice `P` ended with `blocked`.\n- Nothing."
     assert bc.render_previous_handoff_summary(None) == "No previous handoff is available for this slice."
+
+
+def test_the_previous_handoff_summary_names_the_validations_that_failed():
+    # A runner that inherits a predecessor's failure needs to see which commands failed, not only which passed.
+    handoff = bc.compact_handoff(legacy_handoff("P", status="failed", validations_failed=["make a", "make b"]))
+
+    assert bc.render_previous_handoff_summary(handoff) == (
+        "- Previous slice `P` ended with `failed`.\n"
+        "- Finished P.\n"
+        "- Validations failed: `make a`, `make b`\n"
+        "- Proof level: `legacy-unknown`\n"
+        "- Repo clean status: `legacy-unknown`\n"
+        "- Git mirror status: `legacy-unknown`"
+    )
 
 
 # --- documents ------------------------------------------------------------------------------------

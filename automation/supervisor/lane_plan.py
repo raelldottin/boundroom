@@ -370,13 +370,17 @@ def child_queue(queue_policy: Mapping[str, Any], record: Mapping[str, Any], time
     }
 
 
+# The parent bundle's sections a child does not get at all.
+CHILD_BUNDLE_DROPPED_KEYS = frozenset({"memory", "previous_attempt", "previous_attempt_summary"})
+
+
 def child_bundle(parent_bundle: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     """A child's context bundle: the parent's documents and queue, with the child's own slice, constraints and template.
 
-    It names no adjacent slice and no previous handoff: a child neither picks the next slice nor
-    continues another's work.
+    It names no adjacent slice, no previous handoff and no previous attempt: a child neither picks the
+    next slice nor continues another's work, the parent's last attempt included.
     """
-    bundle = {key: value for key, value in parent_bundle.items() if key != "memory"}
+    bundle = {key: value for key, value in parent_bundle.items() if key not in CHILD_BUNDLE_DROPPED_KEYS}
     return bundle | {
         "slice": build_context.summarize_slice(record),
         "queue": {**parent_bundle["queue"], "adjacent_queued_slices": []},

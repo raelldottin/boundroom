@@ -73,8 +73,14 @@ def build_context_bundle(
     if slice_record is None:
         raise KeyError(f"Unknown slice_id: {slice_id}")
 
-    previous_handoff = find_previous_handoff(queue_data=queue_data, slice_record=slice_record, handoff_dir=handoff_dir)
+    # One read of the handoff directory serves both lookups.
+    handoffs = policy.HandoffIndex(handoff_dir)
+    previous_handoff = find_previous_handoff(
+        queue_data=queue_data, slice_record=slice_record, handoff_dir=handoff_dir, handoffs=handoffs
+    )
     compact_previous_handoff = compact_handoff(previous_handoff)
+    # The slice's own latest handoff: how its last attempt ended, when it has been run before.
+    compact_previous_attempt = compact_handoff(handoffs.latest(slice_record["slice_id"]))
 
     document_specs = resolve_document_specs(slice_record=slice_record, repo_root=repo_root)
     documents = load_documents(repo_root, document_specs, max_doc_chars=max_doc_chars)
@@ -92,6 +98,8 @@ def build_context_bundle(
         "validation_ownership": summarize_validation_ownership(slice_record),
         "previous_handoff": compact_previous_handoff,
         "previous_handoff_summary": render_previous_handoff_summary(compact_previous_handoff),
+        # A slice never run before gets no key at all, so its bundle is exactly what it was before.
+        **previous_attempt_section(compact_previous_attempt),
         "execution_constraints": build_execution_constraints(slice_record),
         "handoff_template": build_handoff_template(slice_record),
         "documents": documents,
@@ -257,12 +265,32 @@ def render_previous_handoff_summary(handoff: Optional[dict[str, Any]]) -> str:
     if handoff is None:
         return "No previous handoff is available for this slice."
 
-    parts = [f"Previous slice `{handoff['slice_id']}` ended with `{handoff['status']}`.", handoff["summary"]]
+    return render_handoff_lines(f"Previous slice `{handoff['slice_id']}` ended with `{handoff['status']}`.", handoff)
+
+
+def previous_attempt_section(attempt: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """The bundle's section for the slice's own last attempt: nothing for a slice never run before."""
+    if attempt is None:
+        return {}
+    return {"previous_attempt": attempt, "previous_attempt_summary": render_previous_attempt_summary(attempt)}
+
+
+def render_previous_attempt_summary(attempt: dict[str, Any]) -> str:
+    return render_handoff_lines(
+        f"This slice's last attempt ended with `{attempt['status']}` at `{attempt['timestamp']}`.", attempt
+    )
+
+
+def render_handoff_lines(headline: str, handoff: dict[str, Any]) -> str:
+    """*headline*, then each non-empty field of the compact *handoff*, one bullet each."""
+    parts = [headline, handoff["summary"]]
 
     if handoff["files_touched"]:
         parts.append("Files touched: " + ", ".join(f"`{path}`" for path in handoff["files_touched"]))
     if handoff["validations_passed"]:
         parts.append("Validations passed: " + ", ".join(f"`{command}`" for command in handoff["validations_passed"]))
+    if handoff["validations_failed"]:
+        parts.append("Validations failed: " + ", ".join(f"`{command}`" for command in handoff["validations_failed"]))
     if handoff["proof_level"]:
         parts.append(f"Proof level: `{handoff['proof_level']}`")
     if handoff["missing_proof_levels"]:
@@ -296,10 +324,18 @@ def render_contract_status_change(change: dict[str, Any]) -> str:
 
 
 def find_previous_handoff(
-    queue_data: dict[str, Any], slice_record: dict[str, Any], handoff_dir: Path
+    queue_data: dict[str, Any],
+    slice_record: dict[str, Any],
+    handoff_dir: Path,
+    handoffs: Optional[policy.HandoffIndex] = None,
 ) -> Optional[dict[str, Any]]:
+    """The latest handoff of the slice's dependencies, else of the nearest earlier slice; never the slice's own.
+
+    A caller that already built *handoffs* from *handoff_dir* passes it, so the directory is read once.
+    """
     # One read of the directory serves every slice tried below.
-    handoffs = policy.HandoffIndex(handoff_dir)
+    if handoffs is None:
+        handoffs = policy.HandoffIndex(handoff_dir)
     dependency_ids = list(reversed(slice_record["depends_on"]))
     for dependency_id in dependency_ids:
         handoff = handoffs.latest(dependency_id)
