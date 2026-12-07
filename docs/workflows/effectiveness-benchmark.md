@@ -790,13 +790,16 @@ sessions each. Start with a few instances before spending money on the full matr
 
 `--judge` makes `--repeats` a ceiling instead of a count. After each round of repeats, the
 stop gate checks every cell of that round, and stops the whole experiment once all of them
-pass:
+pass. By default it also stops on a [plateau](#stopping-when-repeating-stops-helping-plateau):
+when a cell is still below the test threshold and either no cell's best test score has risen
+by `--plateau-epsilon` in the last rounds, or every cell has failed the same tests round
+after round. `--plateau-rounds 0` turns the plateau off. A cell passes when both of these
+hold:
 
-1. **ProgramBench's tests** must reach `--judge-pass-fraction` (default 0.95, the
+1. **ProgramBench's tests** reach `--judge-pass-fraction` (default 0.95, the
    near-resolved threshold). They are the objective score, so the gate needs `--eval`.
-2. **An LLM judge** then reads the submitted source and scores it from 0 to 10, with
-   `good_enough` true or false. The cell passes at `--judge-min-score` (default 7) and
-   above.
+2. **An LLM judge**, which reads the submitted source only after the tests pass, scores it
+   at `--judge-min-score` (default 7) or above, out of 10, with `good_enough` true.
 
 ```shell
 # At most 5 rounds, at least 2, stopping at the first round where every lane is good enough:
@@ -844,9 +847,64 @@ uv run python -m automation.benchmark lanes --run-dir out --eval --judge \
 - **It needs Python 3.11.4 or later,** for `tarfile`'s `data` filter; an older Python is
   refused before anything runs.
 
+#### Stopping when repeating stops helping (plateau)
+
+A run whose code stays below the test threshold would otherwise repeat to the ceiling, and
+every extra round is a full round of sessions, an eval and no better code. So the gate also
+stops, with the reason `no_improvement`, on a plateau. It is on by default, by the owner's
+decision of 2026-12-06.
+
+The plateau check runs only in a round that would otherwise go on because a cell is below
+`--judge-pass-fraction` (`tests_not_passed`). A round where every cell passed the tests goes
+to the judge exactly as before: the tests can't show progress there, so whether to repeat is
+the judge's call. Take `k` = `--plateau-rounds` (default 2) and `ε` = `--plateau-epsilon`
+(default 0.01). The cells are the lane and instance pairs of the round being decided, with
+skipped cells left out. The round stops the run when condition 1 holds for **every** cell,
+or when condition 2 holds for **every** cell. One cell that meets only condition 1 and
+another that meets only condition 2 don't stop it.
+
+1. **No score gain.** The cell was scored in each of the last `k` rounds and at least once
+   before them. Its best `pass_fraction` in those `k` rounds is less than `ε` above its best
+   before them. A gain of exactly `ε` counts as progress, and so does a gain in any of the
+   `k` rounds, even if a worse round followed it.
+2. **The same failures.** The cell failed exactly the same set of tests in each of the last
+   `k + 1` rounds, and those rounds all have the same cells. Its score can still move, for
+   example when ProgramBench runs more executions of tests that already pass.
+
+An eval with no `test_results`, such as one that carries only an `error_code` like
+`copy_executable_failed` because no executable was built, is a measured score of 0.0 with no
+failing tests. So rounds that keep ending that way meet both conditions, and the run stops
+with `no_improvement`.
+
+Neither applies before round `max(--min-repeats, k + 1)`, the first round with `k` rounds
+before it to compare against. A cell that has no score in a round of the window (a provider
+failure or a missing eval, say), or none before it, never counts as flat. The ceiling still
+wins in the last round, and all lanes still stop together.
+
+The defaults are deliberately conservative. Two rounds is the least that shows a trend, not
+one unlucky round, for both conditions. One percentage point is less than one test of a suite under a hundred
+executions, so one more passing test still counts as progress. Every cell must be flat, so one
+lane that is still improving keeps the whole run going.
+
+```shell
+# The plateau off: rounds and records exactly as before it existed.
+uv run python -m automation.benchmark lanes --run-dir out --eval --judge \
+  --repeats 5 --plateau-rounds 0
+```
+
+`--plateau-rounds 0` turns it off: the gate then decides as before, and its round records
+have the same settings and cell fields as before, so an earlier experiment's settings can be
+reproduced. `--plateau-epsilon` isn't checked when the plateau is off. When the plateau's
+first round is the `--repeats` ceiling or later, it can't end the run early. `lanes` then
+prints a warning and runs anyway, with the plateau recorded as on. With it on, each round record's `settings` also holds `plateau_rounds` and
+`plateau_epsilon`, and each scored cell holds `failing_tests_sha256`, a fingerprint of its
+failing test names. The next round compares fingerprints, not the names. A run's round count
+with the plateau on is not comparable with one from a run before it was added: name the
+setting when comparing them.
+
 Each round's decision is in `out/judge/r<round>/stop-gate.json`, with every cell's status
 and verdict. `lane-comparison.md` adds a **Stop gate** section with the rounds run and why
-the run stopped: `quality_reached`, or `ceiling`. Within a round, the cells are judged from
+the run stopped: `quality_reached`, `no_improvement` or `ceiling`. Within a round, the cells are judged from
 the lowest test score up, and judging stops at the first that doesn't pass. To re-read a
 gated run with `compare`, pass the `repeats_run` from `lane-comparison.json`, or the ceiling,
 as `--repeats`: `compare` rebuilds the stop-gate section from the round records, up to the

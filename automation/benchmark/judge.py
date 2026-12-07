@@ -7,7 +7,12 @@ repeats, once ``min_repeats`` rounds have run, the gate checks every cell of tha
 2. only then does an LLM judge read the submitted source and decide whether repeating is
    unlikely to produce materially better code.
 
-The experiment stops when every cell of the round passes both, or at the ceiling. All lanes
+The experiment stops when every cell of the round passes both, or at the ceiling. It also
+stops on a plateau (``no_improvement``) when a round would otherwise go on because a cell is
+still below the test threshold, but repeating has stopped helping: either every cell's best
+``pass_fraction`` rose by less than ``plateau_epsilon`` over the last ``plateau_rounds`` rounds,
+or every cell failed exactly the same tests in each of the last ``plateau_rounds + 1`` rounds.
+See ``plateaued``. All lanes
 stop together, so every lane keeps the same number of repeats and the comparison stays
 balanced. The judge can stop a run but can never pass failing tests, so a submission that
 talks the judge round still has to pass the tests to stop anything.
@@ -26,6 +31,7 @@ cell already misses the tests or could not be judged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import shutil
@@ -70,6 +76,12 @@ DEFAULT_MIN_SCORE = 7
 # ProgramBench's near-resolved threshold: a rebuild rarely passes every execution.
 DEFAULT_PASS_FRACTION = 0.95
 DEFAULT_JUDGE_TIMEOUT_SECONDS = 600
+# The plateau stop, on by default since the owner's decision of 2026-12-06; 0 rounds turns it
+# off. Two rounds, the least a rule should see before it calls a trend flat, for both the score
+# and the failing tests; one test in a hundred, smaller than one test of a short suite, so a
+# single test newly passing still counts as progress.
+DEFAULT_PLATEAU_ROUNDS = 2
+DEFAULT_PLATEAU_EPSILON = 0.01
 
 MAX_SCORE = 10
 MAX_REASONS = 5
@@ -161,6 +173,98 @@ def failing_tests(eval_data: Mapping[str, Any]) -> list[str]:
         if result.get("status") != PASSED_STATUS:
             names.setdefault(str(result.get("name")))
     return list(names)
+
+
+def failing_digest(failing: Sequence[str]) -> str:
+    """A fingerprint of a set of failing test names: order and repeats don't change it."""
+    return hashlib.sha256(json.dumps(sorted(set(failing))).encode("utf-8")).hexdigest()
+
+
+# A cell across rounds: its lane and instance. Repeats differ from round to round.
+CellKey = tuple[str, str]
+
+
+class CellMeasure(NamedTuple):
+    """What a round record says a cell scored: None where it has no score."""
+
+    pass_fraction: Optional[float]
+    failing_digest: Optional[str]
+
+
+def round_measures(record: Any) -> dict[CellKey, CellMeasure]:
+    """The cells of a round record (``stop-gate.json``) and what each scored; skipped cells left out.
+
+    Anything unreadable reads as a round with no measured cell, which is never a plateau.
+    """
+    cells = record.get("cells") if isinstance(record, dict) else None
+    if not isinstance(cells, list):
+        return {}
+    measures: dict[CellKey, CellMeasure] = {}
+    for cell in cells:
+        if not isinstance(cell, dict) or cell.get("status") == "skipped":
+            continue
+        pass_fraction = cell.get("pass_fraction")
+        digest = cell.get("failing_tests_sha256")
+        measures[(str(cell.get("lane")), str(cell.get("instance_id")))] = CellMeasure(
+            float(pass_fraction) if isinstance(pass_fraction, (int, float)) and not isinstance(pass_fraction, bool) else None,
+            digest if isinstance(digest, str) else None,
+        )
+    return measures
+
+
+_UNMEASURED = CellMeasure(None, None)
+
+
+def _scores(rounds: Sequence[Mapping[CellKey, CellMeasure]], cell: CellKey) -> list[float]:
+    """The cell's scores in these rounds, leaving out the rounds where it has none."""
+    scores = (round_.get(cell, _UNMEASURED).pass_fraction for round_ in rounds)
+    return [score for score in scores if score is not None]
+
+
+def _scores_flat(history: Sequence[Mapping[CellKey, CellMeasure]], rounds: int, epsilon: float) -> bool:
+    before, window = history[:-rounds], history[-rounds:]
+    for cell in history[-1]:
+        recent, earlier = _scores(window, cell), _scores(before, cell)
+        # Every round of the window must be scored: nothing says an unscored round didn't improve.
+        if len(recent) < len(window) or not earlier:
+            return False
+        # Rounded: the records keep four places, so float noise must not decide a tie with epsilon.
+        if round(max(recent) - max(earlier), 6) >= epsilon:
+            return False
+    return True
+
+
+def _failures_unchanged(rounds: Sequence[Mapping[CellKey, CellMeasure]]) -> bool:
+    """Every round has the same cells, and each cell failed the same tests in every round."""
+    *earlier, current = rounds
+    if any(set(round_) != set(current) for round_ in earlier):
+        return False
+    return all(
+        current[cell].failing_digest is not None
+        and all(round_[cell].failing_digest == current[cell].failing_digest for round_ in earlier)
+        for cell in current
+    )
+
+
+def plateaued(history: Sequence[Mapping[CellKey, CellMeasure]], rounds: int, epsilon: float) -> bool:
+    """Whether repeating has stopped helping, from every round's measures, oldest first.
+
+    ``history[-1]`` is the round being decided, and its cells are the ones that count. Never
+    before ``rounds + 1`` rounds. Then true when condition 1 holds for every cell, or when
+    condition 2 holds for every cell. One cell meeting only 1 and another only 2 is not a
+    plateau.
+
+    1. **Score flat.** The cell was scored in each of the last ``rounds`` rounds and at least
+       once before them, and its best ``pass_fraction`` in those rounds is less than
+       ``epsilon`` above its best before them.
+    2. **Same failures.** The cell failed the same set of tests in each of the last
+       ``rounds + 1`` rounds, and those rounds all have the same cells.
+
+    Pure: it reads nothing but its arguments.
+    """
+    if rounds < 1 or len(history) <= rounds or not history[-1]:
+        return False
+    return _scores_flat(history, rounds, epsilon) or _failures_unchanged(history[-(rounds + 1) :])
 
 
 def judge_prompt(task: TaskSpec, score: InstanceScore, failing: Sequence[str]) -> str:
@@ -348,6 +452,9 @@ class StopGate:
     min_repeats: int = DEFAULT_MIN_REPEATS
     pass_fraction: float = DEFAULT_PASS_FRACTION
     min_score: int = DEFAULT_MIN_SCORE
+    # 0 turns the plateau stop off, and the gate decides and records exactly as before it existed.
+    plateau_rounds: int = DEFAULT_PLATEAU_ROUNDS
+    plateau_epsilon: float = DEFAULT_PLATEAU_EPSILON
 
     def __post_init__(self) -> None:
         if not hasattr(tarfile, "data_filter"):
@@ -360,10 +467,22 @@ class StopGate:
             raise ValueError(f"min_score must be between 0 and {MAX_SCORE}, got {self.min_score}")
         if not 0.0 <= self.pass_fraction <= 1.0:
             raise ValueError(f"pass_fraction must be between 0 and 1, got {self.pass_fraction}")
+        if self.plateau_rounds < 0:
+            raise ValueError(f"plateau_rounds must be 0 (off) or more, got {self.plateau_rounds}")
+        # Off, epsilon is neither used nor recorded, so it isn't checked either.
+        if self.plateau_rounds and not 0.0 < self.plateau_epsilon <= 1.0:
+            raise ValueError(f"plateau_epsilon must be above 0 and at most 1, got {self.plateau_epsilon}")
 
     @property
     def settings(self) -> dict[str, Any]:
-        return {"min_repeats": self.min_repeats, "pass_fraction": self.pass_fraction, "min_score": self.min_score}
+        settings: dict[str, Any] = {
+            "min_repeats": self.min_repeats,
+            "pass_fraction": self.pass_fraction,
+            "min_score": self.min_score,
+        }
+        if self.plateau_rounds:
+            settings.update(plateau_rounds=self.plateau_rounds, plateau_epsilon=self.plateau_epsilon)
+        return settings
 
     def _test_check(self, run_dir: Path, cell: RoundCell) -> tuple[dict[str, Any], Optional[_Judgeable]]:
         """A cell's public record, and what its judge needs when it passed the tests."""
@@ -383,11 +502,27 @@ class StopGate:
         if not isinstance(eval_data, dict):
             return {**record, "status": "no_eval"}, None
         score = score_eval_data(cell.instance_id, eval_data)
+        failing = failing_tests(eval_data)
         record.update(pass_fraction=round(score.pass_fraction, 4), total_tests=score.total_tests)
+        if self.plateau_rounds:
+            # What the next round's plateau check compares against, without keeping every name.
+            record["failing_tests_sha256"] = failing_digest(failing)
         if score.total_tests == 0 or score.pass_fraction < self.pass_fraction:
             return {**record, "status": "tests_below_threshold"}, None
         record["status"] = "tests_passed"
-        return record, _Judgeable(score, failing_tests(eval_data), cell_dir / "submission.tar.gz")
+        return record, _Judgeable(score, failing, cell_dir / "submission.tar.gz")
+
+    def _plateaued(self, run_dir: Path, repeat: int, records: Sequence[Mapping[str, Any]]) -> bool:
+        """The plateau rule over this run's round records and this round's cells."""
+        if not self.plateau_rounds or repeat <= self.plateau_rounds:
+            # Off, or too few rounds to compare: no earlier record is read.
+            return False
+        history = [
+            round_measures(_load_json(Path(run_dir) / JUDGE_DIR / f"r{earlier}" / STOP_GATE_FILENAME))
+            for earlier in range(1, repeat)
+        ]
+        history.append(round_measures({"cells": list(records)}))
+        return plateaued(history, self.plateau_rounds, self.plateau_epsilon)
 
     def decide(self, run_dir: Path, repeat: int, cells: Sequence[RoundCell], ceiling: int) -> dict[str, Any]:
         """Decide after round ``repeat`` of at most ``ceiling``, and write the record to ``judge/r<repeat>/``."""
@@ -404,7 +539,11 @@ class StopGate:
         elif not gated:
             decision, reason = CONTINUE, "no_cell_to_judge"
         elif any(judgeable is None for _, judgeable in gated):
-            decision, reason = CONTINUE, "tests_not_passed"
+            # Only here: where every cell passed the tests, going on is the judge's call.
+            if self._plateaued(run_dir, repeat, records):
+                decision, reason = STOP, "no_improvement"
+            else:
+                decision, reason = CONTINUE, "tests_not_passed"
         else:
             # Every gated cell passed the tests, so this is the only place the judge is paid for.
             # The weakest by the tests go first: one cell short already means another round, so
@@ -477,16 +616,23 @@ __all__ = [
     "DEFAULT_MIN_REPEATS",
     "DEFAULT_MIN_SCORE",
     "DEFAULT_PASS_FRACTION",
+    "DEFAULT_PLATEAU_EPSILON",
+    "DEFAULT_PLATEAU_ROUNDS",
     "JUDGE_DIR",
     "STOP",
     "STOP_GATE_FILENAME",
+    "CellKey",
+    "CellMeasure",
     "Judge",
     "RoundCell",
     "StopGate",
     "Verdict",
     "blind_id",
+    "failing_digest",
     "failing_tests",
     "judge_prompt",
     "parse_verdict",
+    "plateaued",
+    "round_measures",
     "summarize_rounds",
 ]

@@ -691,6 +691,21 @@ def build_comparison(
     return comparison
 
 
+def _plateau_sentence(settings: Mapping[str, Any]) -> str:
+    """How the plateau stop was set, or nothing for a run that didn't use it."""
+    rounds = settings.get("plateau_rounds")
+    if not rounds:
+        return ""
+    first = max(settings["min_repeats"], rounds + 1)
+    # As a percentage with no fixed places, so a small epsilon doesn't print as 0.0%.
+    epsilon = f"{settings['plateau_epsilon'] * 100:.6g}%"
+    return (
+        f" From round {first} on, a round with a cell below that threshold stops the run (no_improvement) "
+        f"when, for every cell, its best score rose by less than {epsilon} of the tests over the last "
+        f"{rounds} rounds, or when every cell failed the same tests in each of the last {rounds + 1} rounds."
+    )
+
+
 def render_comparison_markdown(comparison: dict[str, Any]) -> str:
     lines = ["# Lane comparison", "", "## Primary outcome (ProgramBench)", ""]
     lines.append(
@@ -821,7 +836,8 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
             "",
             f"Ran {gate['repeats_run']} of at most {gate['ceiling']} repeats; stopped by {gate['stopped_by']}. "
             f"A round stops the run when every cell passes {settings['pass_fraction']:.1%} of ProgramBench's tests "
-            f"and the judge scores it at least {settings['min_score']}, from round {settings['min_repeats']} on.",
+            f"and the judge scores it at least {settings['min_score']}, from round {settings['min_repeats']} on."
+            + _plateau_sentence(settings),
             "",
             "| round | decision | reason |",
             "|---:|---|---|",
