@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -707,10 +708,17 @@ class Launch:
 # Set for run_agent.sh's Claude Code runner: the file it has Claude Code write its JSON result to, so the
 # supervisor can read the session's cost without the telemetry extra (settings.py, claude_runner_result_file).
 RUNNER_RESULT_ENV = "BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE"
-# A result subtype as Claude Code names one (success, error_max_turns): anything else isn't recorded.
-RUNNER_SUBTYPE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# A result subtype as Claude Code names one: success, or error_ and a name. Claude Code documents
+# error_max_turns, error_during_execution, error_max_budget_usd and error_max_structured_output_retries;
+# a later one of that shape is recorded too. Anything else isn't.
+RUNNER_SUBTYPE = re.compile(r"success|error_[a-z_]{1,40}")
 # How much of Claude Code's own error text is printed. It is printed only, never put in a reason.
 RUNNER_ERRORS_PRINTED = 500
+# The most a reported count may be. A larger one isn't a real session's, and a huge int can't be
+# made a float: it is None, as any other number that isn't a count is.
+RUNNER_COUNT_MAX = 10**9
+# A terminal escape sequence: CSI (ESC [ or the C1 CSI), OSC up to its BEL or ST, or another ESC pair.
+TERMINAL_ESCAPE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]")
 
 
 @dataclass(frozen=True)
@@ -732,14 +740,30 @@ class RunnerResult:
 
 
 def _count(value: object, kind: type) -> Optional[float | int]:
-    """*value* when it is a finite, non-negative number of *kind* (a bool is not one), else None."""
+    """*value* when it is a finite number of *kind* from 0 to ``RUNNER_COUNT_MAX`` (a bool is not one), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if kind is int and not isinstance(value, int):
         return None
-    if not math.isfinite(value) or value < 0:
+    # An int is compared as it is: math.isfinite would turn it into a float, which overflows past 1e308.
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not 0 <= value <= RUNNER_COUNT_MAX:
         return None
     return float(value) if kind is float else value
+
+
+def _printable(text: str) -> str:
+    """*text* as stdout can always write it: what UTF-8 can't encode, such as a lone surrogate, becomes ``?``."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _one_plain_line(text: str) -> str:
+    """*text* with terminal escapes removed and every other control, format or surrogate character made a
+    space, then its whitespace collapsed, so it can't move the cursor, reorder text or start a new line."""
+    text = TERMINAL_ESCAPE.sub("", text)
+    text = "".join(" " if unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in text)
+    return " ".join(text.split())
 
 
 def read_runner_result(text: str) -> RunnerResult:
@@ -751,7 +775,7 @@ def read_runner_result(text: str) -> RunnerResult:
     if not isinstance(data, dict):
         return RunnerResult(None, None, text)
     message = data.get("result")
-    printed = message if isinstance(message, str) else ""
+    printed = _printable(message) if isinstance(message, str) else ""
     if printed and not printed.endswith("\n"):
         printed += "\n"
     cost = _count(data.get("total_cost_usd"), float)
@@ -766,10 +790,10 @@ def read_runner_result(text: str) -> RunnerResult:
         ended += "."
         if not printed:
             # An error result, such as the one --max-turns ends a session with, has no text, only its
-            # errors: free text that may name a path, so it is printed, on one line and clipped, and
-            # kept out of ``ended``.
+            # errors: free text that may name a path, so it is printed, on one plain line and clipped,
+            # and kept out of ``ended``.
             errors = data.get("errors")
-            said = " ".join("; ".join(e for e in errors if isinstance(e, str)).split()) if isinstance(errors, list) else ""
+            said = _one_plain_line("; ".join(e for e in errors if isinstance(e, str))) if isinstance(errors, list) else ""
             if len(said) > RUNNER_ERRORS_PRINTED:
                 said = said[:RUNNER_ERRORS_PRINTED] + "\u2026"
             printed = ended + (f" It said: {said}" if said else "") + "\n"

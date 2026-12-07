@@ -269,6 +269,48 @@ class TestClaudeCodesCost:
         assert (written["slice_run"]["runner"]["cost_usd"], written["slice_run"]["runner"]["turns"]) == (None, None)
         assert "Error: something went wrong\n" in capfd.readouterr().out
 
+    @pytest.mark.parametrize(
+        ("fields", "exit_code", "printed"),
+        [
+            ({"result": "done x\ud800y"}, 0, "done x?y\n"),
+            ({"subtype": "error_max_turns", "errors": ["a\ud800b"], "result": None}, 1,
+             "Claude Code stopped with error_max_turns after 3 turns. It said: a b\n"),
+        ],
+        ids=["result-text", "errors"],
+    )  # fmt: skip
+    def test_a_lone_surrogate_in_the_result_does_not_stop_the_supervisor(
+        self, queue, monkeypatch, tmp_path, fields, exit_code, printed
+    ):
+        """In a process of its own, so stdout is a real stream that refuses what UTF-8 can't encode."""
+        command, _ = claude_runner(tmp_path, monkeypatch, result=CLAUDE_RESULT | fields, exit_code=exit_code)
+        report_file = tmp_path / "reports.jsonl"
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        # run_next, pointed at the consumer as the queue fixture points the in-process one.
+        entry = (
+            "import sys; from pathlib import Path; from automation.supervisor import run_next; "
+            "run_next.REPO_ROOT = Path(sys.argv[1]); sys.argv = ['run_next', *sys.argv[2:]]; sys.exit(run_next._cli_entry())"
+        )
+
+        completed = subprocess.run(
+            [sys.executable, "-c", entry, str(run_next.REPO_ROOT), "--single-slice",
+             "--agent-cmd", command, "--report-file", str(report_file)],
+            capture_output=True, env=env, cwd=REPO_ROOT,
+        )  # fmt: skip
+
+        assert completed.returncode == exit_code, completed.stderr.decode("utf-8", "replace")
+        (written,) = lines(report_file)
+        runner = written["slice_run"]["runner"]
+        subtype = fields.get("subtype", "success")
+        assert (runner["exit_code"], runner["turns"], runner["cost_usd"], runner["result_subtype"]) == (
+            exit_code,
+            3,
+            0.25,
+            subtype,
+        )
+        assert "Supervisor error" not in written.get("reason", "")
+        assert printed.encode("utf-8") in completed.stdout
+
     def test_run_agent_by_hand_keeps_claudes_text_output(self, tmp_path, monkeypatch):
         """Outside the supervisor there is no result file, so Claude Code prints as it always did."""
         _, args = claude_runner(tmp_path, monkeypatch)
@@ -353,9 +395,20 @@ class TestReadingTheResult:
             # Not shaped like a subtype: it isn't recorded, so it can't carry text into a report.
             ({"subtype": "error_x\n/Users/someone/secret", "result": None}, None, ""),
             ({"subtype": "error_" + "x" * 80, "result": None}, None, ""),
+            # Only success, or error_ and a name: Claude Code documents success, error_max_turns,
+            # error_during_execution, error_max_budget_usd and error_max_structured_output_retries.
+            ({"subtype": "error_" + "x" * 40, "result": None}, "error_" + "x" * 40,
+             "Claude Code stopped with error_" + "x" * 40 + " after 3 turns.\n"),
+            ({"subtype": "error_" + "x" * 41, "result": None}, None, ""),
+            ({"subtype": "error_max_structured_output_retries"}, "error_max_structured_output_retries",
+             "Claude says the slice is done.\n"),
+            ({"subtype": "anything_else"}, None, "Claude says the slice is done.\n"),
+            ({"subtype": "error_"}, None, "Claude says the slice is done.\n"),
+            ({"subtype": "error_turns2"}, None, "Claude says the slice is done.\n"),
         ],
         ids=["success", "not-a-string", "max-turns", "one-turn", "malformed", "errors-not-strings", "text-wins",
-             "subtype-with-a-path", "subtype-too-long"],
+             "subtype-with-a-path", "subtype-too-long", "forty-letters", "forty-one-letters", "documented",
+             "neither-success-nor-error", "bare-error", "a-digit"],
     )  # fmt: skip
     def test_the_subtype_is_recorded_and_an_error_without_text_is_described(self, fields, subtype, printed):
         result = run_next.read_runner_result(json.dumps(CLAUDE_RESULT | fields))
@@ -372,6 +425,46 @@ class TestReadingTheResult:
         assert result.printed.startswith(result.ended_with_error + " It said: Request timed out. /Users/someone/")
         assert result.printed.endswith("\u2026\n") and result.printed.count("\n") == 1
         assert len(result.printed) <= len(result.ended_with_error) + len(" It said: ") + run_next.RUNNER_ERRORS_PRINTED + 2
+
+    def test_control_characters_never_reach_the_printed_errors(self):
+        said = "\x1b[31mred\x1b[0m \u202egnp.exe\u202c\u2066 done\x07\x00 \x9b31mX\x1b]0;title\x07 \u200bend\x7f"
+        result = run_next.read_runner_result(
+            json.dumps(CLAUDE_RESULT | {"subtype": "error_during_execution", "errors": [said], "result": None})
+        )
+
+        assert (
+            result.printed == "Claude Code stopped with error_during_execution after 3 turns. It said: red gnp.exe done X end\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("fields", "printed"),
+        [
+            ({"result": "x\ud800y"}, "x?y\n"),
+            ({"subtype": "error_max_turns", "errors": ["a\udfffb"], "result": None},
+             "Claude Code stopped with error_max_turns after 3 turns. It said: a b\n"),
+        ],
+        ids=["result-text", "errors"],
+    )  # fmt: skip
+    def test_a_lone_surrogate_is_printable(self, fields, printed):
+        result = run_next.read_runner_result(json.dumps(CLAUDE_RESULT | fields))
+
+        assert result.printed == printed
+        result.printed.encode("utf-8")
+
+    @pytest.mark.parametrize(
+        ("value", "turns", "cost"),
+        [
+            (10**9, 10**9, float(10**9)),
+            (10**9 + 1, None, None),
+            (10**24, None, None),
+            (10**399, None, None),
+        ],
+        ids=["a-billion", "above-a-billion", "25-digits", "400-digits"],
+    )
+    def test_a_count_too_big_to_be_real_is_none(self, value, turns, cost):
+        result = run_next.read_runner_result(json.dumps(CLAUDE_RESULT | {"num_turns": value, "total_cost_usd": value}))
+
+        assert (result.turns, result.cost_usd) == (turns, cost)
 
     @pytest.mark.parametrize("value", ["NaN", "Infinity", "1e999"])
     def test_a_cost_that_is_not_finite_is_none(self, value):
