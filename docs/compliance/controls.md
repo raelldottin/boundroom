@@ -56,6 +56,7 @@
 | The release archive is published with a SHA-256 checksum | Enforced: `release.yml` | Release assets |
 | The release archive carries signed SLSA build provenance, checked against its checksum first | Enforced: `release.yml`'s attest job (`actions/attest`, pinned by commit), from v0.5.0 | `gh attestation verify` on a release archive; the repository's attestations |
 | **Signed commits on `main`** | **Gap.** Commits on `main` are verified today only because GitHub signs squash merges. The ruleset doesn't require signatures. | Commit verification |
+| **A published release can't be changed** | **Gap.** Releases aren't immutable: every release reports `immutable: false` (checked 2026-12-07). The release-tag ruleset protects the tag, but anyone with `contents: write`, the agent's identity included, can replace a release's assets and their `.sha256`, edit its notes, flip its pre-release flag or delete it. AGENTS.md forbids the agent to; nothing prevents it. `gh attestation verify` with `--source-ref refs/tags/<tag>`, `--source-digest <sha>` and `--signer-workflow` detects a replaced archive. | Release settings; the release's assets against its attestation |
 | Each release carries a signed CycloneDX SBOM of what installing it brings in, also attested against the archive | Enforced: `release.yml` (`Tools/release_sbom.py`, with uv, which the build already runs, checked against uv's requirements export and the tag, with a fixed uv and a checksum checked before signing; `actions/attest` with `sbom-path`; a stale `uv.lock` fails every pull request), from v0.5.0 | The release's `boundroom-<tag>.cdx.json`; `gh attestation verify` on it |
 
 ## Owner actions, in this order
@@ -77,6 +78,7 @@ These are repository and account security settings. The agent doesn't change the
 7. **Confirm multi-factor authentication** on every account with write access, and turn on commit signing (vigilant mode) for your account.
 8. **Require signed commits on `main`:** add **Require signed commits** to the `main` ruleset. GitHub signs squash merges itself, so squash merges keep working. Rebase merges of unsigned commits would be blocked, so keep using squash.
 9. **Release tags:** keep the admin bypass only for people, and never give the agent's identity the admin role. A person creating the tag is the release approval.
+10. **Turn on release immutability** in the repository's settings, so a published release's assets and tag can't be changed. It applies to releases published after it is turned on. [SPEC-018](../architecture/consumer-auto-update.md) recommends it (open decision 10), and it closes the gap above for new releases whether or not that spec goes ahead.
 
 ## Agent-side follow-ups (pull requests, each approved by a person)
 
