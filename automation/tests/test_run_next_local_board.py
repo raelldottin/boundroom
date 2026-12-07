@@ -111,6 +111,45 @@ def test_a_failed_agent_blocks_the_task_on_a_local_board(consumer, agent, no_her
     assert not board.hermes_mark.exists()
 
 
+def test_a_claude_session_the_turn_cap_stopped_records_a_bounded_reason_on_the_board(
+    consumer, agent, monkeypatch, capfd, tmp_path
+):
+    """The board's run record, the report and the decision span get the subtype and turns, never Claude Code's text."""
+    from automation.tests.test_report_slice_run import CLAUDE_RESULT, claude_runner
+    from automation.tests.test_telemetry_spans import spans
+
+    planted = "/Users/someone/private/notes.txt"
+    result = {k: v for k, v in CLAUDE_RESULT.items() if k != "result"} | {
+        "subtype": "error_max_turns",
+        "is_error": True,
+        "num_turns": 40,
+        "errors": [f"Reached maximum number of turns (40)\nlast read {planted}"],
+    }
+    command, _ = claude_runner(tmp_path, monkeypatch, result=result, exit_code=1)
+    monkeypatch.setenv("BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS", "40")
+    board = Board(tmp_path)
+    report_file, file_dir = tmp_path / "reports.jsonl", tmp_path / "spans"
+    argv = ["run_next", "--board", str(board.dir), "--kanban-overlay", str(board.overlay), "--agent-cmd", command]
+    argv += ["--single-slice", "--hermes", str(board.hermes), "--report-file", str(report_file)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--telemetry", "file", "--telemetry-file-dir", str(file_dir)])
+
+    assert run_next._cli_entry() == 1
+
+    reason = f"Agent command exited with code 1 for slice {board.slice_id(board.tasks[0])}. "
+    reason += "Claude Code stopped with error_max_turns after 40 turns."
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+    assert (report["reason"], report["slice_run"]["runner"]["result_subtype"]) == (reason, "error_max_turns")
+    assert board.status(board.tasks[0]) == "blocked"
+    assert board.local.events(board.tasks[0])[-1]["payload"]["reason"] == reason
+    (decision,) = [span for span in spans(file_dir) if span["name"] == "boundroom.decision"]
+    assert decision["attributes"]["reason"] == reason
+    for written in (report_file, *file_dir.iterdir(), board.dir / lb.DB_NAME):
+        assert planted.encode() not in written.read_bytes(), written
+    # Claude Code's own words are printed, where its text would have been.
+    assert planted in capfd.readouterr().out
+    assert not board.hermes_mark.exists()
+
+
 def test_a_dry_run_never_writes_to_a_local_board(consumer, agent, no_hermes, monkeypatch, capsys, tmp_path):
     board = Board(tmp_path)
     before = (board.dir / lb.DB_NAME).read_bytes()

@@ -254,6 +254,9 @@ class DefaultsTests(unittest.TestCase):
             checked.add(name)
         self.assertIn("BOUNDROOM_CLAUDE_PERMISSION_MODE", checked)
         self.assertIn("BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD", checked)
+        # No turn cap by default: choosing one is the owner's budget decision, from measured turns.
+        self.assertIn("BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS", checked)
+        self.assertIsNone(settings.BY_ID["claude_runner_max_turns"].default)
         self.assertEqual("acceptEdits", settings.BY_ID["claude_permission_mode"].default)
 
 

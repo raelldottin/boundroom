@@ -999,6 +999,22 @@ class ScopeAndCliTests(TrackRTestCase):
             self.assertTrue(wheelhouse.verify(Path(empty)))
 
 
+class GateOfTests(unittest.TestCase):
+    """gate_of reads run_next's reason by its wording, so a runner's own error text must never reach it."""
+
+    def test_a_claude_session_ended_by_an_error_is_the_agents_gate(self) -> None:
+        for subtype in ("error_max_turns", "error_during_execution", "error_max_budget_usd"):
+            with self.subTest(subtype=subtype):
+                # Claude Code's own text says "timed out", which gate_of would read as the timeout.
+                result = run_next.read_runner_result(
+                    json.dumps({"subtype": subtype, "num_turns": 40, "errors": ["Request timed out."], "is_error": True})
+                )
+                failure = run_next.session_failure(1, "S-1")
+                assert failure is not None and result.ended_with_error is not None
+                report = {"queue_status": "failed", "reason": f"{failure.reason} {result.ended_with_error}"}
+                self.assertEqual("agent", driver.gate_of(report))
+
+
 class FrozenRecordsTests(unittest.TestCase):
     def test_v1_stays_void_with_its_true_session_count(self) -> None:
         data = read_json(V1_TASKS_FILE)

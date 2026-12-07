@@ -125,7 +125,7 @@ The shipped agent command. It chooses the runner, checks its inputs, then hands 
 | --- | --- | --- |
 | 0 | `--help`, or the runner exited 0. | |
 | 1 | `--sandbox-probe` ran and a probe call failed. | Read the probe's JSON lines. |
-| 64 | An unknown argument, a missing launch argument, a `BOUNDROOM_AGENT_RUNNER` other than `auto`, `codex`, `claude` or `hermes`, an unknown `BOUNDROOM_HERMES_TRANSPORT`, or a `BOUNDROOM_HERMES_MAX_TURNS` that isn't a positive integer or is set without the `stream-json` transport. | Fix the value the message names. |
+| 64 | An unknown argument, a missing launch argument, a `BOUNDROOM_AGENT_RUNNER` other than `auto`, `codex`, `claude` or `hermes`, an unknown `BOUNDROOM_HERMES_TRANSPORT`, a `BOUNDROOM_HERMES_MAX_TURNS` that isn't a positive integer or is set without the `stream-json` transport, or a `BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS` that isn't a positive integer of at most 100000. | Fix the value the message names. |
 | 66 | The repository root isn't a Git checkout, or the prompt or context file is missing. | Run it from `run_next.py`, which creates both. |
 | 69 | The runner's command isn't installed, or a Hermes configuration file or interpreter is missing. | Install the runner, or set `BOUNDROOM_CODEX_BIN`, `BOUNDROOM_CLAUDE_BIN` or `BOUNDROOM_HERMES_BIN`. |
 | 73 | The handoff file already exists, and the wrapper won't overwrite it. | Move the old handoff away; each run gets a new name. |

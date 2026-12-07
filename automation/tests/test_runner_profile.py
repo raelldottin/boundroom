@@ -609,7 +609,13 @@ class RunAgentTests(TempCase):
     """run_agent.sh passes the profile to Claude Code, and keeps today's flags without one."""
 
     def run_claude(self, **extra: str) -> list[str]:
+        result = self.launch_claude(**extra)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return (self.tmp / "args.txt").read_text(encoding="utf-8").split("\n")
+
+    def launch_claude(self, **extra: str) -> subprocess.CompletedProcess[str]:
         capture = self.tmp / "args.txt"
+        capture.unlink(missing_ok=True)
         fake = self.tmp / "claude"
         fake.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{capture}"\n', encoding="utf-8")
         fake.chmod(0o755)
@@ -624,8 +630,7 @@ class RunAgentTests(TempCase):
              "--context-file", str(self.tmp / "context.json"), "--handoff-file", str(self.tmp / "handoff.json"), "--slice-id", "S-1"],
             env=env, capture_output=True, text=True, cwd=REPO_ROOT,
         )  # fmt: skip
-        self.assertEqual(0, result.returncode, result.stderr)
-        return capture.read_text(encoding="utf-8").split("\n")
+        return result
 
     def test_a_profile_sets_mode_settings_and_budget(self) -> None:
         args = self.run_claude(
@@ -667,6 +672,54 @@ class RunAgentTests(TempCase):
         self.assertEqual("bypassPermissions", args[args.index("--permission-mode") + 1])
         self.assertEqual("12.5", args[args.index("--max-budget-usd") + 1])
         self.assertEqual(1, args.count("--max-budget-usd"))
+
+    PROFILE = {"BOUNDROOM_CLAUDE_RUNNER_SETTINGS": "/tmp/s.json", "BOUNDROOM_CLAUDE_RUNNER_MODE": "dontAsk"}
+
+    def test_no_turn_cap_unless_the_operator_sets_one(self) -> None:
+        # Unset, or set empty, there's no cap: the default is the owner's to choose from measured turns.
+        for extra in ({}, self.PROFILE, {"BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS": ""}):
+            with self.subTest(**extra):
+                self.assertNotIn("--max-turns", self.run_claude(**extra))
+
+    def test_a_turn_cap_reaches_claude_code_with_a_profile(self) -> None:
+        args = self.run_claude(**self.PROFILE, BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS="40")
+        self.assertEqual("40", args[args.index("--max-turns") + 1])
+        self.assertEqual(1, args.count("--max-turns"))
+        self.assertEqual("/tmp/s.json", args[args.index("--settings") + 1])
+
+    def test_the_largest_turn_cap_is_accepted(self) -> None:
+        args = self.run_claude(BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS="100000")
+        self.assertEqual("100000", args[args.index("--max-turns") + 1])
+
+    def test_a_turn_cap_reaches_claude_code_without_a_profile(self) -> None:
+        for extra in ({}, {"BOUNDROOM_CLAUDE_PERMISSION_MODE": "bypassPermissions"}):
+            with self.subTest(**extra):
+                args = self.run_claude(**extra, BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS="1")
+                self.assertEqual("1", args[args.index("--max-turns") + 1])
+                self.assertEqual(1, args.count("--max-turns"))
+                self.assertNotIn("--settings", args)
+
+    def test_a_turn_cap_that_is_not_a_positive_integer_is_refused_before_claude_starts(self) -> None:
+        for bad in (
+            "0",
+            "00",
+            "07",
+            "-3",
+            "1.5",
+            "abc",
+            " 4",
+            "4 ",
+            "4 --dangerously-skip-permissions",
+            "100001",
+            "4000000000",
+            "18446744073709551617",
+        ):
+            for extra in ({}, self.PROFILE):
+                with self.subTest(value=bad, profile=bool(extra)):
+                    result = self.launch_claude(**extra, BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS=bad)
+                    self.assertEqual(64, result.returncode, result.stderr)
+                    self.assertIn("BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS must be a positive integer", result.stderr)
+                    self.assertFalse((self.tmp / "args.txt").exists(), "Claude Code started anyway")
 
 
 class NestedRunTests(TempCase):

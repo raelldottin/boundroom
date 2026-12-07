@@ -12,7 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Collection, Generator, Mapping, Optional, Sequence, TypeVar
@@ -707,29 +708,62 @@ class Launch:
 # Set for run_agent.sh's Claude Code runner: the file it has Claude Code write its JSON result to, so the
 # supervisor can read the session's cost without the telemetry extra (settings.py, claude_runner_result_file).
 RUNNER_RESULT_ENV = "BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE"
+# A result subtype as Claude Code names one: success, or error_ and a name. Claude Code documents
+# error_max_turns, error_during_execution, error_max_budget_usd and error_max_structured_output_retries;
+# a later one of that shape is recorded too. Anything else isn't.
+RUNNER_SUBTYPE = re.compile(r"success|error_[a-z_]{1,40}")
+# How much of Claude Code's own error text is printed. It is printed only, never put in a reason.
+RUNNER_ERRORS_PRINTED = 500
+# The most a reported count may be. A larger one isn't a real session's, and a huge int can't be
+# made a float: it is None, as any other number that isn't a count is.
+RUNNER_COUNT_MAX = 10**9
+# A terminal escape sequence: CSI (ESC [ or the C1 CSI), OSC up to its BEL or ST, or another ESC pair.
+TERMINAL_ESCAPE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]")
 
 
 @dataclass(frozen=True)
 class RunnerResult:
-    """What a runner's result file said: Claude Code's cost and turns, and the text to print in its place.
+    """What a runner's result file said: Claude Code's cost, turns and subtype, and the text to print in its place.
 
-    The runner reports these about itself, so they are a record, never evidence a gate reads.
+    ``subtype`` is how Claude Code ended the session: ``success``, or an ``error_*`` such as
+    ``error_max_turns`` when ``--max-turns`` stopped it. The runner reports these about itself, so
+    they are a record, never evidence a gate reads.
     """
 
     cost_usd: Optional[float]
     turns: Optional[int]
     printed: str
+    subtype: Optional[str] = None
+    # One sentence saying so, when Claude Code stopped with an ``error_*`` subtype. It holds
+    # the subtype and the turns only, so it is safe in a reason, a span and a board record.
+    ended_with_error: Optional[str] = None
 
 
 def _count(value: object, kind: type) -> Optional[float | int]:
-    """*value* when it is a finite, non-negative number of *kind* (a bool is not one), else None."""
+    """*value* when it is a finite number of *kind* from 0 to ``RUNNER_COUNT_MAX`` (a bool is not one), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if kind is int and not isinstance(value, int):
         return None
-    if not math.isfinite(value) or value < 0:
+    # An int is compared as it is: math.isfinite would turn it into a float, which overflows past 1e308.
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not 0 <= value <= RUNNER_COUNT_MAX:
         return None
     return float(value) if kind is float else value
+
+
+def _printable(text: str) -> str:
+    """*text* as stdout can always write it: what UTF-8 can't encode, such as a lone surrogate, becomes ``?``."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _one_plain_line(text: str) -> str:
+    """*text* with terminal escapes removed and every other control, format or surrogate character made a
+    space, then its whitespace collapsed, so it can't move the cursor, reorder text or start a new line."""
+    text = TERMINAL_ESCAPE.sub("", text)
+    text = "".join(" " if unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") else char for char in text)
+    return " ".join(text.split())
 
 
 def read_runner_result(text: str) -> RunnerResult:
@@ -741,12 +775,29 @@ def read_runner_result(text: str) -> RunnerResult:
     if not isinstance(data, dict):
         return RunnerResult(None, None, text)
     message = data.get("result")
-    printed = message if isinstance(message, str) else ""
+    printed = _printable(message) if isinstance(message, str) else ""
     if printed and not printed.endswith("\n"):
         printed += "\n"
     cost = _count(data.get("total_cost_usd"), float)
     turns = _count(data.get("num_turns"), int)
-    return RunnerResult(None if cost is None else float(cost), None if turns is None else int(turns), printed)
+    raw_subtype = data.get("subtype")
+    subtype = raw_subtype if isinstance(raw_subtype, str) and RUNNER_SUBTYPE.fullmatch(raw_subtype) else None
+    ended: Optional[str] = None
+    if subtype is not None and subtype.startswith("error_"):
+        ended = f"Claude Code stopped with {subtype}"
+        if turns is not None:
+            ended += f" after {turns} turn{'' if turns == 1 else 's'}"
+        ended += "."
+        if not printed:
+            # An error result, such as the one --max-turns ends a session with, has no text, only its
+            # errors: free text that may name a path, so it is printed, on one plain line and clipped,
+            # and kept out of ``ended``.
+            errors = data.get("errors")
+            said = _one_plain_line("; ".join(e for e in errors if isinstance(e, str))) if isinstance(errors, list) else ""
+            if len(said) > RUNNER_ERRORS_PRINTED:
+                said = said[:RUNNER_ERRORS_PRINTED] + "\u2026"
+            printed = ended + (f" It said: {said}" if said else "") + "\n"
+    return RunnerResult(None if cost is None else float(cost), None if turns is None else int(turns), printed, subtype, ended)
 
 
 def utc_timestamp(moment: datetime) -> str:
@@ -1106,11 +1157,17 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     claim_mark = run.store.mark()
 
     fail_started = False
+    # What the runner reported about its session, once it has run (read_runner_result).
+    reported: list[RunnerResult] = []
 
     def record_failure(failure: Failure) -> int:
         """Fail the slice in the run.store, and report it. Returns the run's exit code."""
         nonlocal fail_started
         fail_started = True
+        # A session Claude Code ended with an error, such as its turn cap, says so beside whatever failed.
+        ended = reported[0].ended_with_error if reported else None
+        if ended:
+            failure = replace(failure, reason=f"{failure.reason} {ended}")
         run.tracer.mark(
             "boundroom.decision",
             error_code=failure.code,
@@ -1157,7 +1214,6 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         session_started = time.monotonic()
         session_outcome = "error"
         session_exit: Optional[int] = None
-        reported: list[RunnerResult] = []
         try:
             # What Boundroom knows for certain about the runner, under boundroom.* names. The model,
             # tokens and provider are the runner's, unseen here, so no gen_ai.* attribute is set.
@@ -1616,6 +1672,7 @@ def runner_session(exit_code: Optional[int], seconds: float, reported: Sequence[
         "seconds": round(seconds, 3),
         "cost_usd": None if result is None else result.cost_usd,
         "turns": None if result is None else result.turns,
+        "result_subtype": None if result is None else result.subtype,
     }
 
 
@@ -1623,8 +1680,8 @@ def slice_run_block(started_at: datetime, started: float, runner: Optional[dict]
     """When a slice's steps began and this report was made, how long that took, and its runner's session.
 
     *runner* is ``None`` when no runner started. Its ``exit_code`` is ``None`` when the runner never
-    exited, as when it was killed at its timeout; ``cost_usd`` and ``turns`` are what Claude Code
-    reported, ``None`` from any other runner.
+    exited, as when it was killed at its timeout; ``cost_usd``, ``turns`` and ``result_subtype`` are
+    what Claude Code reported, ``None`` from any other runner.
     """
     finished_at = started_at + timedelta(seconds=time.monotonic() - started)
     return {

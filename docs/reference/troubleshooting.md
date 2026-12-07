@@ -51,6 +51,8 @@ These happen after the slice is claimed. The supervisor marks the slice `failed`
 | `agent_exit_nonzero`, with `Agent command exited with code 69` | 69 | The runner isn't installed, or a Hermes file is missing. | Install it, or set `BOUNDROOM_CLAUDE_BIN`, `BOUNDROOM_CODEX_BIN` or `BOUNDROOM_HERMES_BIN`. |
 | `agent_exit_nonzero`, with `Refusing BOUNDROOM_AGENT_RUNNER=<x> inside <harness>` | 78 | The requested runner isn't the harness the run started from. | Unset `BOUNDROOM_AGENT_RUNNER`, or run outside any harness. See [runner selection](../workflows/boundroom.md#runner-selection-outcomes). |
 | `agent_exit_nonzero`, with `No enclosing agent harness` | 78 | A headless run left the runner as `auto`. | Set `BOUNDROOM_AGENT_RUNNER` to `claude`, `codex` or `hermes`. |
+| `agent_exit_nonzero`, with `BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS must be a positive integer` | 64 | The turn cap isn't a positive integer in plain digits, or is above 100000. Claude Code didn't start. | Set it to a number such as `40`, or unset it for no cap. |
+| `agent_exit_nonzero`, with `Claude Code stopped with error_max_turns` | the runner's | The session reached `BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS` before it finished. `slice_run.runner.turns` says how many it took. | Split the slice, or raise or unset the cap. |
 | `agent_exit_nonzero`, any other code | the runner's | The runner itself failed. | Read the runner's output above the failure report. |
 | `agent_timeout` | 124 | The agent command timed itself out. | Split the slice, or give the command more time. |
 | `supervisor_error`, with a timeout | 2 | The session ran past `policy.handoff_timeout_seconds`. | Split the slice, or raise the timeout in a reviewed change. |
