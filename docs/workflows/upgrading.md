@@ -41,6 +41,8 @@ It is read-only and changes no file, the lock included. It reports:
 
 It exits 0 when everything matches and 1 when something needs attention. The last line says what.
 
+To ask whether a newer release exists, pass `--desired latest`. It takes the newest `vMAJOR.MINOR.PATCH` tag in the Boundroom checkout, compared as numbers (`v0.10.0` is newer than `v0.9.0`), and leaves out prereleases. It reads only the tags already fetched, so run `git fetch --tags` there first. When the checkout has `origin/main`, a newest tag that isn't on it is flagged, because a published release always is. The report names the tag it chose, `desired: latest -> v0.8.0 -> <sha>`, and the update command pins that tag's full SHA, so the `--check` and `--sync` that follow are the same pinned, gated commands as for any other ref. Exit 0 then means the consumer is on the latest release, and 1 that it isn't, so a scheduled job can run it to find stale pins. Acting on the result, by syncing and opening a pull request, still starts from a person's request, and the consumer's owner still approves the merge.
+
 ## Verifying a release
 
 From v0.5.0, each release archive carries signed build provenance. Before you sync, you can check that GitHub's release workflow built the archive from this repository, at the tag's commit:

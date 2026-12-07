@@ -690,7 +690,8 @@ SETTINGS: tuple[Setting, ...] = (
         "sync_desired",
         "sync",
         "advanced",
-        "With --status: the tag or commit to compare with the lock's pin.",
+        "With --status: the tag or commit to compare with the lock's pin, or latest for the newest "
+        "release tag already fetched (prereleases left out).",
         flags=(_flag("sync", "--desired"),),
     ),
     Setting("sync_target", "sync", "advanced", "The consumer folder to write into.", flags=(_flag("sync", "--target"),)),

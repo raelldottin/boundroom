@@ -66,7 +66,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `sync_check` | advanced | `false` | `--check` |  |  | Report drift without changing files. |
 | `sync_sync` | advanced | `false` | `--sync` |  |  | Update the consumer to match the manifest. |
 | `sync_status` | advanced | `false` | `--status` |  |  | Report the consumer's lock, pin, drift and Git state without changing files. |
-| `sync_desired` | advanced |  | `--desired` |  |  | With --status: the tag or commit to compare with the lock's pin. |
+| `sync_desired` | advanced |  | `--desired` |  |  | With --status: the tag or commit to compare with the lock's pin, or latest for the newest release tag already fetched (prereleases left out). |
 | `sync_target` | advanced |  | `--target` |  |  | The consumer folder to write into. |
 | `sync_source` | advanced | computed | `--source` |  |  | The canonical source checkout; defaults to the one running the tool. |
 | `sync_manifest` | advanced |  | `--manifest` |  |  | The manifest to sync from. |

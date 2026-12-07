@@ -1632,6 +1632,100 @@ class PinStatusTests(unittest.TestCase):
         self.assertIn(f"roll back to the previous pin {self.v1} (tag v0.1.0)", result.stdout)
         self.assertIn(f"--sync --target {self.target.resolve()} --pin {self.v1}", result.stdout)
 
+    def test_desired_latest_resolves_the_newest_release_tag(self) -> None:
+        self.vendor()
+        self.write_lock(self.v1)
+        self.commit_consumer()
+
+        result = self.status("--desired", "latest")
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn(f"desired: latest -> v0.2.0 -> {self.v2} (tag v0.2.0)", result.stdout)
+        self.assertIn("pin vs desired: differs", result.stdout)
+        self.assertIn(f"update to v0.2.0 ({self.v2}):", result.stdout)
+        self.assertIn(f"--sync --target {self.target.resolve()} --pin {self.v2} --expect-remote {self.REMOTE}", result.stdout)
+        self.assertIn("desired differs from the pin", result.stdout)
+
+    def test_desired_latest_orders_versions_numerically(self) -> None:
+        self.git(self.source, "checkout", "--quiet", "--detach", self.v2)
+        v9 = self.commit_source("nine\n", "v0.9.0")
+        v10 = self.commit_source("ten\n", "v0.10.0")
+        self.git(self.source, "checkout", "--quiet", "--detach", self.v1)
+        self.vendor()
+        self.write_lock(v9)
+        self.commit_consumer()
+
+        result = self.status("--desired", "latest")
+
+        self.assertIn(f"desired: latest -> v0.10.0 -> {v10}", result.stdout)
+
+    def test_desired_latest_skips_prereleases_and_other_tags(self) -> None:
+        self.git(self.source, "checkout", "--quiet", "--detach", self.v2)
+        for tag in ("v0.3.0-rc.1", "v1", "v0.4.0.1", "v01.5.0", "nightly", "V0.6.0"):
+            self.commit_source(f"{tag}\n", tag)
+        self.git(self.source, "checkout", "--quiet", "--detach", self.v1)
+        self.vendor()
+        self.write_lock(self.v1)
+        self.commit_consumer()
+
+        result = self.status("--desired", "latest")
+
+        self.assertIn(f"desired: latest -> v0.2.0 -> {self.v2}", result.stdout)
+
+    def test_desired_latest_equal_to_the_pin_is_current(self) -> None:
+        self.vendor("two\n")
+        self.write_lock(self.v2)
+        self.commit_consumer()
+        self.git(self.source, "checkout", "--quiet", "--detach", self.v2)
+
+        result = self.status("--desired", "latest")
+
+        self.assertEqual(0, result.returncode, msg=result.stdout + result.stderr)
+        self.assertIn(f"desired: latest -> v0.2.0 -> {self.v2}", result.stdout)
+        self.assertIn("pin vs desired: same", result.stdout)
+        self.assertNotIn("update to", result.stdout)
+
+    def test_desired_latest_with_no_release_tag_is_reported(self) -> None:
+        self.git(self.source, "tag", "-d", "v0.1.0")
+        self.git(self.source, "tag", "-d", "v0.2.0")
+        self.vendor()
+        self.write_lock(self.v1)
+        self.commit_consumer()
+
+        result = self.status("--desired", "latest")
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn("desired: latest (no vMAJOR.MINOR.PATCH tag in the source checkout; try git fetch --tags)", result.stdout)
+        self.assertIn("no release tag found", result.stdout)
+        self.assertNotIn("desired ref not found", result.stdout, "'latest' isn't then looked up as a ref")
+        self.assertNotIn("update to", result.stdout)
+
+    def test_desired_latest_off_origin_main_needs_attention(self) -> None:
+        # A release is published only from a tag on main; a newest tag that isn't on the fetched
+        # origin/main is a local or stray tag, so it is named but flagged.
+        self.git(self.source, "update-ref", "refs/remotes/origin/main", self.v1)
+        self.vendor()
+        self.write_lock(self.v1)
+        self.commit_consumer()
+
+        result = self.status("--desired", "latest")
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn(f"desired: latest -> v0.2.0 -> {self.v2}", result.stdout)
+        self.assertIn("v0.2.0 is not on origin/main", result.stdout)
+        self.assertIn("latest release tag is not on origin/main", result.stdout)
+
+    def test_desired_latest_on_origin_main_is_not_flagged(self) -> None:
+        self.git(self.source, "update-ref", "refs/remotes/origin/main", self.v2)
+        self.vendor()
+        self.write_lock(self.v1)
+        self.commit_consumer()
+
+        result = self.status("--desired", "latest")
+
+        self.assertNotIn("is not on origin/main", result.stdout)
+        self.assertNotIn("latest release tag is not on origin/main", result.stdout)
+
     def test_unknown_desired_ref_is_reported(self) -> None:
         self.vendor()
         self.write_lock(self.v1)
