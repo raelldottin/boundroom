@@ -48,6 +48,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | Setting | Class | Default | Flags | Variables | Repository | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `single_slice` | security | `false` | `--single-slice` |  |  | Run at most one slice, refusing any autonomous limit. |
+| `allow_repeat_failure` | advanced | `false` | `--allow-repeat-failure` |  |  | Run the next slice even when its last two attempts failed the same way and nothing has changed since; without it, such a slice stops the run with stop: repeated failure. |
 | `autonomous_limit` | security |  | `--autonomous-limit` |  | `queue.policy.consecutive_autonomous_limit, overlay.policy.consecutive_autonomous_limit (any)` | How many slices may run back to back unattended; the policy value is a default a caller can override. |
 | `agent_command` | security |  | `--agent-cmd` |  | `queue.policy.agent_command_template, overlay.policy.agent_command_template (any)` | The shell command template that launches the agent. |
 | `supervisor_owned_paths` | security |  |  |  | `queue.policy.supervisor_owned_paths, overlay.policy.supervisor_owned_paths (any)` | Files no slice may change. |
