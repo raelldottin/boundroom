@@ -18,7 +18,9 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -1349,6 +1351,29 @@ class BoundroomImportGuardTests(unittest.TestCase):
                 self.assertEqual(pin, head.read_text(encoding="utf-8").strip())
                 self.assertNotIn(name, list(self.gate_environment(environment)))
 
+    def test_12e_every_git_call_and_the_gate_get_no_repository_variable(self) -> None:
+        """Checked on the script's own call sites, not through what one gate happens to notice.
+
+        For most of these names the end-to-end tests only see the gate's environment, so a
+        git call given a list of its own could miss one without a test failing.
+        """
+        program = sync_program()
+        inherited = {name: "/elsewhere" for name in self.repository_variables()}
+        kept = {"GIT_CONFIG_PARAMETERS": "'safe.directory'='*'", "GIT_CONFIG_COUNT": "0", "BOUNDROOM_PROBE": "kept"}
+        with (
+            unittest.mock.patch.dict(os.environ, {**inherited, **kept}),
+            unittest.mock.patch.object(program.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+        ):
+            program.git_result(self.source, "status")
+            program.verify_source_quality(self.source, "make reusable-check")
+
+        self.assertEqual(2, run.call_count)
+        for call in run.call_args_list:
+            with self.subTest(argv=call.args[0]):
+                environment = call.kwargs["env"]
+                self.assertEqual([], sorted(set(inherited) & set(environment)))
+                self.assertEqual(kept, {name: environment.get(name) for name in kept})
+
     def test_12d_a_dirty_source_is_refused_whatever_git_dir_names(self) -> None:
         """Clearing the caller's GIT_DIR must not switch a source check off: it reads the source."""
         pin = self.synced_consumer()
@@ -1380,6 +1405,20 @@ class BoundroomImportGuardTests(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("uncommitted changes", result.stderr)
         self.assertIn("unpublished.txt", result.stderr)
+
+
+def sync_program() -> types.ModuleType:
+    """The Python program inside Tools/boundroom-sync.sh, loaded as a module without running main()."""
+    text = SYNC_TOOL.read_text(encoding="utf-8")
+    body = text.split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+    module = types.ModuleType("boundroom_sync_program")
+    # dataclasses resolves the defining module through sys.modules.
+    sys.modules[module.__name__] = module
+    try:
+        exec(compile(body, str(SYNC_TOOL), "exec"), module.__dict__)
+    finally:
+        del sys.modules[module.__name__]
+    return module
 
 
 class PinStatusTests(unittest.TestCase):
