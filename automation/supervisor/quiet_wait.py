@@ -15,8 +15,10 @@ What counts as waiting is deliberately narrow, so honest work is never stopped:
 - the whole tree, the runner included, used less than ``BUSY_SHARE`` of one core since the last look.
 
 A runner thinking (no child at all), running tests (a busy leaf) or waiting on a model call with
-an idle helper beside it (no waiting leaf) is never counted. Every look runs ``ps`` once. When
-``ps`` can't be read, that look counts as not waiting.
+an idle helper beside it (no waiting leaf) is never counted. Every look reads the process list
+once: from ``/proc`` on Linux, from ``ps`` elsewhere. When it can't be read, that look counts as
+not waiting. A span is judged only once it is long enough to measure ``BUSY_SHARE`` of a core at
+the list's CPU resolution.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from typing import Callable, Mapping, Optional
 
 # The tree may use this share of one core and still count as waiting: polling the load costs a little.
 BUSY_SHARE = 0.05
-# Two looks closer than this are too close to compare CPU: ps counts it in steps of 10 ms.
+# Two looks closer than this are too close to compare CPU, which is counted in steps of 10 ms or more.
 MIN_SAMPLE_SECONDS = 2.0
 # How long a stopped session gets to exit after SIGTERM before its process group is killed.
 STOP_GRACE_SECONDS = 5.0
@@ -113,10 +115,66 @@ def parse_ps(text: str) -> list[Proc]:
 # The system's own ps, whatever PATH says: the process list is a fact the supervisor reads, and the
 # test suite puts a ps double first on PATH (automation/tests/fake_ps.py).
 SYSTEM_PATH = "/bin:/usr/bin"
+PROC = Path("/proc")
+
+
+def _ticks_per_second() -> int:
+    try:
+        return int(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, ValueError, OSError):
+        return 100
+
+
+def read_proc(root: Path = PROC, *, ticks_per_second: Optional[int] = None) -> Optional[list[Proc]]:
+    """Every process under a Linux ``/proc``, CPU in clock ticks, or ``None`` when *root* can't be listed.
+
+    procps ``ps`` shows CPU time in whole seconds, too coarse to tell a busy second from an idle
+    one, so on Linux the supervisor reads ``/proc/<pid>/stat`` itself. A process that exits between
+    the listing and its read is skipped. With no command line (a kernel thread or a zombie), the
+    command is ``(comm)``, as macOS ``ps`` shows a process that is starting or ending.
+    """
+    ticks = ticks_per_second or _ticks_per_second()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    rows: list[Proc] = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            stat = (root / name / "stat").read_text(errors="replace")
+            cmdline = (root / name / "cmdline").read_bytes()
+        except OSError:
+            continue
+        opened, closed = stat.find("("), stat.rfind(")")
+        fields = stat[closed + 1 :].split()
+        try:
+            ppid, utime, stime = int(fields[1]), int(fields[11]), int(fields[12])
+        except (IndexError, ValueError):
+            continue
+        command = cmdline.replace(b"\0", b" ").decode(errors="replace").strip()
+        rows.append(Proc(int(name), ppid, (utime + stime) / ticks, command or f"({stat[opened + 1 : closed]})"))
+    return rows
+
+
+# How finely the process listing counts CPU: clock ticks from /proc, centiseconds from macOS ps,
+# and whole seconds from procps or another ps.
+if (PROC / "self" / "stat").exists():
+    CPU_RESOLUTION_SECONDS = 1.0 / _ticks_per_second()
+elif os.uname().sysname == "Darwin":
+    CPU_RESOLUTION_SECONDS = 0.01
+else:
+    CPU_RESOLUTION_SECONDS = 1.0
 
 
 def read_processes() -> Optional[list[Proc]]:
-    """Every process on the machine, or ``None`` when ``ps`` can't be run or read."""
+    """Every process on the machine, from ``/proc`` where it exists and from ``ps`` otherwise.
+
+    ``None`` when neither can be read.
+    """
+    if (PROC / "self" / "stat").exists():
+        return read_proc()
     ps = shutil.which("ps", path=SYSTEM_PATH)
     if ps is None:
         return None
@@ -183,12 +241,15 @@ class Watch:
     """How long a runner's tree has only waited, from one look to the next.
 
     The CPU check runs twice: between two looks at least ``MIN_SAMPLE_SECONDS`` apart, and over the
-    whole span once it reaches the limit, so a burst of work ends the span while ``ps``'s 10 ms
-    resolution between close looks doesn't.
+    whole span once it reaches the limit, so a burst of work ends the span while the CPU
+    clock's resolution between close looks doesn't.
+
+    A span is judged only once it is long enough for ``BUSY_SHARE`` of a core to show at the
+    listing's CPU resolution (*resolution_seconds*), so a coarse clock can't make work look idle.
     """
 
-    def __init__(self, limit_seconds: float) -> None:
-        self.limit_seconds = limit_seconds
+    def __init__(self, limit_seconds: float, resolution_seconds: float = 0.01) -> None:
+        self.limit_seconds = max(limit_seconds, resolution_seconds / BUSY_SHARE)
         self._span: Optional[tuple[float, float]] = None  # (when, cpu seconds) the waiting began
         self._last: Optional[tuple[float, float]] = None  # (when, cpu seconds) of the last look
 
@@ -254,6 +315,7 @@ def watching_launcher(
     *,
     interval_seconds: Optional[float] = None,
     list_processes: Callable[[], Optional[list[Proc]]] = read_processes,
+    resolution_seconds: float = CPU_RESOLUTION_SECONDS,
     clock: Callable[[], float] = time.monotonic,
 ) -> Launcher:
     """A ``run_next.Launcher`` that runs the agent command and stops it once it has only waited for *limit_seconds*.
@@ -269,7 +331,7 @@ def watching_launcher(
     def launch(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
         process = subprocess.Popen(command, cwd=cwd, shell=True, env=env, start_new_session=True)
         started = clock()
-        watch = Watch(limit_seconds)
+        watch = Watch(limit_seconds, resolution_seconds)
         try:
             while True:
                 remaining = timeout_seconds - (clock() - started)

@@ -108,6 +108,47 @@ def test_a_sleep_with_children_is_not_a_leaf():
     assert quiet_wait.sample_tree(rows, ROOT) == TreeSample(waiting_leaf=False, cpu_seconds=0.0)
 
 
+# --- /proc ------------------------------------------------------------------------------------------
+
+
+def fake_proc(root: Path, pid: int, stat: str, cmdline: bytes) -> None:
+    (root / str(pid)).mkdir()
+    (root / str(pid) / "stat").write_text(stat)
+    (root / str(pid) / "cmdline").write_bytes(cmdline)
+
+
+def stat_line(pid: int, comm: str, ppid: int, utime: int, stime: int) -> str:
+    # Fields 3 to 15 of proc_pid_stat(5): state, ppid, pgrp, session, tty_nr, tpgid, flags, minflt,
+    # cminflt, majflt, cmajflt, utime, stime; then more that the reader ignores.
+    return f"{pid} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 100 0 0\n"
+
+
+def test_proc_rows_are_read_with_tick_resolution(tmp_path):
+    fake_proc(tmp_path, 10, stat_line(10, "bash", 1, 150, 50), b"bash\0-c\0sleep 30; true\0")
+    # A comm may hold spaces and parentheses; the fields start after the last ')'.
+    fake_proc(tmp_path, 11, stat_line(11, "a b) (c", 10, 3, 0), b"")
+    (tmp_path / "self").mkdir()
+    (tmp_path / "12").mkdir()  # a process that exited between the listing and the read
+
+    rows = sorted(quiet_wait.read_proc(tmp_path, ticks_per_second=100), key=lambda proc: proc.pid)
+
+    assert rows == [
+        Proc(10, 1, 2.0, "bash -c sleep 30; true"),
+        Proc(11, 10, pytest.approx(0.03), "(a b) (c)"),
+    ]
+
+
+def test_an_unreadable_proc_is_no_listing(tmp_path):
+    assert quiet_wait.read_proc(tmp_path / "missing", ticks_per_second=100) is None
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="no /proc on this system")
+def test_where_proc_exists_cpu_is_read_from_it():
+    assert quiet_wait.CPU_RESOLUTION_SECONDS < 1.0
+    rows = quiet_wait.read_processes()
+    assert rows is not None and any(proc.pid == os.getpid() for proc in rows)
+
+
 # --- the watch --------------------------------------------------------------------------------------
 
 
@@ -173,6 +214,24 @@ def test_a_little_cpu_from_polling_the_load_is_still_waiting():
     assert watch.observe(waiting(cpu=0.2), 10.0)
 
 
+def test_a_coarse_cpu_clock_never_judges_a_span_it_cant_measure():
+    # procps ps counts CPU in whole seconds: a process busy for 0.9 s still shows 0. Until a span
+    # is long enough for BUSY_SHARE of a core to show at that resolution, it can't be called idle.
+    watch = quiet_wait.Watch(limit_seconds=0.5, resolution_seconds=1.0)
+    watch.observe(waiting(cpu=0.0), 0.0)
+
+    assert not watch.observe(waiting(cpu=0.0), 0.6)
+    assert not watch.observe(waiting(cpu=0.0), 19.9)
+    assert watch.observe(waiting(cpu=0.0), 20.0)
+
+
+def test_a_fine_cpu_clock_keeps_short_limits():
+    watch = quiet_wait.Watch(limit_seconds=0.5, resolution_seconds=0.01)
+    watch.observe(waiting(cpu=0.0), 0.0)
+
+    assert watch.observe(waiting(cpu=0.0), 0.5)
+
+
 def test_cpu_from_exited_processes_vanishing_isnt_negative_work():
     watch = quiet_wait.Watch(limit_seconds=10)
     watch.observe(waiting(cpu=5.0), 0.0)
@@ -229,6 +288,19 @@ def test_a_working_runner_is_left_alone(tmp_path):
     busy = f"{sys.executable} -c 'import time\nend = time.time() + 2\nwhile time.time() < end: pass'"
 
     assert launch(f"sleep 30 & {busy}; kill $!; exit 3", tmp_path, None, 60.0) == 3
+
+
+def test_the_launcher_holds_a_coarse_cpu_clock_to_its_resolution(tmp_path):
+    # A listing that shows no CPU at all, as procps ps does for under a second's work, can't stop
+    # a session sooner than BUSY_SHARE of a core would show at that resolution (20 s at 1 s).
+    def no_cpu() -> list[Proc]:
+        rows = quiet_wait.read_processes()
+        assert rows is not None
+        return [Proc(proc.pid, proc.ppid, 0.0, proc.command) for proc in rows]
+
+    launch = quiet_wait.watching_launcher(0.3, interval_seconds=0.05, list_processes=no_cpu, resolution_seconds=1.0)
+
+    assert launch("sleep 2; exit 4", tmp_path, None, 60.0) == 4
 
 
 def test_a_runner_that_exits_returns_its_exit_code(tmp_path):
