@@ -12,12 +12,15 @@ import ast
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -1198,6 +1201,224 @@ class BoundroomImportGuardTests(unittest.TestCase):
             if entry.get("component") is None and path.suffix in {".py", ".sh"}:
                 with self.subTest(core=str(path.relative_to(REPO_ROOT))):
                     self.assertIsNone(reference.search(path.read_text(encoding="utf-8")))
+
+    # --- the caller's git environment ------------------------------------
+    #
+    # A consumer's pre-push hook runs --check, and git exports the pushing repository's variables
+    # to its hooks. From a `git worktree add` checkout that includes an absolute GIT_DIR, which
+    # every `git -C <source>` call would follow back into the consumer.
+
+    def synced_consumer(self) -> str:
+        """A canonical source and a consumer that has synced it and committed. Returns the pin."""
+        pin = self.canonical_source_with(("seed.txt", "seed\n"))
+        self.write_manifest([self.entry("seed.txt", "automation/seed.txt")])
+        self.init_consumer()
+        self.write_target("app.txt", "consumer\n")
+        self.assertEqual(0, self.run_tool("--sync", pin=pin).returncode)
+        self.commit_consumer()
+        return pin
+
+    def recording_gate(self) -> tuple[str, Path, Path]:
+        """A quality command that records the commit and the environment the gate ran with."""
+        gate = self.tmpdir / "gate.sh"
+        head, environment = self.tmpdir / "gate-head.txt", self.tmpdir / "gate-env.txt"
+        gate.write_text('#!/bin/sh\ngit rev-parse HEAD > "$1" && env > "$2"\n', encoding="utf-8")
+        return shlex.join(["sh", str(gate), str(head), str(environment)]), head, environment
+
+    @staticmethod
+    def gate_environment(recorded: Path) -> dict[str, str]:
+        lines = recorded.read_text(encoding="utf-8").splitlines()
+        return dict(line.split("=", 1) for line in lines if "=" in line)
+
+    @staticmethod
+    def repository_variables() -> list[str]:
+        """What git itself clears when it moves into another repository, less the -c settings."""
+        listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True)
+        names = listed.stdout.split()
+        assert "GIT_DIR" in names and "GIT_WORK_TREE" in names, names
+        return [name for name in names if name not in {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}]
+
+    def push_with_a_check_hook(self, checkout: Path, pin: str, gate: str) -> subprocess.CompletedProcess[str]:
+        """Push from `checkout` through a pre-push hook that runs --check, as Owlory's does."""
+        hooks = self.tmpdir / "hooks"
+        hooks.mkdir(exist_ok=True)
+        check = shlex.join(
+            [
+                str(SYNC_TOOL),
+                "--check",
+                "--pin",
+                pin,
+                "--expect-remote",
+                self.remote,
+                "--quality-command",
+                gate,
+                "--source",
+                str(self.source),
+                "--manifest",
+                str(self.manifest),
+            ]
+        )
+        hook = hooks / "pre-push"
+        hook.write_text(f'#!/bin/sh\nexec {check} --target "$(pwd)"\n', encoding="utf-8")
+        hook.chmod(0o755)
+        remote = self.tmpdir / "consumer-remote.git"
+        if not remote.exists():
+            self.git(self.tmpdir, "init", "--quiet", "--bare", str(remote))
+        # core.hooksPath on the command line, as Owlory's push does, which also hands the hook
+        # GIT_CONFIG_PARAMETERS.
+        return subprocess.run(
+            ["git", "-C", str(checkout), "-c", f"core.hooksPath={hooks}", "push", str(remote), "HEAD:refs/heads/sync"],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_12_a_pre_push_check_from_a_consumer_worktree_reads_the_source(self) -> None:
+        """Pushing from a `git worktree add` checkout used to fail with "it is a checkout of the canonical source".
+
+        The hook's GIT_DIR is absolute in a worktree, so the source's own git calls read the
+        consumer's repository, and protection 1 found the two the same.
+        """
+        pin = self.synced_consumer()
+        worktree = self.tmpdir / "consumer-worktrees" / "sync"
+        self.git(self.target, "worktree", "add", "--quiet", "-b", "sync", str(worktree))
+        gate, head, environment = self.recording_gate()
+
+        result = self.push_with_a_check_hook(worktree, pin, gate)
+
+        self.assertEqual(0, result.returncode, msg=result.stderr)
+        self.assertIn("result: target is current", result.stdout + result.stderr)
+        # The gate runs the source's own checks, so its git must see the pinned source too.
+        self.assertEqual(pin, head.read_text(encoding="utf-8").strip())
+        inherited = self.gate_environment(environment)
+        self.assertEqual([], [name for name in self.repository_variables() if name in inherited])
+        # The caller's -c settings are not about which repository, and git passes them on itself.
+        self.assertIn("core.hookspath", inherited.get("GIT_CONFIG_PARAMETERS", "").lower())
+
+    def test_12b_a_pre_push_check_from_a_plain_consumer_clone_passes(self) -> None:
+        """The case that always worked, kept beside the worktree case."""
+        pin = self.synced_consumer()
+        gate, head, _ = self.recording_gate()
+
+        result = self.push_with_a_check_hook(self.target, pin, gate)
+
+        self.assertEqual(0, result.returncode, msg=result.stderr)
+        self.assertEqual(pin, head.read_text(encoding="utf-8").strip())
+
+    def test_12c_inherited_repository_variables_do_not_redirect_the_source_checks(self) -> None:
+        """Each variable git uses to find a repository, pointed at the consumer, changes nothing.
+
+        Before the fix each of these made a source check read the consumer: its common dir
+        (protection 1), its index or work tree (protection 4) or its objects.
+        """
+        pin = self.synced_consumer()
+        gate, head, environment = self.recording_gate()
+        git_dir = self.target / ".git"
+        pointers = {
+            "GIT_DIR": git_dir,
+            "GIT_COMMON_DIR": git_dir,
+            "GIT_WORK_TREE": self.target,
+            "GIT_INDEX_FILE": git_dir / "index",
+            "GIT_OBJECT_DIRECTORY": git_dir / "objects",
+        }
+        for name in self.repository_variables():
+            with self.subTest(variable=name):
+                head.unlink(missing_ok=True)
+                value = str(pointers.get(name, git_dir))
+                result = subprocess.run(
+                    [
+                        str(SYNC_TOOL),
+                        "--check",
+                        "--pin",
+                        pin,
+                        "--expect-remote",
+                        self.remote,
+                        "--quality-command",
+                        gate,
+                        "--source",
+                        str(self.source),
+                        "--manifest",
+                        str(self.manifest),
+                        "--target",
+                        str(self.target),
+                    ],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, name: value},
+                )
+
+                self.assertEqual(0, result.returncode, msg=result.stderr)
+                self.assertEqual(pin, head.read_text(encoding="utf-8").strip())
+                self.assertNotIn(name, list(self.gate_environment(environment)))
+
+    def test_12e_every_git_call_and_the_gate_get_no_repository_variable(self) -> None:
+        """Checked on the script's own call sites, not through what one gate happens to notice.
+
+        For most of these names the end-to-end tests only see the gate's environment, so a
+        git call given a list of its own could miss one without a test failing.
+        """
+        program = sync_program()
+        inherited = {name: "/elsewhere" for name in self.repository_variables()}
+        kept = {"GIT_CONFIG_PARAMETERS": "'safe.directory'='*'", "GIT_CONFIG_COUNT": "0", "SYNC_TEST_PROBE": "kept"}
+        with (
+            unittest.mock.patch.dict(os.environ, {**inherited, **kept}),
+            unittest.mock.patch.object(program.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+        ):
+            program.git_result(self.source, "status")
+            program.verify_source_quality(self.source, "make reusable-check")
+
+        self.assertEqual(2, run.call_count)
+        for call in run.call_args_list:
+            with self.subTest(argv=call.args[0]):
+                environment = call.kwargs["env"]
+                self.assertEqual([], sorted(set(inherited) & set(environment)))
+                self.assertEqual(kept, {name: environment.get(name) for name in kept})
+
+    def test_12d_a_dirty_source_is_refused_whatever_git_dir_names(self) -> None:
+        """Clearing the caller's GIT_DIR must not switch a source check off: it reads the source."""
+        pin = self.synced_consumer()
+        self.write_source("unpublished.txt", "not committed\n")
+
+        result = subprocess.run(
+            [
+                str(SYNC_TOOL),
+                "--check",
+                "--pin",
+                pin,
+                "--expect-remote",
+                self.remote,
+                "--quality-command",
+                "true",
+                "--source",
+                str(self.source),
+                "--manifest",
+                str(self.manifest),
+                "--target",
+                str(self.target),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_DIR": str(self.target / ".git"), "GIT_WORK_TREE": str(self.target)},
+        )
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("uncommitted changes", result.stderr)
+        self.assertIn("unpublished.txt", result.stderr)
+
+
+def sync_program() -> types.ModuleType:
+    """The Python program inside Tools/boundroom-sync.sh, loaded as a module without running main()."""
+    text = SYNC_TOOL.read_text(encoding="utf-8")
+    body = text.split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+    module = types.ModuleType("boundroom_sync_program")
+    # dataclasses resolves the defining module through sys.modules.
+    sys.modules[module.__name__] = module
+    try:
+        exec(compile(body, str(SYNC_TOOL), "exec"), module.__dict__)
+    finally:
+        del sys.modules[module.__name__]
+    return module
 
 
 class PinStatusTests(unittest.TestCase):

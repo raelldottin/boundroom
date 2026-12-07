@@ -613,13 +613,47 @@ def sync_entries(
     return 0
 
 
+# The variables that tell git which repository, work tree, index and objects to use: what git
+# itself clears when it moves into another repository (`git rev-parse --local-env-vars`). A hook
+# inherits them from the repository being pushed, and from a `git worktree add` checkout GIT_DIR is
+# absolute, so `git -C <source>` would read the consumer. The caller's -c settings
+# (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT) stay: they say how to run git, not where, and git
+# passes them on into another repository too.
+REPOSITORY_VARIABLES = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+
+
+def own_repository_environment() -> dict[str, str]:
+    """This process's environment without the caller's repository, for git run on a named one."""
+    return {name: value for name, value in os.environ.items() if name not in REPOSITORY_VARIABLES}
+
+
 def git_result(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run git without raising. Callers that must tell one failure from another read stderr."""
+    """Run git in `repo` without raising. Callers that must tell one failure from another read stderr.
+
+    Every source and target check runs through here, so each reads the repository it names.
+    """
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         check=False,
+        env=own_repository_environment(),
     )
 
 
@@ -742,7 +776,10 @@ def verify_source_quality(source_root: Path, command: str) -> None:
         raise SyncError("empty --quality-command: the canonical quality gate must be a runnable command")
 
     try:
-        result = subprocess.run(argv, cwd=source_root, capture_output=True, text=True, check=False)
+        # The gate's own git calls must see the source too, or its checks describe the consumer.
+        result = subprocess.run(
+            argv, cwd=source_root, capture_output=True, text=True, check=False, env=own_repository_environment()
+        )
     except OSError as error:
         raise SyncError(
             f"could not run the canonical quality gate {command!r} in {source_root}: {error}"
