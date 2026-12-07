@@ -6,8 +6,10 @@ without the ``boundroom[telemetry]`` extra. Each report now has a ``slice_run`` 
 
 - ``started_at`` and ``finished_at``, UTC, and ``duration_seconds`` between them;
 - ``runner``: ``null`` when no runner started, or its ``exit_code`` (``null`` when it never exited, as
-  when it was killed at its timeout), its ``seconds``, and the ``cost_usd`` and ``turns`` Claude Code
-  reported, ``null`` from any other runner.
+  when it was killed at its timeout), its ``seconds``, and the ``cost_usd``, ``turns`` and
+  ``result_subtype`` Claude Code reported, ``null`` from any other runner. ``result_subtype`` is how
+  Claude Code ended the session: ``success``, or an ``error_*`` such as ``error_max_turns`` when
+  ``BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS`` stopped it.
 
 The supervisor asks ``run_agent.sh`` for Claude Code's JSON result through a file of its own, reads
 the cost and turns from it, and prints the result's text where Claude Code would have printed it.
@@ -131,11 +133,11 @@ class TestEveryReportLine:
         slice_run = written["slice_run"]
         assert_timed(slice_run, before, after)
         runner = slice_run["runner"]
-        assert set(runner) == {"exit_code", "seconds", "cost_usd", "turns"}
+        assert set(runner) == {"exit_code", "seconds", "cost_usd", "turns", "result_subtype"}
         assert runner["exit_code"] == 0
         assert 0 <= runner["seconds"] <= slice_run["duration_seconds"]
         # Not Claude Code through run_agent.sh: nothing reported a cost.
-        assert (runner["cost_usd"], runner["turns"]) == (None, None)
+        assert (runner["cost_usd"], runner["turns"], runner["result_subtype"]) == (None, None, None)
 
     def test_a_failed_runner_records_its_exit_code(self, queue, monkeypatch, tmp_path):
         path, _ = queue
@@ -199,7 +201,13 @@ class TestClaudeCodesCost:
         argv = args.read_text(encoding="utf-8").split("\n")
         assert argv[argv.index("--output-format") + 1] == "json"
         (written,) = lines(report_file)
-        assert written["slice_run"]["runner"] | {"seconds": 0} == {"exit_code": 0, "seconds": 0, "cost_usd": 0.25, "turns": 3}
+        assert written["slice_run"]["runner"] | {"seconds": 0} == {
+            "exit_code": 0,
+            "seconds": 0,
+            "cost_usd": 0.25,
+            "turns": 3,
+            "result_subtype": "success",
+        }
         out = capfd.readouterr().out
         # Claude Code's text, where it would have printed it, and not the JSON it was asked for.
         assert "Claude says the slice is done.\n" in out
@@ -215,6 +223,40 @@ class TestClaudeCodesCost:
         (written,) = lines(report_file)
         runner = written["slice_run"]["runner"]
         assert (runner["exit_code"], runner["cost_usd"], runner["turns"]) == (1, 5.01, 3)
+        assert runner["result_subtype"] == "error_max_budget_usd"
+
+    def test_a_session_the_turn_cap_stopped_says_so_in_its_report(self, queue, monkeypatch, capfd, tmp_path):
+        """Claude Code's result for a session that reached --max-turns has no text, only its subtype and errors."""
+        path, _ = queue
+        result = {k: v for k, v in CLAUDE_RESULT.items() if k != "result"} | {
+            "subtype": "error_max_turns",
+            "is_error": True,
+            "num_turns": 40,
+            "total_cost_usd": 1.75,
+            "errors": ["Reached maximum number of turns (40)"],
+        }
+        command, args = claude_runner(tmp_path, monkeypatch, result=result, exit_code=1)
+        monkeypatch.setenv("BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS", "40")
+        report_file = tmp_path / "reports.jsonl"
+
+        assert supervise(monkeypatch, "--single-slice", "--agent-cmd", command, "--report-file", str(report_file)) == 1
+
+        argv = args.read_text(encoding="utf-8").split("\n")
+        assert argv[argv.index("--max-turns") + 1] == "40"
+        (written,) = lines(report_file)
+        runner = written["slice_run"]["runner"]
+        assert (runner["exit_code"], runner["turns"], runner["cost_usd"]) == (1, 40, 1.75)
+        assert runner["result_subtype"] == "error_max_turns"
+        assert written["queue_status"] == "failed"
+        assert written["reason"] == (
+            f"Agent command exited with code 1 for slice {FIRST}. "
+            "Claude Code ended the session with error_max_turns after 40 turns: Reached maximum number of turns (40)."
+        )
+        assert statuses(path)[FIRST] == "failed"
+        # Where Claude Code's text would have been, what it said instead.
+        assert "Claude Code ended the session with error_max_turns after 40 turns: Reached maximum number of turns (40).\n" in (
+            capfd.readouterr().out
+        )
 
     def test_output_that_is_not_a_json_result_is_printed_as_it_came_and_costs_nothing(self, queue, monkeypatch, capfd, tmp_path):
         command, _ = claude_runner(tmp_path, monkeypatch, result="Error: something went wrong")
@@ -289,6 +331,29 @@ class TestReadingTheResult:
         result = run_next.read_runner_result(text)
 
         assert (result.cost_usd, result.turns, result.printed) == (cost, turns, printed)
+
+    @pytest.mark.parametrize(
+        ("fields", "subtype", "printed"),
+        [
+            ({}, "success", "Claude says the slice is done.\n"),
+            ({"subtype": 3}, None, "Claude says the slice is done.\n"),
+            (
+                {"subtype": "error_max_turns", "num_turns": 7, "errors": ["Reached maximum number of turns (7)"], "result": None},
+                "error_max_turns",
+                "Claude Code ended the session with error_max_turns after 7 turns: Reached maximum number of turns (7).\n",
+            ),
+            ({"subtype": "error_max_turns", "num_turns": "7", "errors": "not a list", "result": None}, "error_max_turns",
+             "Claude Code ended the session with error_max_turns.\n"),
+            ({"subtype": "error_during_execution", "errors": ["a", 2, "b"], "result": None}, "error_during_execution",
+             "Claude Code ended the session with error_during_execution after 3 turns: a; b.\n"),
+            ({"subtype": "error_max_turns", "result": "its own text"}, "error_max_turns", "its own text\n"),
+        ],
+        ids=["success", "not-a-string", "max-turns", "malformed", "errors-not-strings", "text-wins"],
+    )  # fmt: skip
+    def test_the_subtype_is_recorded_and_an_error_without_text_is_described(self, fields, subtype, printed):
+        result = run_next.read_runner_result(json.dumps(CLAUDE_RESULT | fields))
+
+        assert (result.subtype, result.printed) == (subtype, printed)
 
     @pytest.mark.parametrize("value", ["NaN", "Infinity", "1e999"])
     def test_a_cost_that_is_not_finite_is_none(self, value):

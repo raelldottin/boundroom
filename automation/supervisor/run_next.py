@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Collection, Generator, Mapping, Optional, Sequence, TypeVar
@@ -711,14 +711,19 @@ RUNNER_RESULT_ENV = "BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE"
 
 @dataclass(frozen=True)
 class RunnerResult:
-    """What a runner's result file said: Claude Code's cost and turns, and the text to print in its place.
+    """What a runner's result file said: Claude Code's cost, turns and subtype, and the text to print in its place.
 
-    The runner reports these about itself, so they are a record, never evidence a gate reads.
+    ``subtype`` is how Claude Code ended the session: ``success``, or an ``error_*`` such as
+    ``error_max_turns`` when ``--max-turns`` stopped it. The runner reports these about itself, so
+    they are a record, never evidence a gate reads.
     """
 
     cost_usd: Optional[float]
     turns: Optional[int]
     printed: str
+    subtype: Optional[str] = None
+    # One sentence saying so, when Claude Code ended the session with an ``error_*`` subtype.
+    ended_with_error: Optional[str] = None
 
 
 def _count(value: object, kind: type) -> Optional[float | int]:
@@ -746,7 +751,18 @@ def read_runner_result(text: str) -> RunnerResult:
         printed += "\n"
     cost = _count(data.get("total_cost_usd"), float)
     turns = _count(data.get("num_turns"), int)
-    return RunnerResult(None if cost is None else float(cost), None if turns is None else int(turns), printed)
+    subtype = data.get("subtype") if isinstance(data.get("subtype"), str) else None
+    ended: Optional[str] = None
+    if subtype is not None and subtype.startswith("error_"):
+        # An error result, such as the one --max-turns ends a session with, has no text, only its errors.
+        errors = data.get("errors")
+        said = [error for error in errors if isinstance(error, str)] if isinstance(errors, list) else []
+        ended = f"Claude Code ended the session with {subtype}"
+        if turns is not None:
+            ended += f" after {turns} turn{'' if turns == 1 else 's'}"
+        ended += (": " + "; ".join(said) if said else "") + "."
+        printed = printed or ended + "\n"
+    return RunnerResult(None if cost is None else float(cost), None if turns is None else int(turns), printed, subtype, ended)
 
 
 def utc_timestamp(moment: datetime) -> str:
@@ -1106,11 +1122,17 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     claim_mark = run.store.mark()
 
     fail_started = False
+    # What the runner reported about its session, once it has run (read_runner_result).
+    reported: list[RunnerResult] = []
 
     def record_failure(failure: Failure) -> int:
         """Fail the slice in the run.store, and report it. Returns the run's exit code."""
         nonlocal fail_started
         fail_started = True
+        # A session Claude Code ended with an error, such as its turn cap, says so beside whatever failed.
+        ended = reported[0].ended_with_error if reported else None
+        if ended:
+            failure = replace(failure, reason=f"{failure.reason} {ended}")
         run.tracer.mark(
             "boundroom.decision",
             error_code=failure.code,
@@ -1157,7 +1179,6 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         session_started = time.monotonic()
         session_outcome = "error"
         session_exit: Optional[int] = None
-        reported: list[RunnerResult] = []
         try:
             # What Boundroom knows for certain about the runner, under boundroom.* names. The model,
             # tokens and provider are the runner's, unseen here, so no gen_ai.* attribute is set.
@@ -1616,6 +1637,7 @@ def runner_session(exit_code: Optional[int], seconds: float, reported: Sequence[
         "seconds": round(seconds, 3),
         "cost_usd": None if result is None else result.cost_usd,
         "turns": None if result is None else result.turns,
+        "result_subtype": None if result is None else result.subtype,
     }
 
 
@@ -1623,8 +1645,8 @@ def slice_run_block(started_at: datetime, started: float, runner: Optional[dict]
     """When a slice's steps began and this report was made, how long that took, and its runner's session.
 
     *runner* is ``None`` when no runner started. Its ``exit_code`` is ``None`` when the runner never
-    exited, as when it was killed at its timeout; ``cost_usd`` and ``turns`` are what Claude Code
-    reported, ``None`` from any other runner.
+    exited, as when it was killed at its timeout; ``cost_usd``, ``turns`` and ``result_subtype`` are
+    what Claude Code reported, ``None`` from any other runner.
     """
     finished_at = started_at + timedelta(seconds=time.monotonic() - started)
     return {

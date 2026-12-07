@@ -96,7 +96,7 @@ Every setting known today. The registry is built from this table in RA-SET-001, 
 | Settings | Class |
 | --- | --- |
 | `--handoff-dir`, `--include-blocked`, `--dry-run`, `--hermes`, `--memory-config`, `--memory-project`; `evaluate_handoff.py`'s `--slice-id`, `--handoff`, `--base-sha`, `--head-sha`, `--queue`, `--dry-run`; the projection's `--board-dir`, `--overlay`, `--shadow-queue`; sync's `--check`, `--sync`, `--target`, `--source`, `--manifest`, `--quality-command`, `--runtime-python` | advanced. A skill's own required arguments are shown with that skill, not in the quick view. |
-| `BOUNDROOM_CLAUDE_BIN`, `BOUNDROOM_CODEX_BIN`, `BOUNDROOM_HERMES_BIN`, `BOUNDROOM_HERMES_TRANSPORT`, `BOUNDROOM_HERMES_MAX_TURNS`, `BOUNDROOM_HERMES_PYTHON`, `BOUNDROOM_HERMES_USAGE_DIR`, policy `handoff_timeout_seconds`, memory `timeout_seconds`, memory budgets, memory project grants | advanced |
+| `BOUNDROOM_CLAUDE_BIN`, `BOUNDROOM_CODEX_BIN`, `BOUNDROOM_HERMES_BIN`, `BOUNDROOM_HERMES_TRANSPORT`, `BOUNDROOM_HERMES_MAX_TURNS`, `BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS`, `BOUNDROOM_HERMES_PYTHON`, `BOUNDROOM_HERMES_USAGE_DIR`, policy `handoff_timeout_seconds`, memory `timeout_seconds`, memory budgets, memory project grants | advanced |
 | `BOUNDROOM_HERMES_SANDBOX_IMAGE` | security, but shown only when the runner is Hermes |
 | `BOUNDROOM_SUPERVISOR_CONTEXT_FILE`, `_HANDOFF_FILE`, `_SLICE_ID` and their legacy names | internal: exported to the agent |
 | `BOUNDROOM_SANDBOX_PROBE_COMMAND`, `_PROBE_BARRIER`, `_PROBE_BARRIER_SECONDS`, `BOUNDROOM_UNLISTED_SENTINEL` | internal: test and diagnostic hooks |

@@ -16,6 +16,7 @@ To see the values in effect, run `python3 automation/supervisor/settings_view.py
 | `claude_profile_ceiling` | security | computed | `--runner-profile-ceiling` | `BOUNDROOM_CLAUDE_PROFILE_CEILING` |  | The most a Claude runner may get; edits by default, unbounded when the machine is declared isolated. One of bounded, edits, unbounded. |
 | `claude_isolated` | security |  |  | `BOUNDROOM_CLAUDE_ISOLATED` |  | 1 declares this run is in a container or VM, which lets the ceiling admit unbounded. |
 | `claude_settings` | security |  |  | `BOUNDROOM_CLAUDE_SETTINGS` |  | The operator's own Claude Code settings file, for the custom profile. |
+| `claude_runner_max_turns` | advanced |  |  | `BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS` |  | A turn cap for a Claude Code session (--max-turns), with or without a profile; a positive integer. Unset, there's none: choosing a default is the owner's budget decision. |
 | `codex_bin` | advanced | `codex` |  | `BOUNDROOM_CODEX_BIN` |  | The Codex executable. |
 | `claude_bin` | advanced | `claude` |  | `BOUNDROOM_CLAUDE_BIN` |  | The Claude Code executable. |
 | `hermes_bin` | advanced | `hermes` |  | `BOUNDROOM_HERMES_BIN` |  | The Hermes executable. |

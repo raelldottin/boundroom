@@ -51,6 +51,8 @@ Runner selection:
     runner profile is chosen (default: acceptEdits).
   BOUNDROOM_CLAUDE_RUNNER_BUDGET_USD sets the Claude budget cap in USD when no
     runner profile is chosen (default: 5).
+  BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS caps a Claude session at that many turns
+    (--max-turns), with or without a profile (default: unset, no turn cap).
   BOUNDROOM_HERMES_BIN overrides the Hermes executable.
   BOUNDROOM_HERMES_USAGE_DIR collects a per-session usage and controls report.
   HERMES_REVISION is recorded in that report; set it to the pinned Hermes commit.
@@ -280,6 +282,21 @@ case "$agent_runner" in
       echo "Claude Code CLI not found. Set BOUNDROOM_CLAUDE_BIN or install claude." >&2
       exit 69
     fi
+    # A turn cap, when the operator sets one: a session looping on fix and test stops at it instead of
+    # at the budget cap or the slice's timeout. Unset by default, because a default cap is the owner's
+    # budget decision, made from the turns each report's slice_run.runner records. Refused before
+    # Claude Code starts unless it is a positive integer in plain digits, so nothing else rides in.
+    max_turns_args=()
+    claude_max_turns="${BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS:-}"
+    if [[ -n "$claude_max_turns" ]]; then
+      case "$claude_max_turns" in
+        *[!0-9]* | 0*)
+          echo "BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS must be a positive integer: $claude_max_turns" >&2
+          exit 64
+          ;;
+      esac
+      max_turns_args=(--max-turns "$claude_max_turns")
+    fi
     # The supervisor's file for Claude Code's JSON result, from which it reads the session's cost and
     # prints the result's text. Set only by the supervisor: run by hand, Claude Code prints its text.
     output_args=()
@@ -307,6 +324,7 @@ case "$agent_runner" in
       --no-session-persistence \
       ${output_args[@]+"${output_args[@]}"} \
       "${profile_args[@]}" \
+      ${max_turns_args[@]+"${max_turns_args[@]}"} \
       --add-dir "$repo_root" \
       < "$prompt_file"
     ;;
