@@ -155,8 +155,8 @@ A span whose step failed or was blocked gets the OpenTelemetry status ERROR. Its
 
 | Span | ERROR when | Reason code |
 | --- | --- | --- |
-| `boundroom.decision` | the verdict is `failed`, `stop_failed`, `stop_blocked` or `reject` | the verdict, or for run_next's own stops `agent_exit_nonzero`, `agent_timeout`, `handoff_missing`, `handoff_invalid`, `handoff_slice_mismatch`, `git_error` or `supervisor_error` |
-| `boundroom.agent_session` | the runner exits non-zero | `agent_exit_nonzero`, or `agent_timeout` for exit 124 |
+| `boundroom.decision` | the verdict is `failed`, `stop_failed`, `stop_blocked` or `reject` | the verdict, or for run_next's own stops `agent_exit_nonzero`, `agent_timeout`, `handoff_missing`, `handoff_invalid`, `handoff_slice_mismatch`, `handoff_dir_tampered`, `git_error` or `supervisor_error` |
+| `boundroom.agent_session` | the runner exits non-zero, or the handoff watch failed the session | `agent_exit_nonzero`, or `agent_timeout` for exit 124; `handoff_dir_tampered`, after its exit code is recorded |
 | `boundroom.run` | the process exits non-zero, including the sync tool's `--check` finding drift | `exit_nonzero`; `refused` for a sync refusal |
 | `boundroom.lane` | the lane's slice, or the child, failed, or an interrupt or an error stopped the lane | the failure's reason code, such as `agent_exit_nonzero` or `lane_integration_conflict`; `interrupted` |
 | `boundroom.sync.*` | the step was refused | `refused` |

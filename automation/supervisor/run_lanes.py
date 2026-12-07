@@ -90,6 +90,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from automation.supervisor import (  # noqa: E402
+    handoff_watch,
     kanban_projection,
     lane_admission,
     lane_plan,
@@ -1230,7 +1231,9 @@ class Lane(_Runner, run_next.Workspace):
         """Before a revision session writes over the handoff, keep the plan it revises beside it, as attempt evidence."""
         assert self.handoff_path is not None and self.workspace is not None and self.delegation is not None
         number = len(self.delegation.sessions)
-        keep_evidence(self.repo_root, self.workspace.path, self.handoff_path, f".plan-{number}")
+        kept = keep_evidence(self.repo_root, self.workspace.path, self.handoff_path, f".plan-{number}")
+        if self.controller.run is not None:
+            self.controller.run.watch.recorded(kept)
 
     def revision_steps(self) -> Generator[run_next.Launch, int, dict | run_next.Failure]:
         """The parent's one revision session: a fresh runner in its worktree that sees the children's verdicts so far."""
@@ -1261,6 +1264,9 @@ class Lane(_Runner, run_next.Workspace):
         """
         run, delegating, workspace, handoff_path = self.controller.run, self.delegation, self._workspace(), self.handoff_path
         assert run is not None and delegating is not None and delegating.state is not None and handoff_path is not None
+        appeared = run.watch.between(claimed=True)
+        if appeared:
+            return run_next.Failure(appeared.removeprefix("stop: "), handoff_watch.TAMPERED, REFUSED)
         try:
             bundle = run_next.build_context_bundle(
                 repo_root=run.repo_root,
@@ -1295,9 +1301,12 @@ class Lane(_Runner, run_next.Workspace):
                     extra_env=extra_env,
                     environ=run.environ,
                     lane=True,
+                    watch=run.watch,
                 ),
                 purpose=purpose,
             )
+        except handoff_watch.HandoffDirTampered as error:
+            return run_next.Failure(str(error), "handoff_dir_tampered", REFUSED)
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return run_next.Failure(
                 f"Supervisor error while running the {what} of slice {self.slice_id}: {error}",
@@ -1560,7 +1569,9 @@ class Lane(_Runner, run_next.Workspace):
             self._write(lane_recovery.closed(record, queue_status, reason, _now()))
             for child in self.children():
                 child.close(queue_status, reason)
-            carry_handoff(self.repo_root, workspace.path, handoff_path, self.environ, drop_untracked=queue_status == "done")
+            self._recorded(
+                carry_handoff(self.repo_root, workspace.path, handoff_path, self.environ, drop_untracked=queue_status == "done")
+            )
             if queue_status == "done":
                 assert record.judgement is not None  # settle judged it
                 if self.controller.keep_proof_files:
@@ -1604,7 +1615,7 @@ class Lane(_Runner, run_next.Workspace):
                 for child in self.children():
                     child.close("failed", f"{failure.code}: {failure.reason}")
             if workspace is not None:
-                carry_handoff(self.repo_root, workspace.path, handoff_path, self.environ, drop_untracked=False)
+                self._recorded(carry_handoff(self.repo_root, workspace.path, handoff_path, self.environ, drop_untracked=False))
         except Exception as error:
             print(f"warning: after failing slice {record.slice_id if record else '?'}: {error}", file=sys.stderr)
         finally:
@@ -1623,6 +1634,11 @@ class Lane(_Runner, run_next.Workspace):
         return report
 
     # --- helpers -----------------------------------------------------------------------------------
+
+    def _recorded(self, path: Optional[Path]) -> None:
+        """The supervisor wrote *path* into the handoff directory: no runner's window counts it (``handoff_watch``)."""
+        if self.controller.run is not None:
+            self.controller.run.watch.recorded(path)
 
     def _open_record(self) -> lane_recovery.AttemptRecord:
         assert self.record is not None, "no attempt in flight"
@@ -1743,7 +1759,7 @@ class ChildLane(_Runner):
         run = self.controller.run
         if self.handoff_path is not None and run is not None:
             try:
-                keep_child_handoff(self.handoff_path, run.handoff_dir)
+                run.watch.recorded(keep_child_handoff(self.handoff_path, run.handoff_dir))
             except OSError as error:
                 print(f"warning: couldn't keep child lane {self.slice_id}'s handoff: {error}", file=sys.stderr)
 
@@ -1796,6 +1812,9 @@ class ChildLane(_Runner):
             left = policy.git_dirty_paths(self.workspace.path)
             if left:
                 raise lane_workspace.LaneWorkspaceError("lane_setup left files Git doesn't ignore: " + ", ".join(left))
+            appeared = run.watch.between(claimed=True)  # before the bundle reads the handoff directory (handoff_watch)
+            if appeared:
+                return self._failed(run_next.Failure(appeared.removeprefix("stop: "), handoff_watch.TAMPERED, REFUSED))
             parent_bundle = run_next.build_context_bundle(
                 repo_root=run.repo_root,
                 queue_path=run.repo_root / run.args.queue,
@@ -1828,8 +1847,11 @@ class ChildLane(_Runner):
                     extra_env=extra_env,
                     environ=run.environ,
                     lane=True,
+                    watch=run.watch,
                 ),
             )
+        except handoff_watch.HandoffDirTampered as error:
+            return self._failed(run_next.Failure(str(error), "handoff_dir_tampered", REFUSED))
         except Exception as error:  # noqa: BLE001 - a timeout or a runner that can't start, as run_next records it
             return self._failed(
                 run_next.Failure(
@@ -1990,17 +2012,33 @@ def recorded_session(
     if run.profile is not None:
         runner_attributes["boundroom.runner.profile"] = run.profile.effective
     started, outcome = time.monotonic(), "error"
+    tampered: Optional[handoff_watch.HandoffDirTampered] = None
+    exit_code = 0  # set by the session, or the session raises
     try:
         with run.tracer.span("boundroom.agent_session", slice_id=slice_id, **runner_attributes, **attributes) as session:
             runner = telemetry.runner_environment(
                 run.telemetry_settings_resolved, run.environ, session, run.tracer.run_id, slice_id
             )
-            exit_code = yield from start(runner.variables)
-            outcome = telemetry_metrics.session_outcome(exit_code)
-            run.tracer.annotate(session, exit_code=exit_code)
-            if exit_code != 0:
-                run.tracer.fail(session, run_next.session_error(exit_code))
-            return exit_code
+            try:
+                exit_code = yield from start(runner.variables)
+            except handoff_watch.HandoffDirTampered as error:
+                # Recorded as it ended, its exit code or its timeout, then failed for the tampering. Raised
+                # once the span is closed, so its status is the reason code, not the exception's.
+                tampered = error
+                if error.exit_code is not None:
+                    outcome = telemetry_metrics.session_outcome(error.exit_code)
+                    run.tracer.annotate(session, exit_code=error.exit_code)
+                elif isinstance(error.__cause__, subprocess.TimeoutExpired):
+                    outcome = "timeout"
+                run.tracer.fail(session, handoff_watch.TAMPERED)
+            else:
+                outcome = telemetry_metrics.session_outcome(exit_code)
+                run.tracer.annotate(session, exit_code=exit_code)
+                if exit_code != 0:
+                    run.tracer.fail(session, run_next.session_error(exit_code))
+        if tampered is not None:
+            raise tampered
+        return exit_code
     except subprocess.TimeoutExpired:
         outcome = "timeout"
         raise
@@ -2019,20 +2057,27 @@ def child_handoff_dir(lane_root: Path, attempt_id: str) -> Path:
     return lane_root / f"{lane_workspace.check_component(attempt_id, 'attempt id')}.handoff"
 
 
-def keep_child_handoff(handoff_path: Path, handoff_dir: Path) -> None:
-    """Copy a child's handoff, a regular file and not a symbolic link, into *handoff_dir* under its own name, unless one is there."""
+def keep_child_handoff(handoff_path: Path, handoff_dir: Path) -> Optional[Path]:
+    """Copy a child's handoff, a regular file and not a symbolic link, into *handoff_dir* under its own name, unless one is there.
+
+    Returns the copy when it holds the child's handoff, for the handoff watch; None otherwise.
+    """
     if handoff_path.is_symlink() or not handoff_path.is_file():
-        return
+        return None
     target = handoff_dir / handoff_path.name
     if not (target.exists() or target.is_symlink()):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(handoff_path, target)
+    return target if same_file_contents(handoff_path, target) else None
 
 
-def keep_evidence(repo_root: Path, lane: Path, handoff_path: Path, suffix: str) -> None:
-    """Copy a parent session's handoff beside where run_next leaves handoffs, as ``<name><suffix>.json``, unless one is there."""
+def keep_evidence(repo_root: Path, lane: Path, handoff_path: Path, suffix: str) -> Optional[Path]:
+    """Copy a parent session's handoff beside where run_next leaves handoffs, as ``<name><suffix>.json``, unless one is there.
+
+    Returns the copy when it holds the handoff, for the handoff watch; None otherwise.
+    """
     if handoff_path.is_symlink() or not handoff_path.is_file():
-        return
+        return None
     try:
         target = repo_root / handoff_path.relative_to(lane)
     except ValueError:
@@ -2041,6 +2086,7 @@ def keep_evidence(repo_root: Path, lane: Path, handoff_path: Path, suffix: str) 
     if not (target.exists() or target.is_symlink()):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(handoff_path, target)
+    return target if same_file_contents(handoff_path, target) else None
 
 
 def _git(cwd: Path, environ: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[str]:
@@ -2115,24 +2161,38 @@ def handoff_edited_after_commit(lane: Path, handoff_relative: str, environ: Mapp
     return any(line and not line.startswith("??") for line in status.splitlines())
 
 
-def carry_handoff(repo_root: Path, lane: Path, handoff_path: Path, environ: Mapping[str, str], *, drop_untracked: bool) -> None:
+def carry_handoff(
+    repo_root: Path, lane: Path, handoff_path: Path, environ: Mapping[str, str], *, drop_untracked: bool
+) -> Optional[Path]:
     """Copy the lane's handoff to where run_next leaves it, in the repository's worktree, unless one is there.
 
     Only a regular file inside the lane is copied, never a symbolic link. With ``drop_untracked``,
-    an untracked handoff is then deleted from the lane, so its worktree can be removed.
+    an untracked handoff is then deleted from the lane, so its worktree can be removed. Returns the
+    copy when it holds the lane's handoff, whether copied now or landed with the lane's commits, for
+    the handoff watch to record as the supervisor's (``handoff_watch``); None otherwise.
     """
     try:
         relative = handoff_path.relative_to(lane)
     except ValueError:
-        return  # a --handoff-dir outside the repository: run_next and the lane write the same file
+        return None  # a --handoff-dir outside the repository: run_next and the lane write the same file
     if handoff_path.is_symlink() or not handoff_path.is_file() or not handoff_path.resolve().is_relative_to(lane):
-        return
+        return None
     target = repo_root / relative
     if not (target.exists() or target.is_symlink()):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(handoff_path, target)
+    kept = target if same_file_contents(handoff_path, target) else None
     if drop_untracked and not _git(lane, environ, "ls-files", "--", relative.as_posix()).stdout.strip():
         handoff_path.unlink()
+    return kept
+
+
+def same_file_contents(source: Path, target: Path) -> bool:
+    """Whether *target* is a regular file, not a symbolic link, with *source*'s bytes."""
+    try:
+        return not target.is_symlink() and target.is_file() and source.read_bytes() == target.read_bytes()
+    except OSError:
+        return False
 
 
 def keep_proof_files(

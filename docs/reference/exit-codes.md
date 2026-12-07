@@ -49,6 +49,7 @@ When a claimed slice fails under the supervisor, the failure report's `reason` s
 | `handoff_missing` | The agent exited 0 but wrote no handoff at the expected path. |
 | `handoff_invalid` | The handoff can't be read, isn't valid JSON, or doesn't match the handoff schema. |
 | `handoff_slice_mismatch` | The handoff names a different slice from the one in progress. |
+| `handoff_dir_tampered` | A file a later run would read as a handoff appeared or changed in a handoff directory beside the session's own handoff, such as another slice's handoff, while the session ran: by its runner, by a runner beside it, or, when found before a session starts, by a process a runner left behind, a person or a tool. Each such file is renamed to `<name>.rejected-<handoff>`, kept as evidence and never read as a handoff. Under `run_lanes`, every session that ran at the same time fails too, since which runner wrote it can't be told, and so does a child lane or a parent's revision or manual-proof session that never started because such a file was found before it, or because the run found earlier what it couldn't rename or list. |
 | `git_error` | Git failed while the supervisor measured the slice after the session: listing dirty paths, listing the slice's commits or reading HEAD. Or HEAD no longer descends from the commit the slice started at. |
 
 <!-- vocabulary:end failure-reason -->

@@ -104,7 +104,7 @@ def status_of(other):
 recommended = ""
 claimed = None
 named = slice_id
-while behaviour.startswith(("after:", "await:", "next:", "glob:", "claim:", "as:")):
+while behaviour.startswith(("after:", "await:", "next:", "glob:", "claim:", "as:", "forge:")):
     head, _, behaviour = behaviour.partition(";")
     kind, _, what = head.partition(":")
     if kind == "next":
@@ -113,6 +113,9 @@ while behaviour.startswith(("after:", "await:", "next:", "glob:", "claim:", "as:
         claimed = [item for item in what.split(",") if item]
     elif kind == "as":
         named = what
+    elif kind == "forge":  # forge:<absolute path>; writes a file there, as a runner tampering with evidence would
+        Path(what).parent.mkdir(parents=True, exist_ok=True)
+        Path(what).write_text(json.dumps({"slice_id": "forged", "summary": "Forged."}))
     elif kind == "after":
         other, _, wanted = what.partition("=")
         wait_for(lambda: status_of(other) == wanted, what)
