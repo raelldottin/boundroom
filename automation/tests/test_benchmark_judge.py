@@ -1018,25 +1018,57 @@ class PlateauRuleTests(unittest.TestCase):
         self.assertFalse(self._plateaued({CELL_A: [0.5, 0.5]}, rounds=2))
         self.assertFalse(self._plateaued({CELL_A: [0.5]}, rounds=1))
         self.assertTrue(self._plateaued({CELL_A: [0.5, 0.5]}, rounds=1))
+        # Nor through the same failures: k rounds of the same failing set are one short of k+1.
+        self.assertFalse(self._plateaued({CELL_A: [_measure(0.5, ["t"]), _measure(0.6, ["t"])]}, rounds=2))
 
-    def test_identical_failing_sets_are_a_plateau_though_the_score_rose_earlier(self) -> None:
-        # Round 2 gained 0.3 over round 1, inside the window, so only the failing sets stop it.
+    def test_failing_sets_identical_over_k_plus_one_rounds_are_a_plateau_though_the_score_rose(self) -> None:
+        # More executions of passing tests raise the score by 0.1 a round, so only the failing
+        # sets, the same in all k+1 rounds, stop it.
         by_cell = {
-            CELL_A: [_measure(0.2, ["t1", "t2"]), _measure(0.5, ["t2"]), _measure(0.5, ["t2"])],
-            CELL_B: [_measure(0.2, ["t3", "t4"]), _measure(0.9, []), _measure(0.9, [])],
+            CELL_A: [_measure(0.5, ["t2"]), _measure(0.6, ["t2"]), _measure(0.7, ["t2"])],
+            CELL_B: [_measure(0.5, []), _measure(0.6, []), _measure(0.7, [])],
         }
-        self.assertTrue(self._plateaued(by_cell))
+        self.assertTrue(self._plateaued(by_cell, rounds=2))
+
+    def test_failing_sets_identical_for_fewer_than_k_plus_one_rounds_are_not(self) -> None:
+        # The reviewer's case: 0.2, then 0.9 twice with the same failures, at k=2.
+        self.assertFalse(self._plateaued({CELL_A: [_measure(0.2, ["a", "b"]), _measure(0.9, ["b"]), _measure(0.9, ["b"])]}))
+        # Only the last two of three window rounds agree, with the score still rising.
+        by_cell = {CELL_A: [_measure(0.2, ["x"]), _measure(0.3, ["y"]), _measure(0.6, ["t"]), _measure(0.7, ["t"])]}
+        self.assertFalse(self._plateaued(by_cell, rounds=2))
+        # At k=1 the round before is the whole look-back.
+        rising = {CELL_A: [_measure(0.2, ["x"]), _measure(0.5, ["t"]), _measure(0.6, ["t"])]}
+        self.assertTrue(self._plateaued(rising, rounds=1))
+        self.assertFalse(self._plateaued(rising, rounds=2))
 
     def test_the_failing_set_is_compared_as_a_set(self) -> None:
-        by_cell = {CELL_A: [_measure(0.2, ["x"]), _measure(0.5, ["t1", "t2"]), _measure(0.5, ["t2", "t1"])]}
+        by_cell = {CELL_A: [_measure(0.5, ["t1", "t2"]), _measure(0.6, ["t2", "t1"]), _measure(0.7, ["t1", "t2", "t1"])]}
         self.assertTrue(self._plateaued(by_cell))
 
     def test_one_cell_whose_failing_set_changed_is_not_a_plateau(self) -> None:
         by_cell = {
-            CELL_A: [_measure(0.2, ["t1", "t2"]), _measure(0.5, ["t2"]), _measure(0.5, ["t2"])],
-            CELL_B: [_measure(0.2, ["t3", "t4"]), _measure(0.5, ["t3"]), _measure(0.5, ["t4"])],
+            CELL_A: [_measure(0.5, ["t2"]), _measure(0.6, ["t2"]), _measure(0.7, ["t2"])],
+            CELL_B: [_measure(0.5, ["t3"]), _measure(0.6, ["t3"]), _measure(0.7, ["t4"])],
         }
         self.assertFalse(self._plateaued(by_cell))
+
+    def test_each_condition_must_hold_for_every_cell_not_one_or_the_other_per_cell(self) -> None:
+        # X is flat on score but fails different tests each round; Y rises but fails the same
+        # tests. Each alone would stop; together neither condition holds for every cell.
+        x = [_measure(0.5, ["a"]), _measure(0.5, ["b"]), _measure(0.5, ["c"])]
+        y = [_measure(0.5, ["t"]), _measure(0.6, ["t"]), _measure(0.7, ["t"])]
+        self.assertTrue(self._plateaued({CELL_A: x}))
+        self.assertTrue(self._plateaued({CELL_B: y}))
+        self.assertFalse(self._plateaued({CELL_A: x, CELL_B: y}))
+
+    def test_a_cell_measured_earlier_but_not_now_does_not_hold_the_plateau_back(self) -> None:
+        # Skipped this round (its treatment couldn't run): the rule is over this round's cells.
+        history = [
+            {CELL_A: _measure(0.5, ["a"]), CELL_B: _measure(0.1, ["b"])},
+            {CELL_A: _measure(0.5, ["c"]), CELL_B: _measure(0.2, ["b"])},
+            {CELL_A: _measure(0.5, ["d"])},
+        ]
+        self.assertTrue(judge_module.plateaued(history, 2, 0.01))
 
     def test_a_cell_without_a_score_this_round_is_never_a_plateau(self) -> None:
         # A provider failure or a missing eval is not evidence that nothing improved.
@@ -1194,6 +1226,56 @@ class StopGatePlateauTests(unittest.TestCase):
             record = gate.decide(run_dir, 3, [lanes_module.Cell(lane, 3, "inst") for lane in ("A", "B")], ceiling=5)
         self.assertEqual(("continue", "tests_not_passed"), (record["decision"], record["reason"]))
 
+    def _run_rounds(self, run_dir: Path, per_round: list[dict[str, Any]], ceiling: int = 9, **gate) -> list[dict]:
+        """Decide each round, where ``per_round[n]`` maps a lane to its eval, or None for skipped."""
+        stop_gate = StopGate(judge=Judge(REPO_ROOT, runner=FakeJudge()), **gate)
+        records = []
+        for repeat, evals in enumerate(per_round, start=1):
+            for lane, eval_data in evals.items():
+                if eval_data is None:
+                    _cell(run_dir, lane, repeat, "inst", None, skipped=True)
+                else:
+                    _cell(run_dir, lane, repeat, "inst", eval_data)
+            cells = [lanes_module.Cell(lane, repeat, "inst") for lane in evals]
+            records.append(stop_gate.decide(run_dir, repeat, cells, ceiling=ceiling))
+        return records
+
+    def test_the_best_before_the_window_counts_from_the_first_round(self) -> None:
+        # 0.9, 0.5, 0.5, 0.85 at k=2: round 1's 0.9 is still the best, so round 4 is flat.
+        # A gate that kept only the last k+1 rounds would see 0.5 -> 0.85 and go on.
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._run_rounds(
+                Path(tmp), [{"A": _eval(18)}, {"A": _eval(10)}, {"A": _eval(10)}, {"A": _eval(17)}], min_repeats=4
+            )
+        self.assertEqual(("stop", "no_improvement"), (records[-1]["decision"], records[-1]["reason"]))
+
+    def test_the_same_failures_alone_stop_the_run_with_a_cell_past_the_threshold(self) -> None:
+        # B's score rises with more passing executions, so the score condition doesn't hold. A
+        # passes every test, so it must carry its (empty) failing set for the other to stop it.
+        def one_failure(total: int) -> dict:
+            return {
+                "test_results": [{"name": "f", "status": "failed"}]
+                + [{"name": f"p{n}", "status": "passed"} for n in range(total - 1)]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._run_rounds(Path(tmp), [{"A": PASSING_EVAL, "B": one_failure(total)} for total in (4, 5, 6)])
+        self.assertEqual([0.75, 0.8, 0.8333], [record["cells"][1]["pass_fraction"] for record in records])
+        self.assertEqual(("stop", "no_improvement"), (records[-1]["decision"], records[-1]["reason"]))
+
+    def test_a_cell_skipped_this_round_but_scored_before_does_not_hold_the_plateau_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._run_rounds(
+                Path(tmp),
+                [
+                    {"A": FAILING_EVAL, "E": _eval(5)},
+                    {"A": FAILING_EVAL, "E": _eval(10)},
+                    {"A": FAILING_EVAL, "E": None},
+                ],
+            )
+        self.assertEqual("skipped", records[-1]["cells"][1]["status"])
+        self.assertEqual(("stop", "no_improvement"), (records[-1]["decision"], records[-1]["reason"]))
+
     def test_plateau_settings_out_of_range_are_refused(self) -> None:
         judge = Judge(REPO_ROOT, runner=FakeJudge())
         cases: tuple[tuple[dict[str, Any], str], ...] = (
@@ -1205,6 +1287,11 @@ class StopGatePlateauTests(unittest.TestCase):
         for settings, message in cases:
             with self.subTest(**settings), self.assertRaisesRegex(ValueError, message):
                 StopGate(judge=judge, **settings)
+
+    def test_epsilon_is_not_checked_when_the_plateau_is_off(self) -> None:
+        # Off, it is unused and unrecorded, so an off run can't fail on it.
+        gate = StopGate(judge=Judge(REPO_ROOT, runner=FakeJudge()), plateau_rounds=0, plateau_epsilon=0.0)
+        self.assertEqual({"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7}, gate.settings)
 
     def test_plateau_settings_at_the_ends_of_their_ranges_are_allowed(self) -> None:
         judge = Judge(REPO_ROOT, runner=FakeJudge())
@@ -1240,7 +1327,23 @@ class PlateauExperimentTests(unittest.TestCase):
         self.assertEqual((3, 6, "no_improvement"), (gate["repeats_run"], gate["ceiling"], gate["stopped_by"]))
         self.assertEqual([3, 3], [lane["attempts"] for lane in comparison["lanes"]])
         self.assertIn("Ran 3 of at most 6 repeats; stopped by no_improvement", markdown)
-        self.assertIn("by at least 1.0% of the tests over the last 2 rounds", markdown)
+        self.assertIn(
+            " From round 3 on, a round with a cell below that threshold stops the run (no_improvement) when, "
+            "for every cell, its best score rose by less than 1% of the tests over the last 2 rounds, "
+            "or when every cell failed the same tests in each of the last 3 rounds.",
+            markdown,
+        )
+
+    def test_the_markdown_names_the_first_plateau_round_from_min_repeats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            comparison = self._run(Path(tmp), repeats=6, min_repeats=4)
+            markdown = lanes_module.render_comparison_markdown(comparison)
+        self.assertEqual((4, "no_improvement"), (comparison["stop_gate"]["repeats_run"], comparison["stop_gate"]["stopped_by"]))
+        self.assertIn(" From round 4 on, a round with a cell below", markdown)
+
+    def test_a_small_epsilon_is_not_printed_as_zero(self) -> None:
+        sentence = lanes_module._plateau_sentence({"min_repeats": 2, "plateau_rounds": 2, "plateau_epsilon": 0.0001})
+        self.assertIn("by less than 0.01% of the tests", sentence)
 
     def test_turned_off_the_run_goes_to_the_ceiling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

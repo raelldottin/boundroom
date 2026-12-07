@@ -206,6 +206,33 @@ class LanesUsageErrorTests(unittest.TestCase):
                 self.assertEqual(expected, benchmark_run.lanes_usage_error(lanes_args(*flags)))
 
 
+class PlateauWarningTests(unittest.TestCase):
+    def test_a_plateau_that_cannot_fire_before_the_ceiling_is_named(self) -> None:
+        def warning(first: int, repeats: int) -> str:
+            return (
+                f"warning: the plateau stop can't end this run early: its first round, max(--min-repeats, "
+                f"--plateau-rounds + 1) = {first}, is not before the --repeats ceiling ({repeats}). "
+                "Raise --repeats, or pass --plateau-rounds 0 to record it as off."
+            )
+
+        cases = [
+            ("no judge", ["--repeats", "2"], None),
+            ("off", ["--judge", "--eval", "--repeats", "2", "--plateau-rounds", "0"], None),
+            ("defaults at a ceiling of 3", ["--judge", "--eval", "--repeats", "3"], warning(3, 3)),
+            ("defaults at a ceiling of 4", ["--judge", "--eval", "--repeats", "4"], None),
+            (
+                "min repeats decides",
+                ["--judge", "--eval", "--repeats", "4", "--min-repeats", "4", "--plateau-rounds", "1"],
+                warning(4, 4),
+            ),
+            ("k decides", ["--judge", "--eval", "--repeats", "5", "--plateau-rounds", "4"], warning(5, 5)),
+            ("k just fits", ["--judge", "--eval", "--repeats", "5", "--plateau-rounds", "3"], None),
+        ]
+        for name, flags, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(expected, benchmark_run.plateau_warning(lanes_args(*flags)))
+
+
 class ResolveAgentEnvTests(unittest.TestCase):
     def test_nothing_named_forwards_nothing(self) -> None:
         for names in (None, []):
@@ -253,6 +280,12 @@ class BuildStopGateTests(unittest.TestCase):
             ),
             # Off: the settings an earlier experiment recorded, exactly.
             ("plateau off", ["--plateau-rounds", "0"], {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7}),
+            # Off, epsilon is unused, so it isn't checked.
+            (
+                "plateau off, epsilon 0",
+                ["--plateau-rounds", "0", "--plateau-epsilon", "0"],
+                {"min_repeats": 2, "pass_fraction": 0.95, "min_score": 7},
+            ),
         ]
         for name, flags, expected in cases:
             with self.subTest(name):
@@ -540,7 +573,10 @@ class MainLanesCompareTests(MainCase):
             "--judge", "--judge-pass-fraction", "0.5", "--judge-min-score", "4",
             "--programbench-cmd", sys.executable, str(programbench),
         )  # fmt: skip
-        self.assert_lanes_output(result, run_dir)
+        # Two rounds can't reach the default plateau's first round, so the run says so and goes on.
+        warning = benchmark_run.plateau_warning(lanes_args("--judge", "--eval", "--repeats", "2"))
+        assert warning is not None
+        self.assertEqual((0, warning + "\n"), (result.code, result.err))
         gate = self.comparison(run_dir)["stop_gate"]
         self.assertEqual(
             {"min_repeats": 2, "pass_fraction": 0.5, "min_score": 4, "plateau_rounds": 2, "plateau_epsilon": 0.01},

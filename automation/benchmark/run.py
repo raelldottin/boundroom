@@ -220,16 +220,19 @@ def _add_judge_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=judge.DEFAULT_PLATEAU_ROUNDS,
         help=(
-            "Stop with no_improvement when, over this many rounds, no cell's best test pass fraction rose by "
-            "--plateau-epsilon, or every cell failed the same tests as in the round before. 0 turns it off, "
-            f"as runs before it was added (default: {judge.DEFAULT_PLATEAU_ROUNDS})."
+            "Stop with no_improvement when every cell's best test pass fraction rose by less than "
+            "--plateau-epsilon over this many rounds, or every cell failed the same tests in each of the last "
+            f"this-many-plus-one rounds. 0 turns it off, as runs before it was added (default: {judge.DEFAULT_PLATEAU_ROUNDS})."
         ),
     )
     group.add_argument(
         "--plateau-epsilon",
         type=float,
         default=judge.DEFAULT_PLATEAU_EPSILON,
-        help=f"Smallest pass-fraction gain that counts as progress, above 0 and at most 1 (default: {judge.DEFAULT_PLATEAU_EPSILON}).",
+        help=(
+            "Smallest pass-fraction gain that counts as progress, above 0 and at most 1; not checked with "
+            f"--plateau-rounds 0 (default: {judge.DEFAULT_PLATEAU_EPSILON})."
+        ),
     )
 
 
@@ -245,6 +248,25 @@ def lanes_usage_error(args: argparse.Namespace) -> Optional[str]:
     if args.judge and not 1 <= args.min_repeats <= args.repeats:
         return f"--min-repeats must be between 1 and --repeats ({args.repeats}), got {args.min_repeats}"
     return None
+
+
+def plateau_warning(args: argparse.Namespace) -> Optional[str]:
+    """A warning when the plateau stop is on but can't end the run before its ceiling, or None.
+
+    The ceiling decides the last round, so a plateau whose first round is the ceiling or later
+    changes nothing. It is a warning, not an error: the run is still valid, and the plateau's
+    settings are recorded as on.
+    """
+    if not args.judge or not args.plateau_rounds:
+        return None
+    first = max(args.min_repeats, args.plateau_rounds + 1)
+    if first < args.repeats:
+        return None
+    return (
+        f"warning: the plateau stop can't end this run early: its first round, max(--min-repeats, "
+        f"--plateau-rounds + 1) = {first}, is not before the --repeats ceiling ({args.repeats}). "
+        "Raise --repeats, or pass --plateau-rounds 0 to record it as off."
+    )
 
 
 def build_stop_gate(args: argparse.Namespace, env: dict[str, str]) -> Optional[judge.StopGate]:
@@ -372,6 +394,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 stop_gate = build_stop_gate(args, agent_env)
             except ValueError as error:
                 parser.error(str(error))
+            # After every refusal, so a run that won't start doesn't warn first.
+            warning = plateau_warning(args)
+            if warning:
+                print(warning, file=sys.stderr)
             tracer = experiment_telemetry(args)
             if tracer is None:
                 return EX_CONFIG

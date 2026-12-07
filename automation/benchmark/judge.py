@@ -9,9 +9,10 @@ repeats, once ``min_repeats`` rounds have run, the gate checks every cell of tha
 
 The experiment stops when every cell of the round passes both, or at the ceiling. It also
 stops on a plateau (``no_improvement``) when a round would otherwise go on because a cell is
-still below the test threshold, but repeating has stopped helping: over the last
-``plateau_rounds`` rounds no cell's best ``pass_fraction`` rose by ``plateau_epsilon``, or every
-cell failed exactly the same tests as in the round before. See ``plateaued``. All lanes
+still below the test threshold, but repeating has stopped helping: either every cell's best
+``pass_fraction`` rose by less than ``plateau_epsilon`` over the last ``plateau_rounds`` rounds,
+or every cell failed exactly the same tests in each of the last ``plateau_rounds + 1`` rounds.
+See ``plateaued``. All lanes
 stop together, so every lane keeps the same number of repeats and the comparison stays
 balanced. The judge can stop a run but can never pass failing tests, so a submission that
 talks the judge round still has to pass the tests to stop anything.
@@ -76,9 +77,9 @@ DEFAULT_MIN_SCORE = 7
 DEFAULT_PASS_FRACTION = 0.95
 DEFAULT_JUDGE_TIMEOUT_SECONDS = 600
 # The plateau stop, on by default since the owner's decision of 2026-12-06; 0 rounds turns it
-# off. Two rounds without a gain of one percentage point in any cell, the least a rule should
-# see before it calls a trend flat, and one test in a hundred, smaller than one test of a short
-# suite, so a single test newly passing still counts as progress.
+# off. Two rounds, the least a rule should see before it calls a trend flat, for both the score
+# and the failing tests; one test in a hundred, smaller than one test of a short suite, so a
+# single test newly passing still counts as progress.
 DEFAULT_PLATEAU_ROUNDS = 2
 DEFAULT_PLATEAU_EPSILON = 0.01
 
@@ -233,11 +234,14 @@ def _scores_flat(history: Sequence[Mapping[CellKey, CellMeasure]], rounds: int, 
     return True
 
 
-def _failures_unchanged(previous: Mapping[CellKey, CellMeasure], current: Mapping[CellKey, CellMeasure]) -> bool:
-    if set(previous) != set(current):
+def _failures_unchanged(rounds: Sequence[Mapping[CellKey, CellMeasure]]) -> bool:
+    """Every round has the same cells, and each cell failed the same tests in every round."""
+    *earlier, current = rounds
+    if any(set(round_) != set(current) for round_ in earlier):
         return False
     return all(
-        current[cell].failing_digest is not None and current[cell].failing_digest == previous[cell].failing_digest
+        current[cell].failing_digest is not None
+        and all(round_[cell].failing_digest == current[cell].failing_digest for round_ in earlier)
         for cell in current
     )
 
@@ -245,18 +249,22 @@ def _failures_unchanged(previous: Mapping[CellKey, CellMeasure], current: Mappin
 def plateaued(history: Sequence[Mapping[CellKey, CellMeasure]], rounds: int, epsilon: float) -> bool:
     """Whether repeating has stopped helping, from every round's measures, oldest first.
 
-    ``history[-1]`` is the round being decided. Never before ``rounds + 1`` rounds. Then true when
-    either holds for every cell measured in the latest round:
+    ``history[-1]`` is the round being decided, and its cells are the ones that count. Never
+    before ``rounds + 1`` rounds. Then true when condition 1 holds for every cell, or when
+    condition 2 holds for every cell. One cell meeting only 1 and another only 2 is not a
+    plateau.
 
-    1. its best ``pass_fraction`` over all rounds is less than ``epsilon`` above its best before
-       the last ``rounds`` rounds, and it was scored in each of those rounds;
-    2. its set of failing tests is the same as in the round before, and so is the set of cells.
+    1. **Score flat.** The cell was scored in each of the last ``rounds`` rounds and at least
+       once before them, and its best ``pass_fraction`` in those rounds is less than
+       ``epsilon`` above its best before them.
+    2. **Same failures.** The cell failed the same set of tests in each of the last
+       ``rounds + 1`` rounds, and those rounds all have the same cells.
 
     Pure: it reads nothing but its arguments.
     """
     if rounds < 1 or len(history) <= rounds or not history[-1]:
         return False
-    return _scores_flat(history, rounds, epsilon) or _failures_unchanged(history[-2], history[-1])
+    return _scores_flat(history, rounds, epsilon) or _failures_unchanged(history[-(rounds + 1) :])
 
 
 def judge_prompt(task: TaskSpec, score: InstanceScore, failing: Sequence[str]) -> str:
@@ -461,7 +469,8 @@ class StopGate:
             raise ValueError(f"pass_fraction must be between 0 and 1, got {self.pass_fraction}")
         if self.plateau_rounds < 0:
             raise ValueError(f"plateau_rounds must be 0 (off) or more, got {self.plateau_rounds}")
-        if not 0.0 < self.plateau_epsilon <= 1.0:
+        # Off, epsilon is neither used nor recorded, so it isn't checked either.
+        if self.plateau_rounds and not 0.0 < self.plateau_epsilon <= 1.0:
             raise ValueError(f"plateau_epsilon must be above 0 and at most 1, got {self.plateau_epsilon}")
 
     @property

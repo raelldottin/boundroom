@@ -697,10 +697,12 @@ def _plateau_sentence(settings: Mapping[str, Any]) -> str:
     if not rounds:
         return ""
     first = max(settings["min_repeats"], rounds + 1)
+    # As a percentage with no fixed places, so a small epsilon doesn't print as 0.0%.
+    epsilon = f"{settings['plateau_epsilon'] * 100:.6g}%"
     return (
         f" From round {first} on, a round with a cell below that threshold stops the run (no_improvement) "
-        f"when no cell's best score rose by at least {settings['plateau_epsilon']:.1%} of the tests over the last "
-        f"{rounds} rounds, or every cell failed the same tests as in the round before."
+        f"when, for every cell, its best score rose by less than {epsilon} of the tests over the last "
+        f"{rounds} rounds, or when every cell failed the same tests in each of the last {rounds + 1} rounds."
     )
 
 
