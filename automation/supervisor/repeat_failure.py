@@ -18,13 +18,14 @@ The evidence is what the repository already keeps. Nothing new is recorded:
   records (``HEAD@{<claim time>}``): the commit ``run_next`` took as that slice's ``base_sha``;
 - the slice's contract then is its queue entry and the queue's policy in the queue file at that commit.
 
-**Residual risk.** The handoff directory is often ignored by Git, where the scope check doesn't look,
-and nothing stops a runner, a process it leaves behind or a person from writing there. A
-well-named, valid ``failed`` handoff for another slice, claimed in the past, counts as an attempt of
-it. Two such forgeries can make the supervisor refuse that slice. The refusal is never permanent:
-any commit outside the queue file and the handoff directory, an edit to the slice's contract, or
-``--allow-repeat-failure`` clears it, and a forged time later than now is ignored. A separate change
-(the handoff watch) fails a runner session that writes other handoffs.
+**Residual risk.** The handoff directory is often ignored by Git, where the scope check doesn't look.
+Within a run, the handoff watch fails a runner session that adds there anything a run would read
+as a handoff, and renames it so it never counts (``handoff_watch``); a file it couldn't rename is
+ignored here for the rest of the run (*untrusted*). Between runs nothing watches the directory, so
+a process a runner left behind, or a person, can still forge two well-named, valid ``failed``
+attempts of a slice, claimed in the past, and the supervisor refuses that slice. The refusal is
+never permanent: any commit outside the queue file and the handoff directory, an edit to the
+slice's contract, or ``--allow-repeat-failure`` clears it, and a forged time later than now is ignored.
 
 Anything that can't be read counts as a change, so a slice runs as it did before this check
 whenever the evidence is incomplete. The supervisor's own failure reason for an attempt is not
@@ -42,7 +43,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 from automation.schemas.models import Handoff
 from automation.supervisor import policy
@@ -180,13 +181,14 @@ def refusal_message(slice_id: str, attempts: Sequence[Attempt], shared: Fingerpr
 # ---------------------------------------------------------------------------------------------------
 
 
-def recent_attempts(handoff_dir: Path, slice_id: str, count: int = 2) -> list[Attempt]:
+def recent_attempts(handoff_dir: Path, slice_id: str, count: int = 2, untrusted: Collection[str] = ()) -> list[Attempt]:
     """The slice's last *count* attempts, newest first, from the handoffs the supervisor named for it.
 
     The directory is listed, and only this slice's newest handoffs are read, until *count* are
     found. A file that can't be read or isn't valid JSON is an attempt whose outcome is unknown. A
     valid one that names another slice, whose id makes the same file name, is skipped, and so is
-    anything that isn't a regular file.
+    anything that isn't a regular file, and any name in *untrusted*: files the handoff watch flagged
+    and couldn't rename.
     """
     suffix = policy.make_handoff_filename(slice_id, "")
     try:
@@ -196,7 +198,7 @@ def recent_attempts(handoff_dir: Path, slice_id: str, count: int = 2) -> list[At
     named = sorted((name for name in names if name.endswith(suffix) and CLAIM_TIME.fullmatch(name[: -len(suffix)])), reverse=True)
     attempts: list[Attempt] = []
     for name in named:
-        if not _regular(handoff_dir / name):
+        if name in untrusted or not _regular(handoff_dir / name):
             continue
         try:
             payload = policy.load_json(handoff_dir / name)
@@ -289,6 +291,7 @@ def check(
     queue_policy: Mapping[str, Any],
     dirty_paths: Sequence[str],
     now: datetime,
+    untrusted: Collection[str] = (),
 ) -> Optional[str]:
     """The ``stop: repeated failure`` line for the slice about to be claimed, or None to run it.
 
@@ -297,7 +300,7 @@ def check(
     latest attempt's commit, and the diff from that commit to HEAD.
     """
     slice_id = slice_record["slice_id"]
-    attempts = recent_attempts(handoff_dir, slice_id)
+    attempts = recent_attempts(handoff_dir, slice_id, untrusted=untrusted)
     shared = repeated(attempts, now)
     if shared is None:
         return None

@@ -177,6 +177,7 @@ Why a claimed slice failed under the supervisor: the failure report's reason cod
 | `handoff_missing` | The agent exited 0 but wrote no handoff at the expected path. | `failed` | 2 |
 | `handoff_invalid` | The handoff can't be read, isn't valid JSON, or doesn't match the handoff schema. | `failed` | 2 |
 | `handoff_slice_mismatch` | The handoff names a different slice from the one in progress. | `failed` | 2 |
+| `handoff_dir_tampered` | The runner wrote to a handoff directory beyond its own handoff: a file new or changed beside it, such as another slice's handoff. Each such file is renamed to `<name>.rejected-<handoff>`, kept as evidence and never read as a handoff. Under `run_lanes`, a session that ran at the same time as one that did fails too, since which runner wrote it can't be told. | `failed` | 2 |
 | `git_error` | Git failed while the supervisor measured the slice after the session: listing dirty paths, listing the slice's commits or reading HEAD. Or HEAD no longer descends from the commit the slice started at. | `failed` | 2 |
 
 ## Lane failure reason

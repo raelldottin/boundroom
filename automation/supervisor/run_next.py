@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Collection, Generator, Mapping, Optional, Sequence, TypeVar
@@ -27,6 +27,7 @@ from automation.context import memory
 from automation.context.build_context import build_context_bundle, slice_brief
 from automation.supervisor import (
     board_backend,
+    handoff_watch,
     kanban_projection,
     kanban_writer,
     local_board,
@@ -839,6 +840,11 @@ class Run:
     requested_runner: str
     limit: int
     completed_runs: int = 0
+    # The handoff directory as the supervisor last saw it, around every runner session (handoff_watch).
+    watch: handoff_watch.HandoffWatch = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.watch = handoff_watch.HandoffWatch(self.handoff_dir)
 
 
 def launch_in_place(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
@@ -1099,6 +1105,12 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     # A slice whose last two attempts failed alike, with nothing changed since, would spend a runner
     # session to fail again. The evidence is the slice's handoffs and Git; a board has no queue file in
     # the repository to read its contract from, so it isn't checked.
+    # What appeared in the handoff directory since the last runner session ended, such as from a
+    # process a runner left behind, before anything reads it as evidence (handoff_watch).
+    appeared = run.watch.between()
+    if appeared:
+        print(appeared, file=sys.stderr)
+        return 2
     if not (run.args.allow_repeat_failure or run.args.kanban_board):
         refusal = repeat_failure.check(
             repo_root=run.repo_root,
@@ -1108,6 +1120,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             queue_policy=queue_data["policy"],
             dirty_paths=dirty_paths_before_run,
             now=datetime.now(timezone.utc),
+            untrusted=run.watch.untrusted(),
         )
         if refusal:
             print(refusal, file=sys.stderr)
@@ -1153,6 +1166,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             include_blocked=run.args.include_blocked,
         )
         emit(timed(report), run.report_file)
+        run.watch.recorded(run.report_file)  # the supervisor's own write, wherever it is
         return 0
 
     # The commit the slice starts from, read before anything is claimed: its own commits are
@@ -1222,6 +1236,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
             head_sha=head_sha,
         )
         emit(workspace.report(timed(report)), run.report_file)
+        run.watch.recorded(run.report_file)  # the supervisor's own write, wherever it is
         return failure.exit_code
 
     # From the claim until the verdict is recorded, any error fails the slice through record_failure().
@@ -1237,6 +1252,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
         session_started = time.monotonic()
         session_outcome = "error"
         session_exit: Optional[int] = None
+        tampered: Optional[handoff_watch.HandoffDirTampered] = None
         try:
             # What Boundroom knows for certain about the runner, under boundroom.* names. The model,
             # tokens and provider are the runner's, unseen here, so no gen_ai.* attribute is set.
@@ -1249,25 +1265,35 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                 )
                 if run.tracer.enabled:
                     run.telemetry_report.update(runner_telemetry.report())
-                exit_code = yield from agent_steps(
-                    repo_root=work_root,
-                    queue_data=queue_data,
-                    slice_record=next_slice,
-                    prompt_text=prompt_text,
-                    context_bundle=context_bundle,
-                    handoff_path=handoff_path,
-                    command_template=run.agent_command_template,
-                    profile=run.profile,
-                    extra_env=runner_telemetry.variables,
-                    environ=run.environ,
-                    lane=workspace.in_lane,
-                    on_result=reported.append,
-                )
-                session_exit = exit_code
-                session_outcome = telemetry_metrics.session_outcome(exit_code)
-                run.tracer.annotate(session, exit_code=exit_code)
-                if exit_code != 0:
-                    run.tracer.fail(session, session_error(exit_code))
+                try:
+                    exit_code = yield from agent_steps(
+                        repo_root=work_root,
+                        queue_data=queue_data,
+                        slice_record=next_slice,
+                        prompt_text=prompt_text,
+                        context_bundle=context_bundle,
+                        handoff_path=handoff_path,
+                        command_template=run.agent_command_template,
+                        profile=run.profile,
+                        extra_env=runner_telemetry.variables,
+                        environ=run.environ,
+                        lane=workspace.in_lane,
+                        on_result=reported.append,
+                        watch=run.watch,
+                    )
+                except handoff_watch.HandoffDirTampered as error:
+                    # The session is still recorded as it ended: its exit code, or its timeout.
+                    tampered, exit_code = error, error.exit_code
+                    if exit_code is None and isinstance(error.__cause__, subprocess.TimeoutExpired):
+                        session_outcome = "timeout"
+                if exit_code is not None:
+                    session_exit = exit_code
+                    session_outcome = telemetry_metrics.session_outcome(exit_code)
+                    run.tracer.annotate(session, exit_code=exit_code)
+                    if exit_code != 0:
+                        run.tracer.fail(session, session_error(exit_code))
+                if tampered is not None:
+                    run.tracer.fail(session, handoff_watch.TAMPERED)
         except Exception as error:  # pragma: no cover - last-resort queue recovery
             if isinstance(error, subprocess.TimeoutExpired):
                 session_outcome = "timeout"
@@ -1283,6 +1309,8 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                 runner=run.requested_runner,
             )
 
+        if tampered is not None or exit_code is None:
+            return record_failure(fail(str(tampered), "handoff_dir_tampered"))
         failure = session_failure(exit_code, next_slice["slice_id"])
         if failure:
             return record_failure(failure)
@@ -1407,6 +1435,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     run.tracer.metric("boundroom.slice.decisions", decision=decision.decision, queue_status=decision.queue_status)
 
     emit(workspace.report(verdict.report), run.report_file)
+    run.watch.recorded(run.report_file)  # the supervisor's own write, wherever it is
 
     return None if verdict.should_continue else 0
 
@@ -1424,6 +1453,7 @@ def agent_steps(
     environ: Optional[Mapping[str, str]] = None,
     lane: bool = False,
     on_result: Optional[Callable[[RunnerResult], None]] = None,
+    watch: Optional[handoff_watch.HandoffWatch] = None,
 ) -> Generator[Launch, int, int]:
     """Prepare the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``),
     yield it to be run, and return the exit code it is sent. Its prompt and context files last until then.
@@ -1435,6 +1465,11 @@ def agent_steps(
 
     A *lane*'s runner (SPEC-014) may not push: its prompt says so, its settings are
     ``runner_profile.lane_settings`` and its environment ``runner_profile.lane_environment``, whatever its profile.
+
+    With *watch*, the handoff directories are listed as the runner starts and when it stops, and
+    what was added there that a later run would read as a handoff fails the session with
+    ``handoff_watch.HandoffDirTampered`` (``watched``): raised once *on_result* has the runner's result,
+    carrying its exit code, or in place of the error that ended it.
     """
     timeout_seconds = queue_data["policy"]["handoff_timeout_seconds"]
     handoff = repo_relative(handoff_path, repo_root)
@@ -1470,6 +1505,36 @@ def agent_steps(
             result_path = Path(result_handle.name)
         extra_env = {**(extra_env or {}), RUNNER_RESULT_ENV: str(result_path)}
 
+    # A tamper failure found once the runner exited, raised after finished() so the session keeps its exit code and cost.
+    found: list[handoff_watch.HandoffDirTampered] = []
+
+    def watched(launch: Launch) -> Generator[Launch, int, int]:
+        """Yield *launch*, and with *watch*, judge what was added to the handoff directories while the runner ran."""
+        if watch is None:
+            return (yield launch)
+        window = watch.begin(handoff_path.parent, expected=handoff_path, who=f"slice {slice_record['slice_id']}")
+        try:
+            exit_code = yield launch
+        except Exception as error:  # a timeout or a runner that couldn't start: tampering, if any, decides
+            problem = watch.end(window)
+            if problem is not None:
+                raise problem from error
+            raise
+        except BaseException:  # closed or interrupted: what was planted is still renamed, and the stop goes on
+            watch.end(window)
+            raise
+        problem = watch.end(window)
+        if problem is not None:
+            found.append(problem.with_exit(exit_code))
+        return exit_code
+
+    def checked(exit_code: int) -> int:
+        """*exit_code*, once finished() has read the runner's result, unless the watch failed the session."""
+        exit_code = finished(exit_code)
+        if found:
+            raise found[0]
+        return exit_code
+
     def finished(exit_code: int) -> int:
         if result_path is not None and on_result is not None:
             result = read_runner_result(result_path.read_text(encoding="utf-8", errors="replace"))
@@ -1490,12 +1555,12 @@ def agent_steps(
             remotes = runner_profile.configured_remotes(repo_root, env or base)
             env = runner_profile.lane_environment(env or base, remotes)
         if profile is None:
-            return finished((yield Launch(formatted_command, repo_root, env, timeout_seconds)))
+            return checked((yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds))))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
             slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root, lane=lane
         ) as env:
-            return finished((yield Launch(formatted_command, repo_root, env, timeout_seconds)))
+            return checked((yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds))))
     finally:
         prompt_path.unlink(missing_ok=True)
         context_path.unlink(missing_ok=True)

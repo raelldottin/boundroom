@@ -324,6 +324,16 @@ def test_only_a_regular_file_is_an_attempt(tmp_path):
     assert repeated(attempts, NOW) == fingerprint(handoff())
 
 
+def test_a_file_the_watch_couldnt_rename_is_never_an_attempt(tmp_path):
+    write(tmp_path, f"20261127T110000Z-{SLICE}.json", handoff())
+    write(tmp_path, f"20261127T120000Z-{SLICE}.json", handoff())
+    write(tmp_path, f"20261127T130000Z-{SLICE}.json", handoff(validations_failed=("planted",)))
+
+    attempts = repeat_failure.recent_attempts(tmp_path, SLICE, untrusted={f"20261127T130000Z-{SLICE}.json"})
+
+    assert [item.handoff[:16] for item in attempts] == ["20261127T120000Z", "20261127T110000Z"]
+
+
 def test_no_handoff_directory_is_no_attempts(tmp_path):
     assert repeat_failure.recent_attempts(tmp_path / "missing", SLICE) == []
 

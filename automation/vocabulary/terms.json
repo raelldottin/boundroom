@@ -839,6 +839,19 @@
       "exitCode": 2
     },
     {
+      "id": "failure-reason/handoff_dir_tampered",
+      "prefLabel": "handoff_dir_tampered",
+      "definition": "The runner wrote to a handoff directory beyond its own handoff: a file new or changed beside it, such as another slice's handoff. Each such file is renamed to `<name>.rejected-<handoff>`, kept as evidence and never read as a handoff. Under `run_lanes`, a session that ran at the same time as one that did fails too, since which runner wrote it can't be told.",
+      "broader": [
+        "failure-reason"
+      ],
+      "notation": "handoff_dir_tampered",
+      "queueStatus": [
+        "slice-status/failed"
+      ],
+      "exitCode": 2
+    },
+    {
       "id": "failure-reason/git_error",
       "prefLabel": "git_error",
       "definition": "Git failed while the supervisor measured the slice after the session: listing dirty paths, listing the slice's commits or reading HEAD. Or HEAD no longer descends from the commit the slice started at.",
