@@ -4,7 +4,7 @@ import argparse
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -83,13 +83,11 @@ def build_context_bundle(
         queue_data=queue_data, slice_record=slice_record, handoff_dir=handoff_dir, handoffs=handoffs
     )
     compact_previous_handoff = compact_handoff(previous_handoff)
-    # The latest handoff the supervisor named for this slice, when it has been run before.
-    compact_previous_attempt = compact_handoff(
-        handoffs.latest_attempt(
-            slice_record["slice_id"],
-            until=generated_at.strftime(policy.HANDOFF_TOKEN_FORMAT),
-            excluding=() if running_handoff is None else (running_handoff.name,),
-        )
+    # The slice's own latest handoff, when it has been run before. Handoff tokens are UTC.
+    previous_attempt = handoffs.latest_attempt(
+        slice_record["slice_id"],
+        until=generated_at.astimezone(timezone.utc).strftime(policy.HANDOFF_TOKEN_FORMAT),
+        excluding=() if running_handoff is None else (running_handoff.name,),
     )
 
     document_specs = resolve_document_specs(slice_record=slice_record, repo_root=repo_root)
@@ -109,7 +107,7 @@ def build_context_bundle(
         "previous_handoff": compact_previous_handoff,
         "previous_handoff_summary": render_previous_handoff_summary(compact_previous_handoff),
         # A slice never run before gets no key at all, so its bundle is exactly what it was before.
-        **previous_attempt_section(compact_previous_attempt),
+        **previous_attempt_section(previous_attempt),
         "execution_constraints": build_execution_constraints(slice_record),
         "handoff_template": build_handoff_template(slice_record),
         "documents": documents,
@@ -278,24 +276,33 @@ def render_previous_handoff_summary(handoff: Optional[dict[str, Any]]) -> str:
     return render_handoff_lines(f"Previous slice `{handoff['slice_id']}` ended with `{handoff['status']}`.", handoff)
 
 
-def previous_attempt_section(attempt: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """The bundle's section for the slice's own last attempt: nothing for a slice never run before."""
-    if attempt is None:
+def previous_attempt_section(found: Optional[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """The bundle's section for the slice's own last attempt, from its (token, handoff): nothing for a slice never run before."""
+    if found is None:
         return {}
-    return {"previous_attempt": attempt, "previous_attempt_summary": render_previous_attempt_summary(attempt)}
+    token, handoff = found
+    attempt = compact_handoff(handoff)
+    assert attempt is not None
+    return {"previous_attempt": attempt, "previous_attempt_summary": render_previous_attempt_summary(attempt, token)}
 
 
-# What a done attempt means when its slice is run again: the supervisor didn't accept the run, or its work
-# didn't land (lane recovery queues such a slice again), so the runner must not take the work as present.
+# What a done attempt means when its slice is run again: the supervisor didn't accept the run, its work didn't
+# land (lane recovery queues such a slice again), or a person queued it again, so the runner must not take the
+# work as present.
 DONE_ATTEMPT_NOTE = (
-    "That run reported `done`, but the slice is queued again, so the supervisor didn't accept it: "
-    "don't assume its changes are in your tree, and check what is there before you build on them."
+    "That run reported `done`, but the slice is queued again: the supervisor didn't accept the run, its work "
+    "didn't land, or a person queued the slice again. Don't assume its changes are in your tree; check what is "
+    "there before you build on them."
 )
 
 
-def render_previous_attempt_summary(attempt: dict[str, Any]) -> str:
-    # The latest handoff the slice left, which need not be from its last run: a later one may have left none.
-    headline = f"The latest handoff this slice left, at `{attempt['timestamp']}`, reported `{attempt['status']}`."
+def render_previous_attempt_summary(attempt: dict[str, Any], started: str) -> str:
+    """*attempt*, the compact handoff, from the run whose handoff the supervisor named with the token *started*.
+
+    The token, not the runner-written ``timestamp``, names the run. The handoff need not be from the slice's
+    last run: a later one may have left none.
+    """
+    headline = f"The latest handoff this slice left, from the run started at `{started}`, reported `{attempt['status']}`."
     notes = [DONE_ATTEMPT_NOTE] if attempt["status"] == "done" else []
     return render_handoff_lines(headline, attempt, notes)
 

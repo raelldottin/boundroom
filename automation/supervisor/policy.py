@@ -1261,26 +1261,34 @@ class HandoffIndex:
         latest = max(matches, key=lambda match: match[0], default=None)
         return latest[1] if latest else None
 
-    def latest_attempt(self, slice_id: str, *, until: str, excluding: Collection[str] = ()) -> Optional[dict[str, Any]]:
-        """The latest handoff the supervisor named for *slice_id*: the slice's own last attempt, or None.
+    def latest_attempt(
+        self, slice_id: str, *, until: str, excluding: Collection[str] = ()
+    ) -> Optional[tuple[str, dict[str, Any]]]:
+        """The slice's own latest handoff and the token its file is named by, or None.
 
-        Only a file named as ``make_handoff_filename(slice_id, token)`` names it, with a token no later
-        than *until* and a payload whose ``slice_id`` is *slice_id* too; the latest token wins. A runner
-        writes the payload, its ``slice_id`` and ``timestamp`` included, but the supervisor chose the
-        name, so a handoff written in another slice's name, an evidence copy (``<name>.plan-1.json``,
-        ``<name>.recovered.json``) or a far-future timestamp is never this slice's attempt. *excluding*
-        names files to pass over, such as the handoff of the run a bundle is being built for.
+        A file counts when its name is ``make_handoff_filename(slice_id, token)``, or that name's
+        ``.recovered.json`` copy, which lane recovery writes; its token is no later than *until* (UTC,
+        ``HANDOFF_TOKEN_FORMAT``); and its payload's ``slice_id`` is *slice_id*. The latest token wins,
+        and of one token the name itself wins over its recovered copy. The token is the supervisor's,
+        the payload's ``timestamp`` the runner's, so a far-future timestamp, a payload naming this
+        slice at another slice's path, a ``.plan-N`` copy or a malformed name never counts. The index
+        can't tell who wrote a file, though: a runner that writes a file under this slice's name and
+        with its ``slice_id`` is counted. *excluding* names files to pass over, such as the handoff of
+        the run a bundle is being built for.
         """
-        own_name = re.compile(HANDOFF_TOKEN_PATTERN + re.escape(make_handoff_filename(slice_id, "")))
-        named = [
-            (name, payload)
-            for name, payload in self._candidates.get(slice_id, [])
-            if own_name.fullmatch(name) and name[: len(until)] <= until and name not in excluding
-        ]
+        own_name = re.compile(
+            f"(?P<token>{HANDOFF_TOKEN_PATTERN}){re.escape(make_handoff_filename(slice_id, '')[: -len('.json')])}"
+            r"(?P<recovered>\.recovered)?\.json"
+        )
+        named: list[tuple[tuple[str, bool], dict[str, Any]]] = []
+        for name, payload in self._candidates.get(slice_id, []):
+            match = own_name.fullmatch(name)
+            if match and match["token"] <= until and name not in excluding:
+                named.append(((match["token"], match["recovered"] is None), payload))
         # Newest first; the first valid or legacy handoff is the attempt.
-        for _, payload in sorted(named, key=itemgetter(0), reverse=True):
+        for (token, _), payload in sorted(named, key=itemgetter(0), reverse=True):
             if _is_legacy_handoff(payload) or validate_document(payload, Handoff).is_valid:
-                return payload
+                return token, payload
         return None
 
 
@@ -1318,7 +1326,7 @@ def _is_legacy_handoff(payload: Any) -> bool:
 
 # The token run_next and run_lanes name a handoff with: UTC, to the second (``HANDOFF_TOKEN_FORMAT``).
 HANDOFF_TOKEN_FORMAT = "%Y%m%dT%H%M%SZ"
-HANDOFF_TOKEN_PATTERN = r"\d{8}T\d{6}Z"
+HANDOFF_TOKEN_PATTERN = r"[0-9]{8}T[0-9]{6}Z"
 
 
 def make_handoff_filename(slice_id: str, timestamp_token: str) -> str:

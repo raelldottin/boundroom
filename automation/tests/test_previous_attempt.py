@@ -7,11 +7,13 @@ as it did, and tended to repeat it. The bundle now carries the slice's own lates
 section of its own, ``previous_attempt``, beside the predecessor's ``previous_handoff``, and the
 prompt shows it under its own heading.
 
-A slice's own handoff is a file the supervisor named for it, ``<token>-<slice>.json`` from
-``policy.make_handoff_filename``, whose payload names the slice too; the latest is the one with the
-latest token, not the latest timestamp a runner wrote. Evidence copies (``.plan-N``, ``.recovered``),
-a handoff named for another slice, a token later than the bundle's clock and the handoff of the run
-the bundle is for are never its last attempt.
+A slice's own handoff is a file named as the supervisor names the slice's handoffs,
+``<token>-<slice>.json`` from ``policy.make_handoff_filename``, or the ``<name>.recovered.json`` copy
+that lane recovery keeps of one, whose payload names the slice too, with a token no later than the
+bundle's clock in UTC. The latest token wins, not the latest timestamp a runner wrote, and the
+summary names the run by that token. A ``.plan-N`` copy, a payload naming another slice, a malformed
+name and the handoff of the run the bundle is for are never its last attempt. The index can't tell
+who wrote a file: a runner that writes a file under this slice's name with this slice's id is shown.
 
 A slice with no handoff of its own gets exactly the bundle and prompt it got before, and the
 lookup reads no handoff file more than once: the same index serves both lookups.
@@ -20,8 +22,11 @@ lookup reads no handoff file more than once: the same index serves both lookups.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
+
+import pytest
 
 from automation.context import build_context as bc
 from automation.supervisor import lane_plan, policy, run_next
@@ -60,7 +65,7 @@ ATTEMPT_SECTION = {
         "timestamp": "2026-01-01T12:00:00Z",
     },
     "previous_attempt_summary": (
-        "- The latest handoff this slice left, at `2026-01-01T12:00:00Z`, reported `failed`.\n"
+        "- The latest handoff this slice left, from the run started at `20260101T120000Z`, reported `failed`.\n"
         "- make test failed: test_total expects 4, got 3.\n"
         "- Files touched: `src/t.py`\n"
         "- Validations passed: `git diff --check`\n"
@@ -94,14 +99,14 @@ def put(repo: Path, name: str, document: Any) -> None:
     write(handoff_dir(repo) / name, document if isinstance(document, str) else json.dumps(document))
 
 
-def bundle_of(repo: Path, **kwargs: Any) -> dict[str, Any]:
+def bundle_of(repo: Path, *, now: Callable[[], datetime] = lambda: NOW, running_handoff: Optional[Path] = None) -> dict[str, Any]:
     return bc.build_context_bundle(
         repo_root=repo,
         queue_path=repo / "automation/queue/slices.json",
         handoff_dir=handoff_dir(repo),
         slice_id="T",
-        now=lambda: NOW,
-        **kwargs,
+        now=now,
+        running_handoff=running_handoff,
     )
 
 
@@ -177,7 +182,7 @@ def test_the_latest_is_chosen_by_the_token_the_supervisor_named_it_with_not_the_
     assert bundle_of(repo)["previous_attempt"]["summary"] == "later run"
 
 
-def test_a_handoff_another_slices_runner_wrote_in_this_slices_name_is_not_its_last_attempt(repo):
+def test_a_handoff_naming_this_slice_at_another_slices_path_is_not_its_last_attempt(repo):
     # Q's runner wrote, at the path the supervisor gave Q, a handoff naming T with a far-future timestamp.
     put(repo, "20260101T130000Z-Q.json", legacy_handoff("T", summary="spoofed", timestamp="2999-01-01T00:00:00Z"))
 
@@ -194,12 +199,62 @@ def test_a_file_named_for_the_slice_with_a_token_after_the_bundles_clock_is_not_
     assert bundle_of(repo)["previous_attempt"] == ATTEMPT_SECTION["previous_attempt"]
 
 
-def test_evidence_copies_beside_the_handoffs_are_not_the_slices_last_attempt(repo):
-    # run_lanes keeps a revised plan as <name>.plan-N.json and a recovered attempt's handoff as <name>.recovered.json.
-    for name in ("20260101T120000Z-T.plan-1.json", "20260101T120000Z-T.recovered.json", "x20260101T120000Z-T.json"):
+def test_a_plan_copy_and_malformed_names_are_not_the_slices_last_attempt(repo):
+    # run_lanes keeps a revised plan as <name>.plan-N.json. The others are not names the supervisor gives a handoff:
+    # "0-T.json" sorts before any clock, and "２０２６" is made of digits Python's \d matches but ASCII doesn't.
+    for name in (
+        "20260101T120000Z-T.plan-1.json",
+        "x20260101T120000Z-T.json",
+        "0-T.json",
+        "20260101t120000z-T.json",
+        "２０２６0101T120000Z-T.json",
+        "20260101T120000Z-T.recovered.recovered.json",
+        "20260101T120000Z-T.json.json",
+    ):
         put(repo, name, legacy_handoff("T", status="failed", summary=name))
 
     assert bundle_of(repo) == expected_bundle(repo)
+
+
+def test_a_recovered_copy_lane_recovery_kept_is_the_slices_attempt_by_its_token(repo):
+    # With a relative --handoff-dir a recovered lane's handoff is kept only as <name>.recovered.json, which the
+    # supervisor writes; it counts as the slice's own, ordered by its token with the handoffs the supervisor named.
+    put(repo, "20260101T120000Z-T.json", ATTEMPT)
+    put(repo, "20260101T130000Z-T.recovered.json", legacy_handoff("T", status="blocked", summary="recovered run"))
+
+    assert bundle_of(repo)["previous_attempt_summary"].startswith(
+        "- The latest handoff this slice left, from the run started at `20260101T130000Z`, reported `blocked`.\n- recovered run\n"
+    )
+
+    put(repo, "20260101T140000Z-T.json", legacy_handoff("T", status="failed", summary="a later run"))
+    assert bundle_of(repo)["previous_attempt"]["summary"] == "a later run"
+
+
+def test_of_one_token_the_handoff_wins_over_its_recovered_copy(repo):
+    # The copy is evidence of that same run; the handoff itself, where it is, is what the supervisor judged.
+    put(repo, "20260101T120000Z-T.recovered.json", legacy_handoff("T", status="blocked", summary="the recovered copy"))
+    put(repo, "20260101T120000Z-T.json", ATTEMPT)
+
+    assert bundle_of(repo)["previous_attempt"] == ATTEMPT_SECTION["previous_attempt"]
+
+
+def test_a_handoff_the_run_started_in_the_bundles_second_is_shown(repo):
+    put(repo, "20260102T030405Z-T.json", ATTEMPT)  # NOW's own second
+    put(repo, "20260102T030406Z-T.json", legacy_handoff("T", summary="a second later"))
+
+    assert bundle_of(repo)["previous_attempt"] == ATTEMPT_SECTION["previous_attempt"]
+
+
+@pytest.mark.parametrize("offset", [5, -5], ids=["east", "west"])
+def test_the_clock_is_compared_in_utc_whatever_its_zone(repo, offset):
+    # NOW, read on a clock in another zone; tokens are UTC.
+    clock = NOW.astimezone(timezone(timedelta(hours=offset)))
+    put(repo, "20260102T030405Z-T.json", ATTEMPT)
+    put(repo, "20260102T030406Z-T.json", legacy_handoff("T", summary="a second later"))
+
+    bundle = bundle_of(repo, now=lambda: clock)
+
+    assert bundle["previous_attempt"] == ATTEMPT_SECTION["previous_attempt"]
 
 
 def test_the_handoff_of_the_run_the_bundle_is_for_is_not_its_last_attempt(repo):
@@ -215,14 +270,15 @@ def test_the_handoff_of_the_run_the_bundle_is_for_is_not_its_last_attempt(repo):
     )
 
 
-def test_a_done_attempt_is_shown_as_one_the_supervisor_did_not_accept(repo):
+def test_a_done_attempt_is_shown_as_one_whose_work_may_not_be_in_the_tree(repo):
     # Recovery queues a slice again when its done run's head didn't land; the runner must not take the work as present.
     put(repo, "20260101T120000Z-T.json", legacy_handoff("T", summary="Added total().", files_touched=["src/t.py"]))
 
     assert bundle_of(repo)["previous_attempt_summary"] == (
-        "- The latest handoff this slice left, at `2026-01-01T00:00:00Z`, reported `done`.\n"
-        "- That run reported `done`, but the slice is queued again, so the supervisor didn't accept it: "
-        "don't assume its changes are in your tree, and check what is there before you build on them.\n"
+        "- The latest handoff this slice left, from the run started at `20260101T120000Z`, reported `done`.\n"
+        "- That run reported `done`, but the slice is queued again: the supervisor didn't accept the run, its work "
+        "didn't land, or a person queued the slice again. Don't assume its changes are in your tree; check what is "
+        "there before you build on them.\n"
         "- Added total().\n"
         "- Files touched: `src/t.py`\n"
         "- Proof level: `legacy-unknown`\n"
@@ -235,7 +291,7 @@ def test_the_attempt_summary_lists_every_field_present():
     attempt = bc.compact_handoff(ATTEMPT)
     assert attempt is not None
 
-    assert bc.render_previous_attempt_summary(attempt) == ATTEMPT_SECTION["previous_attempt_summary"]
+    assert bc.render_previous_attempt_summary(attempt, "20260101T120000Z") == ATTEMPT_SECTION["previous_attempt_summary"]
 
 
 # --- the prompt -----------------------------------------------------------------------------------
@@ -291,6 +347,23 @@ def test_placeholder_tokens_in_handoff_text_reach_the_prompt_as_written(repo, tm
     assert prompt.count(str(repo / "automation/handoffs/next.json")) == 1
 
 
+def test_placeholder_tokens_in_slice_notes_reach_the_prompt_as_written(repo, tmp_path):
+    # Filling placeholders in one pass applies to every value, the reviewed notes included: before, a later token
+    # in the notes was replaced too.
+    data = policy.load_queue(repo / "automation/queue/slices.json")
+    slice_record = policy.find_slice(data, "T")
+    assert slice_record is not None
+    slice_record["notes"] = "Write the handoff to __HANDOFF_PATH__."
+    prompts = tmp_path / "automation/prompts"
+    prompts.mkdir(parents=True)
+    for name in ("base.md", "slice.md"):
+        (prompts / name).write_text(shipped(name), encoding="utf-8")
+
+    prompt = run_next.render_prompt(tmp_path, slice_record, bundle_of(repo), repo / "automation/handoffs/next.json")
+
+    assert "- `notes`: Write the handoff to __HANDOFF_PATH__.\n" in prompt
+
+
 def test_a_kept_slice_template_without_the_placeholder_still_carries_the_attempt_in_the_context_json(repo, tmp_path):
     """A consumer keeps its own slice.md on sync (a template entry); the bundle still carries the attempt."""
     put(repo, "20260101T120000Z-T.json", ATTEMPT)
@@ -310,7 +383,7 @@ def test_a_child_lane_does_not_inherit_its_parents_last_attempt():
         "queue": {"version": 1, "adjacent_queued_slices": []},
         "previous_handoff": None,
         "previous_attempt": {"slice_id": "P"},
-        "previous_attempt_summary": "- The latest handoff this slice left, at `T0`, reported `failed`.",
+        "previous_attempt_summary": "- The latest handoff this slice left, from the run started at `T0`, reported `failed`.",
         "documents": [],
     }
 

@@ -156,7 +156,7 @@ The supervisor treats `done`, `blocked`, and `failed` differently:
 - compact queue metadata for dependencies and adjacent queued slices
 - a policy sentence that explains the supervisor model
 - a previous handoff summary when a dependency or nearby predecessor already left one
-- the latest handoff the slice itself left, in a section of its own, when it has one: a slice queued again after a run that failed, blocked, was rejected or didn't land sees that handoff, failed validations included. Only a file the supervisor named for the slice counts, never an evidence copy or a handoff written in its name by another slice's runner
+- the latest handoff the slice itself left, in a section of its own, when it has one: a slice queued again after a run that failed, blocked, was rejected or didn't land sees that handoff, failed validations included. A file counts when its name is the one the supervisor gives the slice's handoffs, or lane recovery's `.recovered.json` copy of it, and its payload names the slice. The latest file-name token wins, never a runner-written timestamp. The lookup can't tell who wrote a file, so a file another runner writes under this slice's name and id is shown
 - the execution constraints the run must respect: allowed paths, file budget, ownership
   boundaries, the exact validations to run, and the proof and handoff it must produce
 - a handoff starter shape seeded with the current slice ID and required validations
