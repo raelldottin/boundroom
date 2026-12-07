@@ -3,22 +3,40 @@
 A runner on a loaded machine sometimes stops working and polls instead: ``sleep`` in a loop, or a
 read of the load average, until the machine is less busy. Nothing it waits for is part of the
 slice, and the session spends its budget and the slice's timeout doing nothing. With a limit set,
-``run_next`` watches the runner's process tree and stops the session when, for that many seconds
-without a break, the tree has a leaf process that is such a wait and the tree uses almost no CPU.
+``run_next`` watches the runner's session and stops it when, for that many seconds without a
+break, the session has a leaf process that is such a wait and the session uses almost no CPU.
 The session is then started once more, with ``RESTART_NOTE`` added to its prompt. If the second
 session waits too, the slice fails with ``runner_waited_for_quiet_machine``.
 
-What counts as waiting is deliberately narrow, so honest work is never stopped:
+The session is the runner's process tree (its descendants by parent pid) together with every
+process still in the runner's own process group, and their descendants. So a worker that was
+double-forked or daemonized out of the tree, but kept the group, is still the session's.
 
-- a *leaf* of the runner's tree (a process with no child of its own) runs ``sleep``, or reads the
-  load average (``uptime``, ``vm.loadavg``, ``/proc/loadavg``, ``getloadavg``);
-- the whole tree, the runner included, used less than ``BUSY_SHARE`` of one core since the last look.
+What counts as waiting is deliberately narrow:
 
-A runner thinking (no child at all), running tests (a busy leaf) or waiting on a model call with
-an idle helper beside it (no waiting leaf) is never counted. Every look reads the process list
-once: from ``/proc`` on Linux, from ``ps`` elsewhere. When it can't be read, that look counts as
-not waiting. A span is judged only once it is long enough to measure ``BUSY_SHARE`` of a core at
-the list's CPU resolution.
+- a *leaf* of the session (a process with no child of its own) runs ``sleep``, or reads the load
+  average (``uptime``, ``vm.loadavg``, ``/proc/loadavg``, a ``getloadavg(`` call);
+- the whole session, the runner included, used less than ``BUSY_SHARE`` of one core since the last look.
+
+A runner thinking (no child at all), running tests on this machine (a busy process in the
+session) or waiting on a model call with an idle helper beside it (no waiting leaf) is not
+counted. Work the supervisor can't see is a limit: a process that left both the tree and the
+group (``setsid``, a service manager), a Docker container (its processes are the Docker daemon's
+children, not the runner's), or a remote CI job. A runner that runs such work and polls it with
+``sleep`` looks idle and is stopped. Don't set the flag for slices that work that way, or give it a
+limit longer than that work takes.
+
+Every look reads the process list once: from ``/proc`` on Linux, from ``ps`` elsewhere. When it
+can't be read, that look counts as not waiting. A span is judged only once it is long enough to
+measure ``BUSY_SHARE`` of a core at the list's CPU resolution.
+
+The runner runs in a session of its own, so it can be stopped whole: every process group in it,
+again and again until none is left (``stop_session``). Being outside the supervisor's process
+group, it would no longer die with the supervisor, so the launcher keeps that guarantee two ways.
+While it waits, SIGTERM and SIGHUP stop the runner before the supervisor's own handling of the
+signal (by default, ending it) goes ahead. For what no handler sees, such as SIGKILL, a small guard
+process holds a pipe from the supervisor and stops the runner when the pipe closes without the
+supervisor saying the session is over.
 """
 
 from __future__ import annotations
@@ -29,49 +47,66 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import Any, Callable, Generator, Iterable, Mapping, Optional
 
 # The tree may use this share of one core and still count as waiting: polling the load costs a little.
 BUSY_SHARE = 0.05
 # Two looks closer than this are too close to compare CPU, which is counted in steps of 10 ms or more.
 MIN_SAMPLE_SECONDS = 2.0
-# How long a stopped session gets to exit after SIGTERM before its process group is killed.
+# How long a stopped session gets to exit after SIGTERM before what's left of it is killed.
 STOP_GRACE_SECONDS = 5.0
-LOAD_PROBES = ("uptime", "loadavg", "getloadavg")
+# How often a stop looks again for what's left, and how many SIGKILL rounds it makes at most.
+STOP_POLL_SECONDS = 0.2
+KILL_ROUNDS = 20
 WAIT_PROGRAMS = frozenset({"sleep"})
+LOAD_PROGRAMS = frozenset({"uptime"})
+LOAD_SOURCES = frozenset({"/proc/loadavg", "vm.loadavg"})
+LOAD_CALL = re.compile(r"\bgetloadavg\s*\(")
+# Signals that end the supervisor by default, which a terminal closing or a job runner stopping sends.
+FATAL_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 RESTART_NOTE = (
     "## The supervisor restarted this session\n\n"
     "The supervisor stopped this slice's previous session because it was only waiting for the machine to "
     "become less busy. Don't wait for the machine, and don't poll the load average or sleep until it drops. "
     "Run each validation now, with less parallelism if its tool allows it, and if one fails or can't be run "
-    "honestly, say so in the handoff. If this session only waits too, the slice fails."
+    "honestly, say so in the handoff. If the previous session wrote a handoff, the supervisor moved it aside "
+    "and won't read it: check what is already committed, then write this session's own handoff. If this "
+    "session only waits too, the slice fails."
 )
 
 
 @dataclass(frozen=True)
 class Proc:
-    """One row of ``ps``: a process, its parent, the CPU seconds it has used, and its command line."""
+    """One process: its pid, its parent, the CPU seconds it has used, its command line and its process group.
+
+    *pgid* is 0 when it isn't known. A *zombie* has exited and only waits to be reaped.
+    """
 
     pid: int
     ppid: int
     cpu_seconds: float
     command: str
+    pgid: int = 0
+    zombie: bool = False
 
 
 @dataclass(frozen=True)
 class TreeSample:
-    """One look at the runner's tree: whether a leaf is a wait, and the CPU seconds the tree has used."""
+    """One look at the runner's session: whether a leaf is a wait, and the CPU seconds the session has used."""
 
     waiting_leaf: bool
     cpu_seconds: float
 
 
 class RunnerWaiting(Exception):
-    """The session was stopped: it only waited for *waited_seconds*, *elapsed_seconds* after it started."""
+    """The session was stopped: it only waited for *waited_seconds*; *elapsed_seconds* after it started, it was gone."""
 
     def __init__(self, waited_seconds: float, elapsed_seconds: float) -> None:
         super().__init__(
@@ -86,6 +121,22 @@ class RunnerWaitedAgain(Exception):
     """The restarted session only waited too."""
 
 
+class RunnerSignalled(Exception):
+    """The supervisor got a signal while the runner ran, stopped the runner, and its own handler let it go on."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"The supervisor got {signal.Signals(signum).name} while the runner ran, so it stopped the runner.")
+        self.signum = signum
+
+
+class _Signalled(BaseException):
+    """Raised by the launcher's handler where the supervisor waits, so the runner is stopped first."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
 _CPU = re.compile(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
 
 
@@ -98,15 +149,27 @@ def cpu_seconds(text: str) -> float:
     return int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
 
 
+PS_FORMAT = "pid=,ppid=,pgid=,stat=,time=,command="
+
+
 def parse_ps(text: str) -> list[Proc]:
-    """Rows of ``ps -A -o pid=,ppid=,time=,command=``; a row that doesn't read is skipped."""
+    """Rows of ``ps -A -o pid=,ppid=,pgid=,stat=,time=,command=``; a row that doesn't read is skipped."""
     rows: list[Proc] = []
     for line in text.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) < 3:
+        parts = line.split(None, 5)
+        if len(parts) < 5:
             continue
         try:
-            rows.append(Proc(int(parts[0]), int(parts[1]), cpu_seconds(parts[2]), parts[3] if len(parts) > 3 else ""))
+            rows.append(
+                Proc(
+                    int(parts[0]),
+                    int(parts[1]),
+                    cpu_seconds(parts[4]),
+                    parts[5] if len(parts) > 5 else "",
+                    pgid=int(parts[2]),
+                    zombie=parts[3].startswith("Z"),
+                )
+            )
         except ValueError:
             continue
     return rows
@@ -129,7 +192,8 @@ def read_proc(root: Path = PROC, *, ticks_per_second: Optional[int] = None) -> O
     """Every process under a Linux ``/proc``, CPU in clock ticks, or ``None`` when *root* can't be listed.
 
     procps ``ps`` shows CPU time in whole seconds, too coarse to tell a busy second from an idle
-    one, so on Linux the supervisor reads ``/proc/<pid>/stat`` itself. A process that exits between
+    one, so on Linux the supervisor reads ``/proc/<pid>/stat`` itself. A process's CPU includes
+    the children it has reaped, as ``ps -S`` counts it. A process that exits between
     the listing and its read is skipped. With no command line (a kernel thread or a zombie), the
     command is ``(comm)``, as macOS ``ps`` shows a process that is starting or ending.
     """
@@ -150,11 +214,22 @@ def read_proc(root: Path = PROC, *, ticks_per_second: Optional[int] = None) -> O
         opened, closed = stat.find("("), stat.rfind(")")
         fields = stat[closed + 1 :].split()
         try:
-            ppid, utime, stime = int(fields[1]), int(fields[11]), int(fields[12])
+            state, ppid, pgid = fields[0], int(fields[1]), int(fields[2])
+            # utime, stime, and cutime and cstime: the children it has reaped, as ps -S counts them.
+            ticks_used = sum(int(field) for field in fields[11:15])
         except (IndexError, ValueError):
             continue
         command = cmdline.replace(b"\0", b" ").decode(errors="replace").strip()
-        rows.append(Proc(int(name), ppid, (utime + stime) / ticks, command or f"({stat[opened + 1 : closed]})"))
+        rows.append(
+            Proc(
+                int(name),
+                ppid,
+                ticks_used / ticks,
+                command or f"({stat[opened + 1 : closed]})",
+                pgid=pgid,
+                zombie=state in ("Z", "X"),
+            )
+        )
     return rows
 
 
@@ -180,7 +255,8 @@ def read_processes() -> Optional[list[Proc]]:
         return None
     try:
         completed = subprocess.run(
-            [ps, "-A", "-o", "pid=,ppid=,time=,command="],
+            # -S sums the CPU of exited children into their parent: short-lived work between looks counts.
+            [ps, "-A", "-S", "-o", PS_FORMAT],
             capture_output=True,
             text=True,
             errors="replace",
@@ -193,13 +269,14 @@ def read_processes() -> Optional[list[Proc]]:
 
 
 def is_wait(command: str) -> bool:
-    """Whether a leaf's command line is a wait: it reads the load average, or runs ``sleep``.
+    """Whether a leaf's command line is a wait: it runs ``sleep`` or reads the load average.
 
-    ``sleep`` may be any word of the line, so a shell loop such as ``while uptime; do sleep 30; done``
-    still counts in the moment between two of its ``sleep`` children. macOS shows a process that
-    is starting or ending as ``(sleep)``.
+    ``sleep`` or ``uptime`` may be any word of the line, as a program name, so a shell loop such as
+    ``while uptime; do sleep 30; done`` still counts in the moment between two of its children;
+    ``logs/uptime.log`` or ``sleepy-tool`` doesn't. macOS shows a process that is starting or
+    ending as ``(sleep)``.
     """
-    if any(probe in command for probe in LOAD_PROBES):
+    if LOAD_CALL.search(command):
         return True
     stripped = command.strip()
     if stripped.startswith("(") and stripped.endswith(")"):
@@ -208,37 +285,69 @@ def is_wait(command: str) -> bool:
         words = shlex.split(stripped)
     except ValueError:
         words = stripped.split()
-    return any(Path(word.strip(";&|()")).name in WAIT_PROGRAMS for word in words)
+    for word in words:
+        bare = word.strip(";&|()")
+        if bare in LOAD_SOURCES or Path(bare).name in WAIT_PROGRAMS | LOAD_PROGRAMS:
+            return True
+    return False
 
 
-def sample_tree(processes: list[Proc], root: int) -> Optional[TreeSample]:
-    """The runner's tree under *root*, or ``None`` when *root* isn't listed or has no child."""
+def members(processes: Iterable[Proc], pids: Iterable[int], groups: Iterable[int]) -> list[Proc]:
+    """The processes whose pid is in *pids* or whose group is in *groups*, and every descendant of those."""
+    rows = list(processes)
+    wanted_pids, wanted_groups = set(pids), set(groups)
     children: dict[int, list[Proc]] = {}
-    by_pid: dict[int, Proc] = {}
-    for proc in processes:
+    for proc in rows:
         children.setdefault(proc.ppid, []).append(proc)
-        by_pid[proc.pid] = proc
-    if root not in by_pid or not children.get(root):
-        return None
-    tree = [by_pid[root]]
-    leaves: list[Proc] = []
-    pending = list(children[root])
+    found: dict[int, Proc] = {}
+    pending = [proc for proc in rows if proc.pid in wanted_pids or proc.pgid in wanted_groups]
     while pending:
         proc = pending.pop()
-        tree.append(proc)
-        below = children.get(proc.pid, [])
-        if below:
-            pending.extend(below)
-        else:
-            leaves.append(proc)
+        if proc.pid in found:
+            continue
+        found[proc.pid] = proc
+        pending.extend(children.get(proc.pid, []))
+    return list(found.values())
+
+
+class CpuTally:
+    """The CPU seconds a session has used, look after look, keeping what a process that exited last showed.
+
+    A worker that exits takes its CPU out of the listing, unless the session reaped it (``ps -S``),
+    so without this a span in which it worked and then exited would look idle.
+    """
+
+    def __init__(self) -> None:
+        self._last: dict[int, float] = {}
+        self._gone = 0.0
+
+    def total(self, session: Iterable[Proc]) -> float:
+        now = {proc.pid: proc.cpu_seconds for proc in session}
+        self._gone += sum(cpu for pid, cpu in self._last.items() if pid not in now)
+        self._last = now
+        return self._gone + sum(now.values())
+
+
+def sample_tree(processes: list[Proc], root: int, tally: Optional[CpuTally] = None) -> Optional[TreeSample]:
+    """The runner's session under *root*, or ``None`` when *root* isn't listed or is alone in it.
+
+    The session is *root*'s descendants and the processes in *root*'s group (``start_new_session``
+    makes the runner its group's leader), with theirs. *root* itself is never a leaf. With a
+    *tally*, the CPU seconds include those of the session's processes that exited since its first look.
+    """
+    session = members(processes, {root}, {root})
+    if not any(proc.pid == root for proc in session) or len(session) == 1:
+        return None
+    parents = {proc.ppid for proc in session}
+    leaves = [proc for proc in session if proc.pid != root and proc.pid not in parents]
     return TreeSample(
         waiting_leaf=any(is_wait(leaf.command) for leaf in leaves),
-        cpu_seconds=sum(proc.cpu_seconds for proc in tree),
+        cpu_seconds=sum(proc.cpu_seconds for proc in session) if tally is None else tally.total(session),
     )
 
 
 class Watch:
-    """How long a runner's tree has only waited, from one look to the next.
+    """How long a runner's session has only waited, from one look to the next.
 
     The CPU check runs twice: between two looks at least ``MIN_SAMPLE_SECONDS`` apart, and over the
     whole span once it reaches the limit, so a burst of work ends the span while the CPU
@@ -259,7 +368,7 @@ class Watch:
         return 0.0 if self._span is None or self._last is None else self._last[0] - self._span[0]
 
     def observe(self, sample: Optional[TreeSample], now: float) -> bool:
-        """Record one look at *now*; ``True`` once the tree has only waited for the limit."""
+        """Record one look at *now*; ``True`` once the session has only waited for the limit."""
         last, self._last = self._last, None if sample is None else (now, sample.cpu_seconds)
         if sample is None or not sample.waiting_leaf:
             self._span = None
@@ -278,7 +387,7 @@ class Watch:
 
 
 def _busy(since: tuple[float, float], now: float, cpu_seconds: float) -> bool:
-    """Whether the tree used more than ``BUSY_SHARE`` of a core from *since* to *now*.
+    """Whether the session used more than ``BUSY_SHARE`` of a core from *since* to *now*.
 
     Processes that exited take their CPU with them, so a drop counts as no work at all.
     """
@@ -290,21 +399,174 @@ def interval_for(limit_seconds: float) -> float:
     return max(0.1, min(30.0, limit_seconds / 4))
 
 
-def _stop(process: subprocess.Popen) -> None:
-    """End the session's process group: SIGTERM, a grace period, then SIGKILL for what's left."""
+def _signal_group(pgid: int, signum: int) -> None:
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):  # macOS answers EPERM for a group of zombies
-        return
-    try:
-        process.wait(timeout=STOP_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
+        os.killpg(pgid, signum)
+    except (ProcessLookupError, PermissionError):  # gone, or (macOS) a group of zombies
         pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+
+
+def stop_session(
+    root: int,
+    *,
+    reap: Callable[[], object] = lambda: None,
+    list_processes: Callable[[], Optional[list[Proc]]] = read_processes,
+    grace_seconds: float = STOP_GRACE_SECONDS,
+    poll_seconds: float = STOP_POLL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """End the runner's session under *root*: every process group in it, SIGTERM, a grace period, then SIGKILL.
+
+    A runner's tools may run commands in process groups of their own (Claude Code's Bash tool
+    does), so the session's group alone isn't enough. Each look lists the session (``members``):
+    the groups seen so far, and the descendants of the pids seen so far. Each group is signalled,
+    never the caller's own. After SIGTERM it looks again until nothing is left or *grace_seconds*
+    pass, then sends SIGKILL to what is left, round after round, until nothing is. *reap* collects
+    *root* when it is the caller's child, so it doesn't linger as a zombie. With no listing, the
+    session's own group is signalled, as before.
+    """
+    own_group = os.getpgrp()
+    seen_pids: set[int] = {root}
+    seen_groups: set[int] = {root}
+
+    def look() -> Optional[list[Proc]]:
+        reap()
+        try:
+            listed = list_processes()
+        except Exception:  # noqa: BLE001 - a listing that breaks is no listing; the stop goes on
+            listed = None
+        if listed is None:
+            return None
+        found = [proc for proc in members(listed, seen_pids, seen_groups) if not proc.zombie]
+        seen_pids.update(proc.pid for proc in found)
+        seen_groups.update(proc.pgid for proc in found if proc.pgid > 0)
+        return found
+
+    def send(found: Optional[list[Proc]], signum: int) -> None:
+        for group in seen_groups - {own_group}:
+            _signal_group(group, signum)
+        for proc in found or []:
+            if proc.pgid <= 0 or proc.pgid == own_group:
+                try:
+                    os.kill(proc.pid, signum)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+    found = look()
+    send(found, signal.SIGTERM)
+    deadline = clock() + grace_seconds
+    while clock() < deadline:
+        time.sleep(poll_seconds)
+        found = look()
+        if found == []:
+            return
+    for _ in range(KILL_ROUNDS):
+        send(found, signal.SIGKILL)
+        time.sleep(min(poll_seconds, 0.05))
+        found = look()
+        if found == []:
+            return
+        if found is None:  # no listing to repeat by: the session's group has had its SIGKILL
+            return
+
+
+def _stop(process: subprocess.Popen, list_processes: Callable[[], Optional[list[Proc]]], grace_seconds: float) -> None:
+    """Stop the session *process* leads (``stop_session``) and reap it."""
+    stop_session(process.pid, reap=process.poll, list_processes=list_processes, grace_seconds=grace_seconds)
+    if process.poll() is None:
+        _signal_group(process.pid, signal.SIGKILL)
     process.wait()
+
+
+@contextmanager
+def _signals_stop_the_runner() -> Generator[None, None, None]:
+    """While the runner runs, SIGTERM and SIGHUP raise ``_Signalled`` where the supervisor waits.
+
+    Only the first such signal raises, so a second one can't cut the stop short. A signal the
+    supervisor ignores stays ignored, and the old handlers are put back when the session ends. Only
+    the main thread can set handlers; elsewhere nothing changes.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    caught: list[int] = []
+
+    def handler(signum: int, frame: object) -> None:
+        if not caught:
+            caught.append(signum)
+            raise _Signalled(signum)
+
+    previous: dict[int, Any] = {}
+    try:
+        for signum in FATAL_SIGNALS:
+            current = signal.getsignal(signum)
+            if current is not None and current != signal.SIG_IGN:
+                previous[signum] = current
+                signal.signal(signum, handler)
+        yield
+    finally:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+
+
+GUARD_FLAG = "--guard"
+
+
+class _Guard:
+    """A process that stops the runner's session if the supervisor dies without ending the session itself.
+
+    It reads a pipe whose only write end is the supervisor's. ``release`` writes one byte first;
+    a pipe that closes without it means the supervisor died (even by SIGKILL), and the guard then
+    stops the session (``stop_session``). It runs in a session of its own, so whatever ends the
+    supervisor's process group doesn't end it too.
+    """
+
+    def __init__(self, process: subprocess.Popen, write_end: int) -> None:
+        self._process = process
+        self._write_end = write_end
+
+    @classmethod
+    def start(cls, root: int) -> Optional[_Guard]:
+        if not sys.executable:
+            return None
+        read_end, write_end = os.pipe()
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).resolve()), GUARD_FLAG, str(root)],
+                stdin=read_end,
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            os.close(write_end)
+            return None
+        finally:
+            os.close(read_end)
+        return cls(process, write_end)
+
+    def release(self) -> None:
+        """The session is over: the guard exits without stopping anything."""
+        try:
+            os.write(self._write_end, b"x")
+        except OSError:
+            pass
+        finally:
+            os.close(self._write_end)
+        try:
+            self._process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+
+
+def guard_main(root: int) -> int:
+    """The guard's own process: wait for the supervisor's word, or for its end, and stop *root*'s session on the latter."""
+    for signum in (signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, signal.SIG_IGN)
+    if sys.stdin.buffer.read(1):
+        return 0
+    stop_session(root)
+    return 0
 
 
 Launcher = Callable[[str, Path, Optional[Mapping[str, str]], float], int]
@@ -316,23 +578,33 @@ def watching_launcher(
     interval_seconds: Optional[float] = None,
     list_processes: Callable[[], Optional[list[Proc]]] = read_processes,
     resolution_seconds: float = CPU_RESOLUTION_SECONDS,
+    grace_seconds: float = STOP_GRACE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
 ) -> Launcher:
     """A ``run_next.Launcher`` that runs the agent command and stops it once it has only waited for *limit_seconds*.
 
-    It runs the command as ``launch_in_place`` does, in one shell with the timeout, but in a process
-    group of its own, so stopping it, at the timeout, for waiting or on an interrupt, stops everything
-    it started. Raises ``RunnerWaiting`` when it stops the session for waiting, and
-    ``subprocess.TimeoutExpired`` when the timeout passes. A session that exits keeps whatever it
-    left running in the background, as before.
+    It runs the command as ``launch_in_place`` does, in one shell with the timeout, but in a session
+    of its own, so stopping it, at the timeout, for waiting or on an interrupt, stops everything it
+    started (``stop_session``). It has no controlling terminal. Raises ``RunnerWaiting`` once the
+    stopped session is gone, ``subprocess.TimeoutExpired`` when the timeout passes. A session that
+    exits keeps whatever it left running in the background, as before.
+
+    SIGTERM or SIGHUP while it runs stops the runner, then gets the supervisor's own handling, by
+    default its end, as before; if a handler of the supervisor's lets it go on, ``RunnerSignalled``
+    is raised. A guard process (``_Guard``) stops the runner if the supervisor dies any other way.
     """
     interval = interval_for(limit_seconds) if interval_seconds is None else interval_seconds
 
-    def launch(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
-        process = subprocess.Popen(command, cwd=cwd, shell=True, env=env, start_new_session=True)
-        started = clock()
-        watch = Watch(limit_seconds, resolution_seconds)
+    def watch_session(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
+        process: Optional[subprocess.Popen] = None
+        guard: Optional[_Guard] = None
+        stopped = False
         try:
+            process = subprocess.Popen(command, cwd=cwd, shell=True, env=env, start_new_session=True)
+            started = clock()
+            guard = _Guard.start(process.pid)
+            watch = Watch(limit_seconds, resolution_seconds)
+            tally = CpuTally()
             while True:
                 remaining = timeout_seconds - (clock() - started)
                 try:
@@ -343,12 +615,33 @@ def watching_launcher(
                 if now - started >= timeout_seconds:
                     raise subprocess.TimeoutExpired(command, timeout_seconds)
                 processes = list_processes()
-                sample = None if processes is None else sample_tree(processes, process.pid)
+                sample = None if processes is None else sample_tree(processes, process.pid, tally)
                 if watch.observe(sample, now):
-                    raise RunnerWaiting(watch.waited, now - started)
+                    waited = watch.waited
+                    stopped = True
+                    _stop(process, list_processes, grace_seconds)
+                    # Measured once the session is gone, so a restart's timeout is what is really left.
+                    raise RunnerWaiting(waited, clock() - started)
         except BaseException:
-            if process.poll() is None:
-                _stop(process)
+            if process is not None and not stopped:
+                stopped = True
+                _stop(process, list_processes, grace_seconds)
             raise
+        finally:
+            if guard is not None:
+                guard.release()
+
+    def launch(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
+        try:
+            with _signals_stop_the_runner():
+                return watch_session(command, cwd, env, timeout_seconds)
+        except _Signalled as caught:
+            # The runner is stopped and the old handler is back: the signal now does what it did before.
+            signal.raise_signal(caught.signum)
+            raise RunnerSignalled(caught.signum) from None
 
     return launch
+
+
+if __name__ == "__main__" and sys.argv[1:2] == [GUARD_FLAG]:
+    sys.exit(guard_main(int(sys.argv[2])))

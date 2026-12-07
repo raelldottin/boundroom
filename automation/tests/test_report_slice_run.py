@@ -9,7 +9,8 @@ without the ``boundroom[telemetry]`` extra. Each report now has a ``slice_run`` 
   when it was killed at its timeout), its ``seconds``, and the ``cost_usd``, ``turns`` and
   ``result_subtype`` Claude Code reported, ``null`` from any other runner. ``result_subtype`` is how
   Claude Code ended the session: ``success``, or an ``error_*`` such as ``error_max_turns`` when
-  ``BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS`` stopped it.
+  ``BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS`` stopped it. ``restarts`` and ``stopped_sessions`` are
+  ``--quiet-wait-limit``'s, ``0`` and ``[]`` without it.
 
 The supervisor asks ``run_agent.sh`` for Claude Code's JSON result through a file of its own, reads
 the cost and turns from it, and prints the result's text where Claude Code would have printed it.
@@ -133,8 +134,10 @@ class TestEveryReportLine:
         slice_run = written["slice_run"]
         assert_timed(slice_run, before, after)
         runner = slice_run["runner"]
-        assert set(runner) == {"exit_code", "seconds", "cost_usd", "turns", "result_subtype"}
+        assert set(runner) == {"exit_code", "seconds", "cost_usd", "turns", "result_subtype", "restarts", "stopped_sessions"}
         assert runner["exit_code"] == 0
+        # Without --quiet-wait-limit no session is ever stopped for waiting (test_run_next_quiet_wait).
+        assert (runner["restarts"], runner["stopped_sessions"]) == (0, [])
         assert 0 <= runner["seconds"] <= slice_run["duration_seconds"]
         # Not Claude Code through run_agent.sh: nothing reported a cost.
         assert (runner["cost_usd"], runner["turns"], runner["result_subtype"]) == (None, None, None)
@@ -207,6 +210,8 @@ class TestClaudeCodesCost:
             "cost_usd": 0.25,
             "turns": 3,
             "result_subtype": "success",
+            "restarts": 0,
+            "stopped_sessions": [],
         }
         out = capfd.readouterr().out
         # Claude Code's text, where it would have printed it, and not the JSON it was asked for.
