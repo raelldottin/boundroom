@@ -32,11 +32,26 @@ measure ``BUSY_SHARE`` of a core at the list's CPU resolution.
 
 The runner runs in a session of its own, so it can be stopped whole: every process group in it,
 again and again until none is left (``stop_session``). Being outside the supervisor's process
-group, it would no longer die with the supervisor, so the launcher keeps that guarantee two ways.
+group, it would no longer die with the supervisor, so the launcher keeps that guarantee three ways.
 While it waits, SIGTERM and SIGHUP stop the runner before the supervisor's own handling of the
-signal (by default, ending it) goes ahead. For what no handler sees, such as SIGKILL, a small guard
-process holds a pipe from the supervisor and stops the runner when the pipe closes without the
-supervisor saying the session is over.
+signal (by default, ending it) goes ahead. While a stop runs, SIGINT, SIGTERM and SIGHUP are held
+and delivered once it is done (``held_signals``), so a second Ctrl-C can't cut it short. For what
+no handler sees, such as SIGKILL, a small guard process, started before the runner, holds a pipe
+from the supervisor and stops the runner when the pipe closes without the supervisor saying the
+session is over; the supervisor says so only once the session exited or a stop saw nothing of it
+left. The guard's own limits are in ``_Guard``.
+
+Two effects of the runner's own session that the flag doesn't change:
+
+- **Ctrl-Z** (SIGTSTP) reaches only the supervisor, which is in the terminal's foreground group:
+  the supervisor is suspended and the runner keeps working, unwatched and with no timeout, until
+  the supervisor is resumed (``fg``). Stop the run with Ctrl-C instead.
+- **What a session leaves behind** when it exits normally keeps running, as without the flag, but
+  a later Ctrl-C or a closing terminal no longer reaches it, since it isn't in the terminal's group.
+
+The CPU count errs towards busy: a reaped child's CPU can be counted both in its parent
+(``ps -S``, ``cutime``) and by ``CpuTally`` as a process that exited. That can only make a session
+look busier than it was, so it can delay a stop, never cause one.
 """
 
 from __future__ import annotations
@@ -70,6 +85,8 @@ LOAD_SOURCES = frozenset({"/proc/loadavg", "vm.loadavg"})
 LOAD_CALL = re.compile(r"\bgetloadavg\s*\(")
 # Signals that end the supervisor by default, which a terminal closing or a job runner stopping sends.
 FATAL_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+# Signals held while a stop or the runner's start is under way, so they can't cut it short (``held_signals``).
+HELD_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 RESTART_NOTE = (
     "## The supervisor restarted this session\n\n"
@@ -414,22 +431,30 @@ def stop_session(
     grace_seconds: float = STOP_GRACE_SECONDS,
     poll_seconds: float = STOP_POLL_SECONDS,
     clock: Callable[[], float] = time.monotonic,
-) -> None:
-    """End the runner's session under *root*: every process group in it, SIGTERM, a grace period, then SIGKILL.
+    signal_group: Callable[[int, int], None] = _signal_group,
+) -> bool:
+    """End the runner's session in *root*'s group: every process group in it, SIGTERM, a grace period, then SIGKILL.
+
+    ``True`` once a listing shows nothing of the session left, ``False`` when that can't be confirmed.
 
     A runner's tools may run commands in process groups of their own (Claude Code's Bash tool
     does), so the session's group alone isn't enough. Each look lists the session (``members``):
-    the groups seen so far, and the descendants of the pids seen so far. Each group is signalled,
-    never the caller's own. After SIGTERM it looks again until nothing is left or *grace_seconds*
-    pass, then sends SIGKILL to what is left, round after round, until nothing is. *reap* collects
-    *root* when it is the caller's child, so it doesn't linger as a zombie. With no listing, the
-    session's own group is signalled, as before.
+    the processes in the groups it holds, and their descendants, starting from *root*'s group
+    (``start_new_session`` makes the runner its leader). After each look it holds only what that
+    look found alive: a pid or a group with no live member is dropped, so a number the system gives
+    to an unrelated process later is never signalled. Each held group is signalled, never the
+    caller's own. After SIGTERM it looks again until nothing is left or *grace_seconds* pass, then
+    sends SIGKILL to what is left, round after round, until nothing is. *reap* collects *root* when
+    it is the caller's child, so it doesn't linger as a zombie. With no listing, the groups last
+    seen are signalled again. A pid can still be reused in the moment between a look and its
+    signal; that window is a listing's length, not the stop's.
     """
     own_group = os.getpgrp()
-    seen_pids: set[int] = {root}
-    seen_groups: set[int] = {root}
+    held_pids: set[int] = set()
+    held_groups: set[int] = {root}
 
     def look() -> Optional[list[Proc]]:
+        nonlocal held_pids, held_groups
         reap()
         try:
             listed = list_processes()
@@ -437,14 +462,14 @@ def stop_session(
             listed = None
         if listed is None:
             return None
-        found = [proc for proc in members(listed, seen_pids, seen_groups) if not proc.zombie]
-        seen_pids.update(proc.pid for proc in found)
-        seen_groups.update(proc.pgid for proc in found if proc.pgid > 0)
+        found = [proc for proc in members(listed, held_pids, held_groups) if not proc.zombie]
+        held_pids = {proc.pid for proc in found}
+        held_groups = {proc.pgid for proc in found if proc.pgid > 0}
         return found
 
     def send(found: Optional[list[Proc]], signum: int) -> None:
-        for group in seen_groups - {own_group}:
-            _signal_group(group, signum)
+        for group in held_groups - {own_group}:
+            signal_group(group, signum)
         for proc in found or []:
             if proc.pgid <= 0 or proc.pgid == own_group:
                 try:
@@ -453,36 +478,75 @@ def stop_session(
                     pass
 
     found = look()
-    send(found, signal.SIGTERM)
+    send(found, signal.SIGTERM)  # an empty look holds no group, so nothing is sent
     deadline = clock() + grace_seconds
     while clock() < deadline:
         time.sleep(poll_seconds)
         found = look()
         if found == []:
-            return
+            return True
     for _ in range(KILL_ROUNDS):
         send(found, signal.SIGKILL)
         time.sleep(min(poll_seconds, 0.05))
         found = look()
         if found == []:
-            return
-        if found is None:  # no listing to repeat by: the session's group has had its SIGKILL
-            return
+            return True
+    return False
 
 
-def _stop(process: subprocess.Popen, list_processes: Callable[[], Optional[list[Proc]]], grace_seconds: float) -> None:
-    """Stop the session *process* leads (``stop_session``) and reap it."""
-    stop_session(process.pid, reap=process.poll, list_processes=list_processes, grace_seconds=grace_seconds)
+@contextmanager
+def held_signals() -> Generator[None, None, None]:
+    """Hold SIGINT, SIGTERM and SIGHUP for the body, then deliver each that came, once, in order.
+
+    A stop, or the runner's start, must not be cut short by a signal: a second Ctrl-C while a slow
+    stop runs would otherwise leave the runner going without a supervisor. While held, a signal is
+    only noted. At the end the previous handlers are put back and each signal that came is raised
+    again, so it does then what it would have done. A signal the supervisor ignores stays ignored.
+    Only the main thread can set handlers; elsewhere nothing is held.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    came: list[int] = []
+
+    def note(signum: int, frame: object) -> None:
+        if signum not in came:
+            came.append(signum)
+
+    previous: dict[int, Any] = {}
+    try:
+        for signum in HELD_SIGNALS:
+            current = signal.getsignal(signum)
+            if current is not None and current != signal.SIG_IGN:
+                previous[signum] = current
+                signal.signal(signum, note)
+        yield
+    finally:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+        for signum in came:
+            signal.raise_signal(signum)
+
+
+def _stop(process: subprocess.Popen, list_processes: Callable[[], Optional[list[Proc]]], grace_seconds: float) -> bool:
+    """Stop the session *process* leads (``stop_session``) and reap it; ``True`` once it is confirmed gone.
+
+    Callers hold signals around it (``held_signals``) and record the result inside that block, so a
+    signal delivered when the block ends can't lose it.
+    """
+    gone = stop_session(process.pid, reap=process.poll, list_processes=list_processes, grace_seconds=grace_seconds)
     if process.poll() is None:
         _signal_group(process.pid, signal.SIGKILL)
     process.wait()
+    return gone
 
 
 @contextmanager
 def _signals_stop_the_runner() -> Generator[None, None, None]:
     """While the runner runs, SIGTERM and SIGHUP raise ``_Signalled`` where the supervisor waits.
 
-    Only the first such signal raises, so a second one can't cut the stop short. A signal the
+    Only the first such signal raises. The stop that follows runs with every signal held
+    (``held_signals``), so neither a second one nor a Ctrl-C can cut it short. A signal the
     supervisor ignores stays ignored, and the old handlers are put back when the session ends. Only
     the main thread can set handlers; elsewhere nothing changes.
     """
@@ -513,26 +577,32 @@ GUARD_FLAG = "--guard"
 
 
 class _Guard:
-    """A process that stops the runner's session if the supervisor dies without ending the session itself.
+    """A process that stops the runner's session if the supervisor can't, or dies before it does.
 
-    It reads a pipe whose only write end is the supervisor's. ``release`` writes one byte first;
-    a pipe that closes without it means the supervisor died (even by SIGKILL), and the guard then
+    It reads a pipe whose only write end is the supervisor's. It is started before the runner;
+    ``watch`` then sends it the runner's pid. ``release(confirmed=True)`` sends one more byte, and
+    the guard exits without stopping anything. A pipe that closes without that byte means the
+    supervisor died (even by SIGKILL) or couldn't confirm the session gone, and the guard then
     stops the session (``stop_session``). It runs in a session of its own, so whatever ends the
     supervisor's process group doesn't end it too.
+
+    Its limits: a SIGKILL to the supervisor between the runner's start and ``watch``, a moment
+    of one system call, leaves the runner unguarded; and a guard that dies (killed by hand, say)
+    is not noticed, so the supervisor's own stop is then the only one.
     """
 
     def __init__(self, process: subprocess.Popen, write_end: int) -> None:
         self._process = process
-        self._write_end = write_end
+        self._write_end: Optional[int] = write_end
 
     @classmethod
-    def start(cls, root: int) -> Optional[_Guard]:
+    def start(cls) -> Optional[_Guard]:
         if not sys.executable:
             return None
         read_end, write_end = os.pipe()
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).resolve()), GUARD_FLAG, str(root)],
+                [sys.executable, "-I", str(Path(__file__).resolve()), GUARD_FLAG],
                 stdin=read_end,
                 stdout=subprocess.DEVNULL,
                 start_new_session=True,
@@ -544,14 +614,30 @@ class _Guard:
             os.close(read_end)
         return cls(process, write_end)
 
-    def release(self) -> None:
-        """The session is over: the guard exits without stopping anything."""
+    def watch(self, root: int) -> None:
+        """Tell the guard which session to stop if the supervisor goes."""
+        self._send(f"{root}\n".encode())
+
+    def _send(self, data: bytes) -> None:
+        if self._write_end is None:
+            return
         try:
-            os.write(self._write_end, b"x")
+            os.write(self._write_end, data)
         except OSError:
             pass
-        finally:
+
+    def release(self, *, confirmed: bool) -> None:
+        """The session is over. Confirmed gone or exited, the guard exits; else it stops the session itself.
+
+        A confirmed release waits for the guard to exit, at most 10 seconds.
+        """
+        if confirmed:
+            self._send(b"x")
+        if self._write_end is not None:
             os.close(self._write_end)
+            self._write_end = None
+        if not confirmed:
+            return  # the guard is stopping the session in a session of its own; it isn't waited for
         try:
             self._process.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -559,13 +645,16 @@ class _Guard:
             self._process.wait()
 
 
-def guard_main(root: int) -> int:
-    """The guard's own process: wait for the supervisor's word, or for its end, and stop *root*'s session on the latter."""
+def guard_main() -> int:
+    """The guard's own process: read the runner's pid, then the supervisor's word or its end; stop the session on the latter."""
     for signum in (signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, signal.SIG_IGN)
+    line = sys.stdin.buffer.readline()
+    if not line.strip().isdigit():
+        return 0  # the supervisor went before the runner started, or never named it
     if sys.stdin.buffer.read(1):
         return 0
-    stop_session(root)
+    stop_session(int(line))
     return 0
 
 
@@ -591,7 +680,9 @@ def watching_launcher(
 
     SIGTERM or SIGHUP while it runs stops the runner, then gets the supervisor's own handling, by
     default its end, as before; if a handler of the supervisor's lets it go on, ``RunnerSignalled``
-    is raised. A guard process (``_Guard``) stops the runner if the supervisor dies any other way.
+    is raised. While a stop runs, and while the runner starts, SIGINT, SIGTERM and SIGHUP are held
+    (``held_signals``) and delivered after it. A guard process (``_Guard``) stops the runner if the
+    supervisor dies any other way, or if a stop can't confirm the session gone.
     """
     interval = interval_for(limit_seconds) if interval_seconds is None else interval_seconds
 
@@ -599,18 +690,27 @@ def watching_launcher(
         process: Optional[subprocess.Popen] = None
         guard: Optional[_Guard] = None
         stopped = False
+        # Whether the session is known to be over: it exited, or a stop saw nothing of it left.
+        over = False
         try:
-            process = subprocess.Popen(command, cwd=cwd, shell=True, env=env, start_new_session=True)
+            guard = _Guard.start()
+            # Held, so no signal lands between the runner's start and the guard's knowing it.
+            with held_signals():
+                process = subprocess.Popen(command, cwd=cwd, shell=True, env=env, start_new_session=True)
+                if guard is not None:
+                    guard.watch(process.pid)
             started = clock()
-            guard = _Guard.start(process.pid)
             watch = Watch(limit_seconds, resolution_seconds)
             tally = CpuTally()
             while True:
                 remaining = timeout_seconds - (clock() - started)
                 try:
-                    return process.wait(timeout=max(min(interval, remaining), 0.0))
+                    exit_code = process.wait(timeout=max(min(interval, remaining), 0.0))
                 except subprocess.TimeoutExpired:
                     pass
+                else:
+                    over = True
+                    return exit_code
                 now = clock()
                 if now - started >= timeout_seconds:
                     raise subprocess.TimeoutExpired(command, timeout_seconds)
@@ -619,17 +719,19 @@ def watching_launcher(
                 if watch.observe(sample, now):
                     waited = watch.waited
                     stopped = True
-                    _stop(process, list_processes, grace_seconds)
+                    with held_signals():
+                        over = _stop(process, list_processes, grace_seconds)
                     # Measured once the session is gone, so a restart's timeout is what is really left.
                     raise RunnerWaiting(waited, clock() - started)
         except BaseException:
             if process is not None and not stopped:
                 stopped = True
-                _stop(process, list_processes, grace_seconds)
+                with held_signals():
+                    over = _stop(process, list_processes, grace_seconds)
             raise
         finally:
             if guard is not None:
-                guard.release()
+                guard.release(confirmed=over or process is None)
 
     def launch(command: str, cwd: Path, env: Optional[Mapping[str, str]], timeout_seconds: float) -> int:
         try:
@@ -644,4 +746,4 @@ def watching_launcher(
 
 
 if __name__ == "__main__" and sys.argv[1:2] == [GUARD_FLAG]:
-    sys.exit(guard_main(int(sys.argv[2])))
+    sys.exit(guard_main())

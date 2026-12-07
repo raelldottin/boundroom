@@ -83,6 +83,14 @@ The run exits 0. The decision report's `decision` and `reason` say what happened
 
 `handoff_summary.py --handoff <file> --report <report>` prints a short summary that keeps the session's claims apart from the supervisor's evidence.
 
+### With `--quiet-wait-limit`
+
+With the flag, the runner runs in a session of its own, without a controlling terminal:
+
+- **Ctrl-Z suspends only the supervisor.** The runner keeps working, unwatched and without its timeout, until you resume the supervisor with `fg`. To stop a run, press Ctrl-C: the supervisor stops the runner first, and a second Ctrl-C waits for that stop to finish rather than cutting it short.
+- **What a session leaves running after it exits** isn't reached by a later Ctrl-C or a closing terminal, as it would be without the flag.
+- **A session that works hard can look busier than it was:** a finished child's CPU may be counted twice. That can delay a stop for waiting, never cause one.
+
 ## A slice that fails the same way again
 
 Before it claims a slice, `run_next.py` reads the slice's last two handoffs. `run_lanes.py` does the same for each slice it admits. When both reported `failed` with the same `validations_failed` and the same `files_touched`, and nothing has changed since the latest attempt was claimed, it stops with `stop: repeated failure`, exit 2, and starts no runner. A third run would most likely fail the same way and spend another session. The slice stays `queued`. A dry run stops the same way.

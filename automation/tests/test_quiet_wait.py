@@ -552,9 +552,10 @@ launch("echo $$ > " + sys.argv[2] + "; i=0; while [ $i -lt 120 ]; do sleep 1; i=
 """
 
 
-def guard_for(runner: int) -> bool:
+def guard_of(parent: int) -> bool:
+    """Whether a guard process started by *parent* is running."""
     rows = quiet_wait.read_processes() or []
-    return any("--guard" in proc.command and proc.command.endswith(f" {runner}") for proc in rows)
+    return any(quiet_wait.GUARD_FLAG in proc.command and proc.ppid == parent and not proc.zombie for proc in rows)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP, signal.SIGKILL], ids=["TERM", "HUP", "KILL"])
@@ -567,7 +568,7 @@ def test_a_signal_that_ends_the_supervisors_group_ends_the_runner(reaper, signum
     try:
         runner = pid_from(pids)
         if signum == signal.SIGKILL:  # nothing in the supervisor runs: its guard must see it go
-            assert wait_for(lambda: guard_for(runner)), "no guard watches the runner"
+            assert wait_for(lambda: guard_of(supervisor.pid)), "no guard watches the runner"
         os.killpg(supervisor.pid, signum)
 
         assert supervisor.wait(timeout=30) == -signum  # the supervisor ends as the signal ends it, as before
@@ -637,8 +638,8 @@ def test_a_session_that_exits_releases_its_guard(reaper):
 
     assert launch(f"echo $$ > {pids}; sleep 1", reaper, None, 30.0) == 0
 
-    runner = pid_from(pids)
-    assert wait_for(lambda: not guard_for(runner), 10), "the guard outlived the session"
+    pid_from(pids)
+    assert wait_for(lambda: not guard_of(os.getpid()), 10), "the guard outlived the session"
 
 
 def test_a_session_that_exits_keeps_what_it_left_running(reaper):
@@ -654,14 +655,230 @@ def test_a_session_that_exits_keeps_what_it_left_running(reaper):
 
 
 def test_a_zombie_left_in_the_session_doesnt_hold_the_stop():
-    # A zombie can't be signalled away; it only waits to be reaped. The stop is done without it.
-    gone = subprocess.Popen(["true"])
-    gone.wait()  # a pid nothing runs as now, so the stop's signals reach nothing
-    root = gone.pid
+    # A zombie can't be signalled away; it only waits to be reaped. The stop is done without it,
+    # and a group whose only member is a zombie isn't signalled at all.
+    sent: list[tuple[int, int]] = []
+    root = 4242
 
     started = time.monotonic()
-    quiet_wait.stop_session(
-        root, list_processes=lambda: [Proc(root, 1, 0.0, "(sh)", pgid=root, zombie=True)], grace_seconds=3.0, poll_seconds=0.05
+    done = quiet_wait.stop_session(
+        root,
+        list_processes=lambda: [Proc(root, 1, 0.0, "(sh)", pgid=root, zombie=True)],
+        grace_seconds=3.0,
+        poll_seconds=0.05,
+        signal_group=lambda group, signum: sent.append((group, signum)),
     )
 
     assert time.monotonic() - started < 2.0
+    assert done is True
+    assert sent == []
+
+
+def test_a_group_seen_empty_is_never_signalled_again():
+    # The tool's group T empties, then an unrelated process gets T's number as pid and group: it
+    # isn't the session's, so it gets nothing. The runner's group R never empties here.
+    R, T = 5000, 5001
+    listings = [
+        [Proc(R, 1, 0.0, "sh -c agent", pgid=R), Proc(T, R, 0.0, "sh -c tool", pgid=T)],
+        [Proc(R, 1, 0.0, "sh -c agent", pgid=R)],
+        [Proc(R, 1, 0.0, "sh -c agent", pgid=R), Proc(T, 1, 0.0, "stranger", pgid=T)],
+    ]
+    looks: list[int] = []
+
+    def listing() -> list[Proc]:
+        looks.append(1)
+        return listings[min(len(looks), len(listings)) - 1]
+
+    sent: list[tuple[int, int]] = []
+    done = quiet_wait.stop_session(
+        R,
+        list_processes=listing,
+        grace_seconds=0.3,
+        poll_seconds=0.05,
+        signal_group=lambda group, signum: sent.append((group, signum)),
+    )
+
+    assert done is False  # R never went
+    assert sent.count((T, signal.SIGTERM)) == 1
+    assert (T, signal.SIGKILL) not in sent
+    assert (R, signal.SIGTERM) in sent and (R, signal.SIGKILL) in sent
+
+
+def test_a_stop_without_any_listing_is_not_confirmed():
+    sent: list[tuple[int, int]] = []
+
+    done = quiet_wait.stop_session(
+        6000, list_processes=lambda: None, grace_seconds=0.2, poll_seconds=0.05, signal_group=lambda g, n: sent.append((g, n))
+    )
+
+    assert done is False
+    assert (6000, signal.SIGTERM) in sent and (6000, signal.SIGKILL) in sent
+
+
+@main_thread_only
+def test_signals_held_during_a_stop_arrive_once_it_is_done():
+    got: list[int] = []
+
+    def handler(signum, frame):
+        got.append(signum)
+
+    previous = {signum: signal.signal(signum, handler) for signum in quiet_wait.HELD_SIGNALS}
+    try:
+        with quiet_wait.held_signals():
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.1)
+            assert got == []
+        assert got == [signal.SIGTERM, signal.SIGINT]
+        assert all(signal.getsignal(signum) is handler for signum in quiet_wait.HELD_SIGNALS)
+    finally:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+
+
+@main_thread_only
+def test_an_ignored_signal_stays_ignored_while_held():
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with quiet_wait.held_signals():
+            os.kill(os.getpid(), signal.SIGHUP)
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
+def test_a_guard_given_up_on_stops_the_session(reaper):
+    # The supervisor couldn't confirm the session gone: it closes the pipe without its word, and
+    # the guard stops the session itself.
+    pids = reaper / "pid"
+    runner = subprocess.Popen(["sh", "-c", f"trap '' TERM; echo $$ > {pids}; {BOUNDED_SLEEP_LOOP}"], start_new_session=True)
+    try:
+        guard = quiet_wait._Guard.start()
+        assert guard is not None
+        guard.watch(runner.pid)
+        pid_from(pids)
+        guard.release(confirmed=False)
+
+        assert runner.wait(timeout=30) == -signal.SIGKILL
+    finally:
+        if runner.poll() is None:
+            os.killpg(runner.pid, signal.SIGKILL)
+            runner.wait()
+
+
+def test_a_guard_told_the_session_is_over_leaves_it(reaper):
+    runner = subprocess.Popen(["sh", "-c", f"sleep 3 # {reaper}"], start_new_session=True)
+    try:
+        guard = quiet_wait._Guard.start()
+        assert guard is not None
+        guard.watch(runner.pid)
+        guard.release(confirmed=True)
+
+        assert runner.wait(timeout=30) == 0
+    finally:
+        if runner.poll() is None:
+            os.killpg(runner.pid, signal.SIGKILL)
+            runner.wait()
+
+
+# A signal that arrives while a stop is under way must not cut it short: the runner below ignores
+# SIGTERM, so only the stop's SIGKILL rounds end it.
+STOPPING_SUPERVISOR = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from automation.supervisor import quiet_wait
+limit, marker, pids = float(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+stop = quiet_wait.stop_session
+def marked(*args, **kwargs):
+    marker.write_text("stopping")
+    return stop(*args, **kwargs)
+quiet_wait.stop_session = marked
+release = quiet_wait._Guard.release
+def recorded(self, *, confirmed):
+    Path(str(marker) + ".released").write_text(str(confirmed))
+    release(self, confirmed=confirmed)
+quiet_wait._Guard.release = recorded
+launch = quiet_wait.watching_launcher(limit, interval_seconds=0.25, grace_seconds=3.0)
+launch("trap '' TERM; sleep 120 & echo $! > " + pids + "; wait", Path.cwd(), None, 600.0)
+"""
+
+
+@pytest.mark.parametrize(
+    ("limit", "first", "second"),
+    [(1.0, None, signal.SIGTERM), (1000.0, signal.SIGINT, signal.SIGINT)],
+    ids=["TERM-during-a-stop-for-waiting", "Ctrl-C-twice"],
+)
+def test_a_signal_during_a_stop_doesnt_cut_it_short(reaper, limit, first, second):
+    pids, marker = reaper / "sleep-pid", reaper / "stopping"
+    supervisor = subprocess.Popen(
+        [sys.executable, "-c", STOPPING_SUPERVISOR, str(REPO_ROOT), str(limit), str(marker), str(pids)],
+        cwd=reaper,
+        start_new_session=True,
+    )
+    try:
+        sleeper = pid_from(pids)
+        if first is not None:
+            os.kill(supervisor.pid, first)
+        assert wait_for(marker.exists), "the stop never began"
+        time.sleep(0.5)  # well inside the stop's grace period
+        os.kill(supervisor.pid, second)
+
+        returncode = supervisor.wait(timeout=60)
+        assert returncode != 0
+        assert wait_gone(sleeper, 20), "a signal during the stop cut it short, and the runner outlived the supervisor"
+        # The supervisor's own stop finished and saw the session gone: the guard wasn't what saved it.
+        assert (reaper / "stopping.released").read_text() == "True"
+    finally:
+        if supervisor.poll() is None:
+            os.killpg(supervisor.pid, signal.SIGKILL)
+            supervisor.wait()
+
+
+@main_thread_only
+def test_a_stop_cut_into_by_a_signal_still_counts_as_confirmed(reaper, monkeypatch):
+    # The signal is delivered once the stop is done; the stop's result must survive that.
+    released: list[bool] = []
+    release = quiet_wait._Guard.release
+
+    def recorded(self, *, confirmed):
+        released.append(confirmed)
+        release(self, confirmed=confirmed)
+
+    stop = quiet_wait.stop_session
+
+    def signalled_stop(*args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return stop(*args, **kwargs)
+
+    monkeypatch.setattr(quiet_wait._Guard, "release", recorded)
+    monkeypatch.setattr(quiet_wait, "stop_session", signalled_stop)
+    got: list[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, frame: got.append(signum))
+    try:
+        launch = quiet_wait.watching_launcher(0.5, interval_seconds=0.1, grace_seconds=1.0)
+        with pytest.raises(quiet_wait.RunnerSignalled):
+            launch(f"trap '' TERM; echo {reaper} >/dev/null; {BOUNDED_SLEEP_LOOP}", reaper, None, 30.0)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert got == [signal.SIGTERM]
+    assert released == [True]
+
+
+def test_a_stop_that_cant_see_the_session_hands_it_to_the_guard(reaper, monkeypatch):
+    released: list[bool] = []
+    release = quiet_wait._Guard.release
+
+    def recorded(self, *, confirmed):
+        released.append(confirmed)
+        release(self, confirmed=confirmed)
+
+    monkeypatch.setattr(quiet_wait._Guard, "release", recorded)
+    launch = quiet_wait.watching_launcher(100.0, interval_seconds=0.1, list_processes=lambda: None, grace_seconds=0.5)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        launch(f"sleep 30 # {reaper}", reaper, None, 0.5)
+
+    assert released == [False]
