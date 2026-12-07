@@ -2371,6 +2371,10 @@ def _start(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, s
         # run_next refuses this before anything else, and so does run_lanes.
         print("stop: --single-slice runs one slice and refuses --autonomous-limit.", file=sys.stderr)
         return EX_USAGE
+    if args.quiet_wait_limit is not None:
+        # Lanes wait on their runners in threads of their own, which the quiet-wait watch doesn't cover yet.
+        print("stop: --quiet-wait-limit works with run_next only.", file=sys.stderr)
+        return EX_USAGE
     queue_path = repo_root / args.queue
     lane_root = lane_workspace.lane_root(repo_root, environ)
     if args.reconcile and args.recover:

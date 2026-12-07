@@ -13,6 +13,7 @@ Use this prompt when a slice builds behavior test-first. The discipline turns th
 - Work in vertical slices: one test to red, the minimal code to green, then the next test informed by what you just learned. Do not write all the tests first and then all the code — bulk tests verify imagined behavior and go insensitive to real change.
 - Per cycle: write one failing test (red), write only enough code to pass it (green), do not anticipate later tests.
 - Never refactor while red. Reach green first, then improve.
+- A cycle is not a checkpoint. Commit and run the full required validations at the few larger checkpoints `base.md` describes, not after every green.
 
 ## Refactor Once Green
 

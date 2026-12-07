@@ -32,6 +32,7 @@ from automation.supervisor import (
     kanban_writer,
     local_board,
     policy,
+    quiet_wait,
     repeat_failure,
     runner_profile,
     settings,
@@ -44,6 +45,8 @@ from automation.supervisor import (
 CLAIM_MARGIN_SECONDS = 30 * 60
 EX_USAGE = 64  # sysexits.h; the runner wrapper uses the same code for a bad runner value
 EX_CONFIG = 78  # sysexits.h: required telemetry that can't be enabled
+# A runner session that only waited for a quiet machine twice (--quiet-wait-limit, quiet_wait).
+WAITED_REASON = "runner_waited_for_quiet_machine"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,6 +66,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the next slice even when its last two attempts failed the same way and nothing has changed since "
         "(stop: repeated failure).",
+    )
+    parser.add_argument(
+        "--quiet-wait-limit",
+        type=float,
+        metavar="SECONDS",
+        help="Stop a runner session that has only waited for the machine to quiet down (sleeping or polling the "
+        "load, with almost no CPU) for this many seconds, and start it once more with a note not to wait; a second "
+        "such session fails the slice (runner_waited_for_quiet_machine). Off unless set. run_next only.",
     )
     parser.add_argument(
         "--dry-run",
@@ -319,6 +330,9 @@ def _run(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, str
     if args.single_slice and args.autonomous_limit is not None:
         # argparse keeps only the last of repeated flags, so any value at all is refused, 1 included.
         print("stop: --single-slice runs one slice and refuses --autonomous-limit.", file=sys.stderr)
+        return EX_USAGE
+    if args.quiet_wait_limit is not None and not args.quiet_wait_limit > 0:
+        print("stop: --quiet-wait-limit takes a number of seconds above 0.", file=sys.stderr)
         return EX_USAGE
     handoff_dir = repo_root / args.handoff_dir
     handoff_dir.mkdir(parents=True, exist_ok=True)
@@ -1050,9 +1064,15 @@ def supervise_in_order(run: Run, workspace: Workspace) -> int:
             for line in selection.lines:
                 print(line)
             return 0
-        stop = drive(slice_steps(run, workspace, selection.slice_record, queue_data), workspace.launch)
+        stop = drive(slice_steps(run, workspace, selection.slice_record, queue_data), launcher_for(run, workspace))
         if stop is not None:
             return stop
+
+
+def launcher_for(run: Run, workspace: Workspace) -> Launcher:
+    """The workspace's launcher, or with ``--quiet-wait-limit`` one that stops a runner that only waits (``quiet_wait``)."""
+    limit = getattr(run.args, "quiet_wait_limit", None)
+    return quiet_wait.watching_launcher(limit) if limit else workspace.launch
 
 
 def drive(steps: Generator[Launch, int, Result], launch: Launcher) -> Result:
@@ -1293,6 +1313,10 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                         run.tracer.fail(session, session_error(exit_code))
                 if tampered is not None:
                     run.tracer.fail(session, handoff_watch.TAMPERED)
+        except quiet_wait.RunnerWaitedAgain as error:
+            # The session's outcome stays "error": telemetry's outcomes are a fixed set (telemetry_metrics).
+            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported)
+            return record_failure(fail(f"{error} It had already been started once more, so the slice fails.", WAITED_REASON))
         except Exception as error:  # pragma: no cover - last-resort queue recovery
             if isinstance(error, subprocess.TimeoutExpired):
                 session_outcome = "timeout"
@@ -1553,13 +1577,32 @@ def agent_steps(
             runner_profile.require_push_guard_git(env or base)
             remotes = runner_profile.configured_remotes(repo_root, env or base)
             env = runner_profile.lane_environment(env or base, remotes)
+
+        def session(env: Optional[Mapping[str, str]]) -> Generator[Launch, int, int]:
+            """The runner's session, started once more if the launcher stopped it for only waiting (``quiet_wait``)."""
+            try:
+                return (yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds)))
+            except quiet_wait.RunnerWaiting as waiting:
+                remaining = timeout_seconds - waiting.elapsed_seconds
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(formatted_command, timeout_seconds) from waiting
+                print(f"supervisor: {waiting} Starting it once more.", file=sys.stderr)
+                with prompt_path.open("a", encoding="utf-8") as handle:
+                    handle.write(f"\n{quiet_wait.RESTART_NOTE}\n")
+                if result_path is not None:
+                    result_path.write_text("", encoding="utf-8")
+            try:
+                return (yield from watched(Launch(formatted_command, repo_root, env, remaining)))
+            except quiet_wait.RunnerWaiting as again:
+                raise quiet_wait.RunnerWaitedAgain(str(again)) from again
+
         if profile is None:
-            return checked((yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds))))
+            return checked((yield from session(env)))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
             slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root, lane=lane
         ) as env:
-            return checked((yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds))))
+            return checked((yield from session(env)))
     finally:
         prompt_path.unlink(missing_ok=True)
         context_path.unlink(missing_ok=True)

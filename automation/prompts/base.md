@@ -44,6 +44,12 @@ These tracked fragments are not injected into every run; consult the one that ma
 - Never use vague proof language such as "verified" without naming the handoff `proof_level`.
 - If a required validation cannot be run honestly, stop and report that truthfully in the handoff.
 
+## Checkpoints
+
+- Work toward a few large checkpoints, not many small ones. A checkpoint is a coherent piece of the slice that works: its code, its tests, and the required validations it affects, passing.
+- Commit at those checkpoints, not after each edit. Run the slice's required validations in full at each checkpoint and before the handoff; between checkpoints, run only the tests nearest the change.
+- Don't wait for the machine to become less busy, and don't sleep or poll the load average until it does. If a validation is slow on a loaded machine, run it now, with less parallelism if its tool allows it. If it fails or times out because of the load, report that in the handoff. The supervisor may stop a session that only waits (`--quiet-wait-limit`).
+
 ## Proof Level Ladder
 
 Use exactly one of these `proof_level` values to name the highest proof reached:

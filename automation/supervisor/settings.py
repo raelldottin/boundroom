@@ -359,6 +359,15 @@ SETTINGS: tuple[Setting, ...] = (
         repository_rule="any",
     ),
     Setting(
+        "quiet_wait_limit",
+        "policy",
+        "advanced",
+        "Seconds a runner session may only wait for the machine to quiet down (sleeping or polling the load, with "
+        "almost no CPU) before run_next stops it and starts it once more; a second such session fails the slice "
+        "(runner_waited_for_quiet_machine). Off unless set. run_lanes takes the flag, as it parses run_next's, and refuses it.",
+        flags=_supervisor("--quiet-wait-limit"),
+    ),
+    Setting(
         "handoff_timeout_seconds",
         "policy",
         "advanced",

@@ -787,6 +787,19 @@
       "exitCode": 124
     },
     {
+      "id": "failure-reason/runner_waited_for_quiet_machine",
+      "prefLabel": "runner_waited_for_quiet_machine",
+      "definition": "With --quiet-wait-limit, the runner's session only waited for the machine to quiet down (sleeping or polling the load, with almost no CPU) for that long, was started once more, and only waited again.",
+      "broader": [
+        "failure-reason"
+      ],
+      "notation": "runner_waited_for_quiet_machine",
+      "queueStatus": [
+        "slice-status/failed"
+      ],
+      "exitCode": 2
+    },
+    {
       "id": "failure-reason/supervisor_error",
       "prefLabel": "supervisor_error",
       "definition": "The supervisor failed while running or judging the slice: the handoff timeout passed, the command could not start, or any other error before the verdict was recorded, such as one in the validation replay, in the judgement of the handoff, or in writing the verdict to the queue or board.",
