@@ -916,6 +916,27 @@ def git_value(repo: Path, *args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+LATEST = "latest"
+# The tags release.yml publishes, less prereleases: a consumer asking for the latest release wants
+# the newest stable one. No leading zeros, as semver and release.yml's own check require.
+RELEASE_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def latest_release(source_root: Path) -> str | None:
+    """The highest vMAJOR.MINOR.PATCH tag in the source checkout, compared as numbers. Local only:
+    it reads the tags already fetched, so it never touches the network."""
+    listed = git_value(source_root, "tag", "--list", "v*")
+    best: tuple[tuple[int, int, int], str] | None = None
+    for name in (listed or "").split():
+        match = RELEASE_TAG.fullmatch(name)
+        if match is None:
+            continue
+        major, minor, patch = (int(part) for part in match.groups())
+        if best is None or (major, minor, patch) > best[0]:
+            best = ((major, minor, patch), name)
+    return best[1] if best else None
+
+
 def tags_at(source_root: Path, sha: str) -> str:
     tags = git_value(source_root, "tag", "--points-at", sha)
     return f" (tag {', '.join(tags.split())})" if tags else ""
@@ -1041,17 +1062,41 @@ def pin_status(
 
     # Desired ref, resolved in the source checkout.
     desired_sha: str | None = None
+    named = ""
+    if desired == LATEST:
+        release = latest_release(source_root)
+        if release is None:
+            print("desired: latest (no vMAJOR.MINOR.PATCH tag in the source checkout; try git fetch --tags)")
+            attention.append("no release tag found")
+            desired = None
+        else:
+            named, desired = f"{LATEST} -> ", release
+    # With latest, a pin that already contains the release is ahead of it: no update is offered.
+    ahead = False
     if desired:
-        desired_sha = git_value(source_root, "rev-parse", "--verify", "--quiet", f"{desired}^{{commit}}")
+        # The tag latest chose is read as a tag, so a branch of the same name can't stand in for it.
+        ref = f"refs/tags/{desired}" if named else desired
+        desired_sha = git_value(source_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
         if not desired_sha:
-            print(f"desired: {desired} (not found in the source checkout; try git fetch --tags)")
+            print(f"desired: {named}{desired} (not found in the source checkout; try git fetch --tags)")
             attention.append("desired ref not found")
         else:
-            print(f"desired: {desired} -> {desired_sha}{tags_at(source_root, desired_sha)}")
+            print(f"desired: {named}{desired} -> {desired_sha}{tags_at(source_root, desired_sha)}")
+            if named:
+                # release.yml publishes only a tag on main, so one that isn't there is local or stray.
+                if not git_value(source_root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"):
+                    print(f"desired: can't verify {desired} is on origin/main: the source checkout has no origin/main; fetch it")
+                    attention.append("latest release tag not verified on origin/main")
+                elif read_only_git(source_root, "merge-base", "--is-ancestor", desired_sha, "refs/remotes/origin/main").returncode:
+                    print(f"desired: {desired} is not on origin/main; a published release always is")
+                    attention.append("latest release tag is not on origin/main")
             if not pin:
                 print("pin vs desired: no pin to compare")
             elif pin == desired_sha:
                 print("pin vs desired: same")
+            elif named and read_only_git(source_root, "merge-base", "--is-ancestor", desired_sha, pin).returncode == 0:
+                print("pin vs desired: the pin is ahead of the latest release (it contains it), so there is nothing to update")
+                ahead = True
             else:
                 print("pin vs desired: differs")
                 attention.append("desired differs from the pin")
@@ -1110,12 +1155,13 @@ def pin_status(
         print(f"  reproduce the check of the current pin {pin}:")
         for line in sync_commands(source_root, target, pin, remote, omit)[:2]:
             print(f"    {line}")
-    if desired_sha and desired_sha != pin:
+    update = bool(desired_sha) and desired_sha != pin and not ahead
+    if update:
         print(f"  update to {desired} ({desired_sha}):")
         for line in sync_commands(source_root, target, desired_sha, remote, omit):
             print(f"    {line}")
     previous = previous_pin(target, lock_name, pin) if lock_name else None
-    if previous and previous == desired_sha:
+    if update and previous and previous == desired_sha:
         print(f"  roll back to the previous pin {previous}: the update above is that rollback.")
     elif previous:
         print(f"  roll back to the previous pin {previous}{tags_at(source_root, previous)} (from the lock's Git history):")
@@ -1123,7 +1169,7 @@ def pin_status(
             print(f"    {line}")
     elif pin:
         print("  roll back: the lock's Git history holds no earlier pin.")
-    if pin and desired_sha and desired_sha != pin:
+    if pin and update:
         print(f"  to undo an update to {desired}, sync back to the current pin {pin} the same way.")
 
     if attention:
@@ -1278,7 +1324,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--desired",
         help="With --status: the tag or commit you want the consumer on, resolved in the source checkout "
-        "and compared with the lock's pin.",
+        "and compared with the lock's pin. 'latest' means the newest vMAJOR.MINOR.PATCH tag already "
+        "fetched, prereleases left out (so a ref named latest can't be chosen); fetch the source's tags "
+        "and origin/main first.",
     )
     parser.add_argument("--target", required=True, help="Destination consumer folder. There is no default.")
     parser.add_argument("--source", default=str(repo_root), help="Canonical source repository root. Defaults to this checkout.")

@@ -37,7 +37,7 @@ ENV_NAME = re.compile(r"\b(?:BOUNDROOM|REPO_AUTOMATION|OWLORY)_[A-Z0-9_]*[A-Z0-9
 APPLIED_IN_CODE = {"claude_profile": runner_profile.DEFAULT_PROFILE, "claude_profile_ceiling": settings.COMPUTED}
 # Flags in skill text that belong to other tools, not to Boundroom's entry points. The settings
 # view's own flags choose a view; they aren't settings.
-OTHER_TOOLS_FLAGS = {"--help", "--match-head-commit", "--all", "--json", "--explain"}
+OTHER_TOOLS_FLAGS = {"--help", "--match-head-commit", "--tags", "--all", "--json", "--explain"}
 
 
 def parser_options(parser: argparse.ArgumentParser) -> set[str]:
