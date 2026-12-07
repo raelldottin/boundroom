@@ -707,6 +707,10 @@ class Launch:
 # Set for run_agent.sh's Claude Code runner: the file it has Claude Code write its JSON result to, so the
 # supervisor can read the session's cost without the telemetry extra (settings.py, claude_runner_result_file).
 RUNNER_RESULT_ENV = "BOUNDROOM_CLAUDE_RUNNER_RESULT_FILE"
+# A result subtype as Claude Code names one (success, error_max_turns): anything else isn't recorded.
+RUNNER_SUBTYPE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# How much of Claude Code's own error text is printed. It is printed only, never put in a reason.
+RUNNER_ERRORS_PRINTED = 500
 
 
 @dataclass(frozen=True)
@@ -722,7 +726,8 @@ class RunnerResult:
     turns: Optional[int]
     printed: str
     subtype: Optional[str] = None
-    # One sentence saying so, when Claude Code ended the session with an ``error_*`` subtype.
+    # One sentence saying so, when Claude Code stopped with an ``error_*`` subtype. It holds
+    # the subtype and the turns only, so it is safe in a reason, a span and a board record.
     ended_with_error: Optional[str] = None
 
 
@@ -751,17 +756,23 @@ def read_runner_result(text: str) -> RunnerResult:
         printed += "\n"
     cost = _count(data.get("total_cost_usd"), float)
     turns = _count(data.get("num_turns"), int)
-    subtype = data.get("subtype") if isinstance(data.get("subtype"), str) else None
+    raw_subtype = data.get("subtype")
+    subtype = raw_subtype if isinstance(raw_subtype, str) and RUNNER_SUBTYPE.fullmatch(raw_subtype) else None
     ended: Optional[str] = None
     if subtype is not None and subtype.startswith("error_"):
-        # An error result, such as the one --max-turns ends a session with, has no text, only its errors.
-        errors = data.get("errors")
-        said = [error for error in errors if isinstance(error, str)] if isinstance(errors, list) else []
-        ended = f"Claude Code ended the session with {subtype}"
+        ended = f"Claude Code stopped with {subtype}"
         if turns is not None:
             ended += f" after {turns} turn{'' if turns == 1 else 's'}"
-        ended += (": " + "; ".join(said) if said else "") + "."
-        printed = printed or ended + "\n"
+        ended += "."
+        if not printed:
+            # An error result, such as the one --max-turns ends a session with, has no text, only its
+            # errors: free text that may name a path, so it is printed, on one line and clipped, and
+            # kept out of ``ended``.
+            errors = data.get("errors")
+            said = " ".join("; ".join(e for e in errors if isinstance(e, str)).split()) if isinstance(errors, list) else ""
+            if len(said) > RUNNER_ERRORS_PRINTED:
+                said = said[:RUNNER_ERRORS_PRINTED] + "\u2026"
+            printed = ended + (f" It said: {said}" if said else "") + "\n"
     return RunnerResult(None if cost is None else float(cost), None if turns is None else int(turns), printed, subtype, ended)
 
 

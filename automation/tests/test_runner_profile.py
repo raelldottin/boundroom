@@ -687,6 +687,10 @@ class RunAgentTests(TempCase):
         self.assertEqual(1, args.count("--max-turns"))
         self.assertEqual("/tmp/s.json", args[args.index("--settings") + 1])
 
+    def test_the_largest_turn_cap_is_accepted(self) -> None:
+        args = self.run_claude(BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS="100000")
+        self.assertEqual("100000", args[args.index("--max-turns") + 1])
+
     def test_a_turn_cap_reaches_claude_code_without_a_profile(self) -> None:
         for extra in ({}, {"BOUNDROOM_CLAUDE_PERMISSION_MODE": "bypassPermissions"}):
             with self.subTest(**extra):
@@ -696,7 +700,20 @@ class RunAgentTests(TempCase):
                 self.assertNotIn("--settings", args)
 
     def test_a_turn_cap_that_is_not_a_positive_integer_is_refused_before_claude_starts(self) -> None:
-        for bad in ("0", "00", "07", "-3", "1.5", "abc", " 4", "4 ", "4 --dangerously-skip-permissions"):
+        for bad in (
+            "0",
+            "00",
+            "07",
+            "-3",
+            "1.5",
+            "abc",
+            " 4",
+            "4 ",
+            "4 --dangerously-skip-permissions",
+            "100001",
+            "4000000000",
+            "18446744073709551617",
+        ):
             for extra in ({}, self.PROFILE):
                 with self.subTest(value=bad, profile=bool(extra)):
                     result = self.launch_claude(**extra, BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS=bad)

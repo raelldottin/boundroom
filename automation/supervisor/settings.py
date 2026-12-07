@@ -165,7 +165,7 @@ SETTINGS: tuple[Setting, ...] = (
         "claude_runner_max_turns",
         "runner",
         "advanced",
-        "A turn cap for a Claude Code session (--max-turns), with or without a profile; a positive integer. Unset, there's none: choosing a default is the owner's budget decision.",
+        "A turn cap for a Claude Code session (--max-turns), with or without a profile; a positive integer, at most 100000. Unset, there's none: choosing a default is the owner's budget decision.",
         env="BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS",
     ),
     Setting(

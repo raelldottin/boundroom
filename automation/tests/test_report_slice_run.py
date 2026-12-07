@@ -248,14 +248,15 @@ class TestClaudeCodesCost:
         assert (runner["exit_code"], runner["turns"], runner["cost_usd"]) == (1, 40, 1.75)
         assert runner["result_subtype"] == "error_max_turns"
         assert written["queue_status"] == "failed"
+        # Bounded data only in the reason: the subtype and the turns, never Claude Code's own error text.
         assert written["reason"] == (
-            f"Agent command exited with code 1 for slice {FIRST}. "
-            "Claude Code ended the session with error_max_turns after 40 turns: Reached maximum number of turns (40)."
+            f"Agent command exited with code 1 for slice {FIRST}. Claude Code stopped with error_max_turns after 40 turns."
         )
         assert statuses(path)[FIRST] == "failed"
-        # Where Claude Code's text would have been, what it said instead.
-        assert "Claude Code ended the session with error_max_turns after 40 turns: Reached maximum number of turns (40).\n" in (
-            capfd.readouterr().out
+        # Where Claude Code's text would have been, what it said instead, errors included.
+        assert (
+            "Claude Code stopped with error_max_turns after 40 turns. It said: Reached maximum number of turns (40)\n"
+            in capfd.readouterr().out
         )
 
     def test_output_that_is_not_a_json_result_is_printed_as_it_came_and_costs_nothing(self, queue, monkeypatch, capfd, tmp_path):
@@ -340,20 +341,37 @@ class TestReadingTheResult:
             (
                 {"subtype": "error_max_turns", "num_turns": 7, "errors": ["Reached maximum number of turns (7)"], "result": None},
                 "error_max_turns",
-                "Claude Code ended the session with error_max_turns after 7 turns: Reached maximum number of turns (7).\n",
+                "Claude Code stopped with error_max_turns after 7 turns. It said: Reached maximum number of turns (7)\n",
             ),
+            ({"subtype": "error_max_turns", "num_turns": 1, "result": None}, "error_max_turns",
+             "Claude Code stopped with error_max_turns after 1 turn.\n"),
             ({"subtype": "error_max_turns", "num_turns": "7", "errors": "not a list", "result": None}, "error_max_turns",
-             "Claude Code ended the session with error_max_turns.\n"),
+             "Claude Code stopped with error_max_turns.\n"),
             ({"subtype": "error_during_execution", "errors": ["a", 2, "b"], "result": None}, "error_during_execution",
-             "Claude Code ended the session with error_during_execution after 3 turns: a; b.\n"),
+             "Claude Code stopped with error_during_execution after 3 turns. It said: a; b\n"),
             ({"subtype": "error_max_turns", "result": "its own text"}, "error_max_turns", "its own text\n"),
+            # Not shaped like a subtype: it isn't recorded, so it can't carry text into a report.
+            ({"subtype": "error_x\n/Users/someone/secret", "result": None}, None, ""),
+            ({"subtype": "error_" + "x" * 80, "result": None}, None, ""),
         ],
-        ids=["success", "not-a-string", "max-turns", "malformed", "errors-not-strings", "text-wins"],
+        ids=["success", "not-a-string", "max-turns", "one-turn", "malformed", "errors-not-strings", "text-wins",
+             "subtype-with-a-path", "subtype-too-long"],
     )  # fmt: skip
     def test_the_subtype_is_recorded_and_an_error_without_text_is_described(self, fields, subtype, printed):
         result = run_next.read_runner_result(json.dumps(CLAUDE_RESULT | fields))
 
         assert (result.subtype, result.printed) == (subtype, printed)
+
+    def test_the_sentence_for_a_report_holds_no_error_text_and_the_printed_line_is_clipped(self):
+        said = "Request timed out.\n" + "/Users/someone/private/" + "y" * 5000
+        result = run_next.read_runner_result(
+            json.dumps(CLAUDE_RESULT | {"subtype": "error_during_execution", "num_turns": 2, "errors": [said], "result": None})
+        )
+
+        assert result.ended_with_error == "Claude Code stopped with error_during_execution after 2 turns."
+        assert result.printed.startswith(result.ended_with_error + " It said: Request timed out. /Users/someone/")
+        assert result.printed.endswith("\u2026\n") and result.printed.count("\n") == 1
+        assert len(result.printed) <= len(result.ended_with_error) + len(" It said: ") + run_next.RUNNER_ERRORS_PRINTED + 2
 
     @pytest.mark.parametrize("value", ["NaN", "Infinity", "1e999"])
     def test_a_cost_that_is_not_finite_is_none(self, value):

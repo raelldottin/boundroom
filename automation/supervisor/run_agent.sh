@@ -285,7 +285,8 @@ case "$agent_runner" in
     # A turn cap, when the operator sets one: a session looping on fix and test stops at it instead of
     # at the budget cap or the slice's timeout. Unset by default, because a default cap is the owner's
     # budget decision, made from the turns each report's slice_run.runner records. Refused before
-    # Claude Code starts unless it is a positive integer in plain digits, so nothing else rides in.
+    # Claude Code starts unless it is a positive integer in plain digits, so nothing else rides in,
+    # and at most 100000, so a typo shows rather than reading as no cap.
     max_turns_args=()
     claude_max_turns="${BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS:-}"
     if [[ -n "$claude_max_turns" ]]; then
@@ -295,6 +296,11 @@ case "$agent_runner" in
           exit 64
           ;;
       esac
+      # The length first, so the comparison never sees a number too big for the shell.
+      if [[ "${#claude_max_turns}" -gt 6 || "$claude_max_turns" -gt 100000 ]]; then
+        echo "BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS must be a positive integer, at most 100000: $claude_max_turns" >&2
+        exit 64
+      fi
       max_turns_args=(--max-turns "$claude_max_turns")
     fi
     # The supervisor's file for Claude Code's JSON result, from which it reads the session's cost and
