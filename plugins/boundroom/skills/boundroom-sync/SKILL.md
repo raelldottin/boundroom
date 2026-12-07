@@ -24,7 +24,7 @@ From the Boundroom checkout, at the tag or commit the user names, show where the
 Tools/boundroom-sync.sh --status --target <consumer-path> --desired <tag-or-full-sha> --expect-remote https://github.com/raelldottin/boundroom.git
 ```
 
-If the user asks for the latest release without naming it, run `git fetch --tags` in the Boundroom checkout and pass `--desired latest`: the report's `desired: latest -> <tag> -> <sha>` line names the release and its full SHA. Check out that tag and use that SHA as the pin from here on. If the report says the tag isn't on `origin/main`, stop and ask.
+If the user asks for the latest release without naming it, run `git fetch --tags` in the Boundroom checkout and pass `--desired latest`: the report's `desired: latest -> <tag> -> <sha>` line names the release and its full SHA. Check out that tag and use that SHA as the pin from here on. If the report says the tag isn't on `origin/main`, or that it can't verify it, stop and ask. If it says the pin is ahead of the latest release, the consumer needs no update: report that and stop, and never sync it back to the older tag unless the user names that tag.
 
 `--status` is read-only. It reports the consumer's lock and the commit it pins, whether that pin matches `--desired`, the drift between the consumer's synced files and the checkout, and whether the consumer's worktree is clean. It prints the commands to update and to roll back, and runs none of them. Show the user its report. If the consumer's worktree is dirty, stop and let the user deal with it.
 
