@@ -1359,7 +1359,7 @@ class BoundroomImportGuardTests(unittest.TestCase):
         """
         program = sync_program()
         inherited = {name: "/elsewhere" for name in self.repository_variables()}
-        kept = {"GIT_CONFIG_PARAMETERS": "'safe.directory'='*'", "GIT_CONFIG_COUNT": "0", "BOUNDROOM_PROBE": "kept"}
+        kept = {"GIT_CONFIG_PARAMETERS": "'safe.directory'='*'", "GIT_CONFIG_COUNT": "0", "SYNC_TEST_PROBE": "kept"}
         with (
             unittest.mock.patch.dict(os.environ, {**inherited, **kept}),
             unittest.mock.patch.object(program.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
