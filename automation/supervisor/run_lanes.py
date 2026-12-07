@@ -1270,6 +1270,8 @@ class Lane(_Runner, run_next.Workspace):
                 memory_config=run.memory_config,
                 memory_project=run.args.memory_project,
                 queue_data=self.controller.store.load(),
+                # The plan this session revises or proves is the run's own handoff, not a last attempt.
+                running_handoff=handoff_path,
             )
             prompt = run_next.render_prompt(run.repo_root, self.slice_record, bundle, handoff_path).rstrip()
             prompt += "\n\n" + brief(self._handoff_relative())

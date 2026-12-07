@@ -528,6 +528,28 @@ def test_a_revision_between_children_replaces_the_children_not_started(tmp_path,
     assert len(kept) == 1 and "lane_plan" in json.loads(kept[0].read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("spelled", ["relative", "absolute"])
+def test_a_revision_does_not_see_the_plan_it_revises_as_the_slices_last_attempt(tmp_path, state, monkeypatch, spelled):
+    # The plan is the running slice's own handoff: kept beside the handoffs as <name>.plan-1.json and, with an
+    # absolute --handoff-dir, written straight into it. Neither is a last attempt of the slice.
+    repo = delegating_repo(
+        tmp_path,
+        {
+            P: plan(child("lexer", "src/lexer/"), revise_after=["lexer"]),
+            f"{P}#revision": plan(child("grammar", "src/grammar/", depends_on=["lexer"])),
+        },
+    )
+    flags = [] if spelled == "relative" else ["--handoff-dir", str(repo.root / "automation/handoffs")]
+    outcome = run_lanes_over(repo, flags, monkeypatch)
+
+    assert outcome.exit_code == 0, outcome.stderr
+    assert repo.statuses() == {P: "done"}
+    revision_prompt = (repo.snapshots / f"{P}#revision.prompt").read_text(encoding="utf-8")
+    assert "## Lane plan revision" in revision_prompt
+    assert run_next.PREVIOUS_ATTEMPT_HEADING not in revision_prompt
+    assert '"previous_attempt"' not in revision_prompt
+
+
 def test_a_revision_without_a_plan_ends_the_children_and_the_parent_is_judged_on_those_run(tmp_path, state, monkeypatch):
     repo = delegating_repo(
         tmp_path,

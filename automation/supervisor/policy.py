@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -1260,6 +1261,28 @@ class HandoffIndex:
         latest = max(matches, key=lambda match: match[0], default=None)
         return latest[1] if latest else None
 
+    def latest_attempt(self, slice_id: str, *, until: str, excluding: Collection[str] = ()) -> Optional[dict[str, Any]]:
+        """The latest handoff the supervisor named for *slice_id*: the slice's own last attempt, or None.
+
+        Only a file named as ``make_handoff_filename(slice_id, token)`` names it, with a token no later
+        than *until* and a payload whose ``slice_id`` is *slice_id* too; the latest token wins. A runner
+        writes the payload, its ``slice_id`` and ``timestamp`` included, but the supervisor chose the
+        name, so a handoff written in another slice's name, an evidence copy (``<name>.plan-1.json``,
+        ``<name>.recovered.json``) or a far-future timestamp is never this slice's attempt. *excluding*
+        names files to pass over, such as the handoff of the run a bundle is being built for.
+        """
+        own_name = re.compile(HANDOFF_TOKEN_PATTERN + re.escape(make_handoff_filename(slice_id, "")))
+        named = [
+            (name, payload)
+            for name, payload in self._candidates.get(slice_id, [])
+            if own_name.fullmatch(name) and name[: len(until)] <= until and name not in excluding
+        ]
+        # Newest first; the first valid or legacy handoff is the attempt.
+        for _, payload in sorted(named, key=itemgetter(0), reverse=True):
+            if _is_legacy_handoff(payload) or validate_document(payload, Handoff).is_valid:
+                return payload
+        return None
+
 
 def latest_handoff_for_slice(handoff_dir: Path, slice_id: str) -> Optional[dict[str, Any]]:
     """The latest handoff for *slice_id* in *handoff_dir*. To look up several slices, build one
@@ -1291,6 +1314,11 @@ def _is_legacy_handoff(payload: Any) -> bool:
         "timestamp",
     }
     return required_legacy_keys.issubset(payload) and ("residual_risks" in payload or "risks" in payload)
+
+
+# The token run_next and run_lanes name a handoff with: UTC, to the second (``HANDOFF_TOKEN_FORMAT``).
+HANDOFF_TOKEN_FORMAT = "%Y%m%dT%H%M%SZ"
+HANDOFF_TOKEN_PATTERN = r"\d{8}T\d{6}Z"
 
 
 def make_handoff_filename(slice_id: str, timestamp_token: str) -> str:

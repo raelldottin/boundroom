@@ -1611,15 +1611,16 @@ def render_prompt(repo_root: Path, slice_record: dict, context_bundle: dict, han
     if not replacements["__PREVIOUS_ATTEMPT__"]:
         # Likewise for a slice never run before: the prompt it got before the placeholder existed.
         rendered_slice_prompt = rendered_slice_prompt.replace("__PREVIOUS_ATTEMPT__\n", "")
-    for token, value in replacements.items():
-        rendered_slice_prompt = rendered_slice_prompt.replace(token, value)
+    # One pass over the template, so a token inside a value (handoff text is runner-written) stays text.
+    known = re.compile("|".join(re.escape(token) for token in sorted(replacements, key=len, reverse=True)))
+    rendered_slice_prompt = known.sub(lambda match: replacements[match.group(0)], rendered_slice_prompt)
     sections = [base_prompt.strip(), rules, rendered_slice_prompt.strip()]
     return "\n\n".join(section for section in sections if section) + "\n"
 
 
 PREVIOUS_ATTEMPT_HEADING = (
-    "This slice was run before and is queued again. Its last attempt, below, says how that run ended; "
-    "work out why before you start, and don't repeat what failed:"
+    "This slice was run before and is queued again. Below is the latest handoff it left; a later run may "
+    "have ended without one. Work out why the slice didn't finish before you start, and don't repeat what failed:"
 )
 
 
