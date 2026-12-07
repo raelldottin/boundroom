@@ -18,7 +18,7 @@ telemetry = [
 [dependency-groups]
 dev = [
     "ruff==0.17.6",
-    "ty==0.0.112",
+    "ty==1.1.0",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
     # Runs the suite in parallel (Makefile, coverage.yml); owner-approved 2026-11-29.
