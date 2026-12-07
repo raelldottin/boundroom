@@ -12,7 +12,7 @@ dependencies = [
 # SPEC-006: imported only when telemetry is on. Not in the sync manifest's runtime dependencies,
 # so a consumer without it still imports.
 telemetry = [
-    "logfire==6.0.1",
+    "logfire==6.1.0",
 ]
 
 [dependency-groups]
@@ -27,7 +27,7 @@ dev = [
     "mkdocs-material==9.8.2",
     "pip-audit==2.10.1",
     # So CI exercises the telemetry exporter; the same pin as the telemetry extra.
-    "logfire==6.0.1",
+    "logfire==6.1.0",
     # Consumers type-check what a sync vendors with pyright; test_consumer_portability runs it
     # the same way. The wheel bundles pyright's JavaScript and the extra bundles Node, so a run
     # downloads nothing.
