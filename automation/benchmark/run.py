@@ -394,7 +394,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 stop_gate = build_stop_gate(args, agent_env)
             except ValueError as error:
                 parser.error(str(error))
-            # After every refusal, so a run that won't start doesn't warn first.
+            # After every usage refusal, so a run refused for its arguments doesn't warn first.
             warning = plateau_warning(args)
             if warning:
                 print(warning, file=sys.stderr)

@@ -1114,6 +1114,9 @@ class PlateauRuleTests(unittest.TestCase):
             {("A", "i"): judge_module.CellMeasure(0.5, "d"), ("B", "i"): judge_module.CellMeasure(None, None)},
             judge_module.round_measures(record),
         )
+        # A boolean is an int in Python, and `true` is not a score: the cell reads as unscored.
+        boolean = {"cells": [{"lane": "A", "instance_id": "i", "status": "tests_passed", "pass_fraction": True}]}
+        self.assertEqual({("A", "i"): judge_module.CellMeasure(None, None)}, judge_module.round_measures(boolean))
         for unreadable in (None, [], {"cells": "x"}, {"cells": [1]}):
             with self.subTest(record=unreadable):
                 self.assertEqual({}, judge_module.round_measures(unreadable))
@@ -1274,6 +1277,16 @@ class StopGatePlateauTests(unittest.TestCase):
                 ],
             )
         self.assertEqual("skipped", records[-1]["cells"][1]["status"])
+        self.assertEqual(("stop", "no_improvement"), (records[-1]["decision"], records[-1]["reason"]))
+
+    def test_rounds_whose_eval_ran_no_tests_count_as_a_measured_zero(self) -> None:
+        # A build that never produced an executable: no test_results, so 0.0 and no failing test.
+        no_tests = {"error_code": "copy_executable_failed", "test_results": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            records = self._run_rounds(
+                Path(tmp), [{"A": no_tests}, {"A": {"error_code": "copy_executable_failed"}}, {"A": no_tests}]
+            )
+        self.assertEqual([0.0, 0.0, 0.0], [record["cells"][0]["pass_fraction"] for record in records])
         self.assertEqual(("stop", "no_improvement"), (records[-1]["decision"], records[-1]["reason"]))
 
     def test_plateau_settings_out_of_range_are_refused(self) -> None:

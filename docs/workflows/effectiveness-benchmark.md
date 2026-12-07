@@ -790,15 +790,16 @@ sessions each. Start with a few instances before spending money on the full matr
 
 `--judge` makes `--repeats` a ceiling instead of a count. After each round of repeats, the
 stop gate checks every cell of that round, and stops the whole experiment once all of them
-pass, or, by default, once repeating has stopped improving them (the
-[plateau](#stopping-when-repeating-stops-helping-plateau), `--plateau-rounds 0` turns it
-off). A cell passes when:
+pass. By default it also stops on a [plateau](#stopping-when-repeating-stops-helping-plateau):
+when a cell is still below the test threshold and either no cell's best test score has risen
+by `--plateau-epsilon` in the last rounds, or every cell has failed the same tests round
+after round. `--plateau-rounds 0` turns the plateau off. A cell passes when both of these
+hold:
 
-1. **ProgramBench's tests** must reach `--judge-pass-fraction` (default 0.95, the
+1. **ProgramBench's tests** reach `--judge-pass-fraction` (default 0.95, the
    near-resolved threshold). They are the objective score, so the gate needs `--eval`.
-2. **An LLM judge** then reads the submitted source and scores it from 0 to 10, with
-   `good_enough` true or false. The cell passes at `--judge-min-score` (default 7) and
-   above.
+2. **An LLM judge**, which reads the submitted source only after the tests pass, scores it
+   at `--judge-min-score` (default 7) or above, out of 10, with `good_enough` true.
 
 ```shell
 # At most 5 rounds, at least 2, stopping at the first round where every lane is good enough:
@@ -869,6 +870,11 @@ another that meets only condition 2 don't stop it.
 2. **The same failures.** The cell failed exactly the same set of tests in each of the last
    `k + 1` rounds, and those rounds all have the same cells. Its score can still move, for
    example when ProgramBench runs more executions of tests that already pass.
+
+An eval with no `test_results`, such as one that carries only an `error_code` like
+`copy_executable_failed` because no executable was built, is a measured score of 0.0 with no
+failing tests. So rounds that keep ending that way meet both conditions, and the run stops
+with `no_improvement`.
 
 Neither applies before round `max(--min-repeats, k + 1)`, the first round with `k` rounds
 before it to compare against. A cell that has no score in a round of the window (a provider
