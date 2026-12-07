@@ -40,7 +40,7 @@ Each fresh run starts from a tracked three-part prompt package:
 
 - `automation/prompts/base.md`: the generic harness contract, validation bar, stop conditions, and anti-wandering guardrails
 - `automation/runner-rules.md` (optional, owned by the repository, never synced): the repository's own layering and ownership rules, added to every runner prompt
-- `automation/prompts/slice.md`: the current slice brief with injected queue metadata, allowed paths, diff budget, adjacent queued slices, previous handoff summary, and handoff starter shape
+- `automation/prompts/slice.md`: the current slice brief with injected queue metadata, allowed paths, diff budget, adjacent queued slices, the slice's own last attempt when it has one, previous handoff summary, and handoff starter shape
 - `automation/prompts/review.md`: the manual review prompt for inspecting why autonomous chaining stopped and what cleanup or approval is needed next
 
 The agent does not inherit previous conversational state. The prompt package and compact context bundle are the only intended carry-forward inputs for each slice run.
@@ -156,6 +156,7 @@ The supervisor treats `done`, `blocked`, and `failed` differently:
 - compact queue metadata for dependencies and adjacent queued slices
 - a policy sentence that explains the supervisor model
 - a previous handoff summary when a dependency or nearby predecessor already left one
+- the latest handoff the slice itself left, in a section of its own, when it has one: a slice queued again after a run that failed, blocked, was rejected or didn't land sees that handoff, failed validations included. A file counts when its name is the one the supervisor gives the slice's handoffs, or lane recovery's `.recovered.json` copy of it, and its payload names the slice. The latest file-name token wins, never a runner-written timestamp. The lookup can't tell who wrote a file, so a file another runner writes under this slice's name and id is shown
 - the execution constraints the run must respect: allowed paths, file budget, ownership
   boundaries, the exact validations to run, and the proof and handoff it must produce
 - a handoff starter shape seeded with the current slice ID and required validations

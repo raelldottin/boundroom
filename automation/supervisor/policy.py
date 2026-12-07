@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -1260,6 +1261,36 @@ class HandoffIndex:
         latest = max(matches, key=lambda match: match[0], default=None)
         return latest[1] if latest else None
 
+    def latest_attempt(
+        self, slice_id: str, *, until: str, excluding: Collection[str] = ()
+    ) -> Optional[tuple[str, dict[str, Any]]]:
+        """The slice's own latest handoff and the token its file is named by, or None.
+
+        A file counts when its name is ``make_handoff_filename(slice_id, token)``, or that name's
+        ``.recovered.json`` copy, which lane recovery writes; its token is no later than *until* (UTC,
+        ``HANDOFF_TOKEN_FORMAT``); and its payload's ``slice_id`` is *slice_id*. The latest token wins,
+        and of one token the name itself wins over its recovered copy. The token is the supervisor's,
+        the payload's ``timestamp`` the runner's, so a far-future timestamp, a payload naming this
+        slice at another slice's path, a ``.plan-N`` copy or a malformed name never counts. The index
+        can't tell who wrote a file, though: a runner that writes a file under this slice's name and
+        with its ``slice_id`` is counted. *excluding* names files to pass over, such as the handoff of
+        the run a bundle is being built for.
+        """
+        own_name = re.compile(
+            f"(?P<token>{HANDOFF_TOKEN_PATTERN}){re.escape(make_handoff_filename(slice_id, '')[: -len('.json')])}"
+            r"(?P<recovered>\.recovered)?\.json"
+        )
+        named: list[tuple[tuple[str, bool], dict[str, Any]]] = []
+        for name, payload in self._candidates.get(slice_id, []):
+            match = own_name.fullmatch(name)
+            if match and match["token"] <= until and name not in excluding:
+                named.append(((match["token"], match["recovered"] is None), payload))
+        # Newest first; the first valid or legacy handoff is the attempt.
+        for (token, _), payload in sorted(named, key=itemgetter(0), reverse=True):
+            if _is_legacy_handoff(payload) or validate_document(payload, Handoff).is_valid:
+                return token, payload
+        return None
+
 
 def latest_handoff_for_slice(handoff_dir: Path, slice_id: str) -> Optional[dict[str, Any]]:
     """The latest handoff for *slice_id* in *handoff_dir*. To look up several slices, build one
@@ -1291,6 +1322,11 @@ def _is_legacy_handoff(payload: Any) -> bool:
         "timestamp",
     }
     return required_legacy_keys.issubset(payload) and ("residual_risks" in payload or "risks" in payload)
+
+
+# The token run_next and run_lanes name a handoff with: UTC, to the second (``HANDOFF_TOKEN_FORMAT``).
+HANDOFF_TOKEN_FORMAT = "%Y%m%dT%H%M%SZ"
+HANDOFF_TOKEN_PATTERN = r"[0-9]{8}T[0-9]{6}Z"
 
 
 def make_handoff_filename(slice_id: str, timestamp_token: str) -> str:

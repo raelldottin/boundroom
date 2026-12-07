@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from automation.context import build_context
 from automation.supervisor import lane_plan, lane_recovery, lane_workspace, operator_status, policy
 from automation.supervisor.run_lanes import child_handoff_dir
 from automation.tests.run_lanes_fixtures import (
@@ -535,6 +536,51 @@ def test_a_recovery_killed_after_closing_the_records_is_finished_by_the_next(tmp
     assert sorted(finished["removed_worktrees"]) == sorted(str(path) for path in lanes)
     assert git(repo.root, "branch", "--list", "boundroom/lane/*") == ""
     assert git(repo.root, "show", "refs/boundroom/checkpoints/run-killed/a-slice:docs/a/draft.md") == "uncommitted draft"
+
+
+@pytest.mark.parametrize("spelled", ["relative", "absolute"])
+def test_a_recovered_slices_next_bundle_shows_the_handoff_its_killed_run_left(tmp_path, state, monkeypatch, spelled):
+    # With a relative --handoff-dir the killed run's handoff is in the lane's worktree, and recovery keeps it beside
+    # the handoffs as <name>.recovered.json; with an absolute one the runner wrote it straight into the handoff
+    # directory. Either way the slice, queued again, sees it as its last attempt.
+    repo = lanes_repo(tmp_path)
+    made = left_by_a_killed_run(repo, (A, ""))
+    handoff_dir = repo.root / "automation/handoffs"
+    written = (made[A].worktree if spelled == "relative" else repo.root) / "automation/handoffs"
+    written.mkdir(parents=True, exist_ok=True)
+    name = policy.make_handoff_filename(A, "20261129T000000Z")
+    handoff = {
+        "slice_id": A,
+        "status": "blocked",
+        "summary": "Stopped: the fixture needs a key.",
+        "files_touched": [],
+        "validations_passed": [],
+        "validations_failed": ["make test"],
+        "recommended_next_slice": "",
+        "recommended_next_reason": "",
+        "timestamp": "2026-11-29T00:00:00Z",
+        "risks": [],
+    }
+    (written / name).write_text(json.dumps(handoff), encoding="utf-8")
+    flags = ["--recover"] + ([] if spelled == "relative" else ["--handoff-dir", str(handoff_dir)])
+
+    outcome = run_lanes_over(repo, flags, monkeypatch)
+
+    assert outcome.exit_code == 0, outcome.stderr
+    assert repo.statuses() == {A: "queued", B: "queued"}
+    kept = sorted(path.name for path in handoff_dir.glob("*.json"))
+    assert kept == [name.replace(".json", ".recovered.json") if spelled == "relative" else name]
+    bundle = build_context.build_context_bundle(
+        repo_root=repo.root,
+        queue_path=repo.queue,
+        handoff_dir=handoff_dir,
+        slice_id=A,
+        now=lambda: datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    assert bundle["previous_attempt"]["summary"] == "Stopped: the fixture needs a key."
+    assert bundle["previous_attempt_summary"].startswith(
+        "- The latest handoff this slice left, from the run started at `20261129T000000Z`, reported `blocked`.\n"
+    )
 
 
 def test_a_killed_delegating_slice_keeps_its_childs_work_at_the_childs_ref(tmp_path, state, monkeypatch):

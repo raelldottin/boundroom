@@ -26,6 +26,7 @@ Adjacent queued slices you may recommend by ID if they are the honest follow-up:
 
 __ADJACENT_SLICE_CANDIDATES__
 
+__PREVIOUS_ATTEMPT__
 Previous handoff summary:
 
 __PREVIOUS_HANDOFF_SUMMARY__

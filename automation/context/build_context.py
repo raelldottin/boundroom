@@ -4,7 +4,7 @@ import argparse
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -64,23 +64,37 @@ def build_context_bundle(
     *,
     now: Callable[[], datetime] = memory.utc_now,
     environ: Optional[Mapping[str, str]] = None,
+    running_handoff: Optional[Path] = None,
 ) -> dict[str, Any]:
     # ``now`` must return an aware UTC datetime: ``generated_at`` is its ISO form, unconverted.
+    # ``running_handoff`` is the handoff path of a run already under way that the bundle is for (a
+    # run_lanes revision or proof session): that run's own handoff is never its last attempt.
     # A caller that already holds the queue (a Kanban projection has no file) passes it in.
     if queue_data is None:
         queue_data = policy.load_queue(queue_path)
     slice_record = policy.find_slice(queue_data, slice_id)
     if slice_record is None:
         raise KeyError(f"Unknown slice_id: {slice_id}")
+    generated_at = now()
 
-    previous_handoff = find_previous_handoff(queue_data=queue_data, slice_record=slice_record, handoff_dir=handoff_dir)
+    # One read of the handoff directory serves both lookups.
+    handoffs = policy.HandoffIndex(handoff_dir)
+    previous_handoff = find_previous_handoff(
+        queue_data=queue_data, slice_record=slice_record, handoff_dir=handoff_dir, handoffs=handoffs
+    )
     compact_previous_handoff = compact_handoff(previous_handoff)
+    # The slice's own latest handoff, when it has been run before. Handoff tokens are UTC.
+    previous_attempt = handoffs.latest_attempt(
+        slice_record["slice_id"],
+        until=generated_at.astimezone(timezone.utc).strftime(policy.HANDOFF_TOKEN_FORMAT),
+        excluding=() if running_handoff is None else (running_handoff.name,),
+    )
 
     document_specs = resolve_document_specs(slice_record=slice_record, repo_root=repo_root)
     documents = load_documents(repo_root, document_specs, max_doc_chars=max_doc_chars)
 
     bundle: dict[str, Any] = {
-        "generated_at": now().isoformat(),
+        "generated_at": generated_at.isoformat(),
         "policy_sentence": POLICY_SENTENCE,
         "repo": {
             "root": str(repo_root),
@@ -92,6 +106,8 @@ def build_context_bundle(
         "validation_ownership": summarize_validation_ownership(slice_record),
         "previous_handoff": compact_previous_handoff,
         "previous_handoff_summary": render_previous_handoff_summary(compact_previous_handoff),
+        # A slice never run before gets no key at all, so its bundle is exactly what it was before.
+        **previous_attempt_section(previous_attempt),
         "execution_constraints": build_execution_constraints(slice_record),
         "handoff_template": build_handoff_template(slice_record),
         "documents": documents,
@@ -257,12 +273,50 @@ def render_previous_handoff_summary(handoff: Optional[dict[str, Any]]) -> str:
     if handoff is None:
         return "No previous handoff is available for this slice."
 
-    parts = [f"Previous slice `{handoff['slice_id']}` ended with `{handoff['status']}`.", handoff["summary"]]
+    return render_handoff_lines(f"Previous slice `{handoff['slice_id']}` ended with `{handoff['status']}`.", handoff)
+
+
+def previous_attempt_section(found: Optional[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """The bundle's section for the slice's own last attempt, from its (token, handoff): nothing for a slice never run before."""
+    if found is None:
+        return {}
+    token, handoff = found
+    attempt = compact_handoff(handoff)
+    assert attempt is not None
+    return {"previous_attempt": attempt, "previous_attempt_summary": render_previous_attempt_summary(attempt, token)}
+
+
+# What a done attempt means when its slice is run again: the supervisor didn't accept the run, its work didn't
+# land (lane recovery queues such a slice again), or a person queued it again, so the runner must not take the
+# work as present.
+DONE_ATTEMPT_NOTE = (
+    "That run reported `done`, but the slice is queued again: the supervisor didn't accept the run, its work "
+    "didn't land, or a person queued the slice again. Don't assume its changes are in your tree; check what is "
+    "there before you build on them."
+)
+
+
+def render_previous_attempt_summary(attempt: dict[str, Any], started: str) -> str:
+    """*attempt*, the compact handoff, from the run whose handoff the supervisor named with the token *started*.
+
+    The token, not the runner-written ``timestamp``, names the run. The handoff need not be from the slice's
+    last run: a later one may have left none.
+    """
+    headline = f"The latest handoff this slice left, from the run started at `{started}`, reported `{attempt['status']}`."
+    notes = [DONE_ATTEMPT_NOTE] if attempt["status"] == "done" else []
+    return render_handoff_lines(headline, attempt, notes)
+
+
+def render_handoff_lines(headline: str, handoff: dict[str, Any], notes: Sequence[str] = ()) -> str:
+    """*headline*, then *notes*, then each non-empty field of the compact *handoff*, one bullet each."""
+    parts = [headline, *notes, handoff["summary"]]
 
     if handoff["files_touched"]:
         parts.append("Files touched: " + ", ".join(f"`{path}`" for path in handoff["files_touched"]))
     if handoff["validations_passed"]:
         parts.append("Validations passed: " + ", ".join(f"`{command}`" for command in handoff["validations_passed"]))
+    if handoff["validations_failed"]:
+        parts.append("Validations failed: " + ", ".join(f"`{command}`" for command in handoff["validations_failed"]))
     if handoff["proof_level"]:
         parts.append(f"Proof level: `{handoff['proof_level']}`")
     if handoff["missing_proof_levels"]:
@@ -296,10 +350,18 @@ def render_contract_status_change(change: dict[str, Any]) -> str:
 
 
 def find_previous_handoff(
-    queue_data: dict[str, Any], slice_record: dict[str, Any], handoff_dir: Path
+    queue_data: dict[str, Any],
+    slice_record: dict[str, Any],
+    handoff_dir: Path,
+    handoffs: Optional[policy.HandoffIndex] = None,
 ) -> Optional[dict[str, Any]]:
+    """The latest handoff of the slice's dependencies, else of the nearest earlier slice; never the slice's own.
+
+    A caller that already built *handoffs* from *handoff_dir* passes it, so the directory is read once.
+    """
     # One read of the directory serves every slice tried below.
-    handoffs = policy.HandoffIndex(handoff_dir)
+    if handoffs is None:
+        handoffs = policy.HandoffIndex(handoff_dir)
     dependency_ids = list(reversed(slice_record["depends_on"]))
     for dependency_id in dependency_ids:
         handoff = handoffs.latest(dependency_id)
