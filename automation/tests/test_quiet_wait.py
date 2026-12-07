@@ -639,3 +639,29 @@ def test_a_session_that_exits_releases_its_guard(reaper):
 
     runner = pid_from(pids)
     assert wait_for(lambda: not guard_for(runner), 10), "the guard outlived the session"
+
+
+def test_a_session_that_exits_keeps_what_it_left_running(reaper):
+    # As before the flag: only a stop, a timeout or the supervisor's end stops what a session left.
+    launch = quiet_wait.watching_launcher(5.0, interval_seconds=0.1)
+    pids = reaper / "pid"
+
+    assert launch(f"sh -c 'echo $$ > {pids}; sleep 30' & exit 0", reaper, None, 30.0) == 0
+
+    left = pid_from(pids)
+    time.sleep(1.5)  # the released guard has had time to act, if it wrongly would
+    assert alive(left)
+
+
+def test_a_zombie_left_in_the_session_doesnt_hold_the_stop():
+    # A zombie can't be signalled away; it only waits to be reaped. The stop is done without it.
+    gone = subprocess.Popen(["true"])
+    gone.wait()  # a pid nothing runs as now, so the stop's signals reach nothing
+    root = gone.pid
+
+    started = time.monotonic()
+    quiet_wait.stop_session(
+        root, list_processes=lambda: [Proc(root, 1, 0.0, "(sh)", pgid=root, zombie=True)], grace_seconds=3.0, poll_seconds=0.05
+    )
+
+    assert time.monotonic() - started < 2.0
