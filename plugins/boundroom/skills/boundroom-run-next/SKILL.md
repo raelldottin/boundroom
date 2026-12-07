@@ -21,7 +21,7 @@ Run each check as its own command. Don't join them with `&&`, `;` or a pipe: a h
 python3 automation/supervisor/run_next.py --single-slice
 ```
 
-You may append these flags when the user asks for them: `--dry-run`, `--include-blocked`, `--queue <path>`, `--handoff-dir <path>`, `--board <dir> --kanban-overlay <file>` (also spelled `--kanban-board`), `--board-backend local` or `--board-backend hermes`, `--memory-config <file> --memory-project <name>`.
+You may append these flags when the user asks for them: `--dry-run`, `--include-blocked`, `--queue <path>`, `--handoff-dir <path>`, `--board <dir> --kanban-overlay <file>` (also spelled `--kanban-board`), `--board-backend local` or `--board-backend hermes`, `--memory-config <file> --memory-project <name>`, `--allow-repeat-failure` (only when the user asks to run a slice the supervisor refused with `stop: repeated failure`).
 
 Your plugin options, set in Claude Code's `/config`, come next. For each line below whose value isn't empty, add its flag with exactly that value. Leave out any line whose value is empty: the supervisor's own default then applies, and telemetry stays off.
 

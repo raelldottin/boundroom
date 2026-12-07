@@ -391,6 +391,7 @@ The supervisor stops immediately when any of these are true:
 
 - another slice is already `in_progress`
 - the repo is dirty outside the candidate slice's `allowed_paths`
+- the candidate slice's last two attempts reported `failed` with the same `validations_failed` and `files_touched`, and neither its contract nor the repository has changed since (`stop: repeated failure`; `--allow-repeat-failure` runs it anyway; see [troubleshooting](https://github.com/raelldottin/boundroom/blob/main/docs/reference/troubleshooting.md#a-slice-that-fails-the-same-way-again))
 - the agent command exits without writing the expected handoff
 - the handoff does not match schema
 - the handoff reports `blocked`

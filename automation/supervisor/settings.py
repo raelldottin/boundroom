@@ -324,6 +324,15 @@ SETTINGS: tuple[Setting, ...] = (
         flags=_supervisor("--single-slice"),
     ),
     Setting(
+        "allow_repeat_failure",
+        "policy",
+        "advanced",
+        "Run the next slice even when its last two attempts failed the same way and nothing has changed since; "
+        "without it, such a slice stops the run with stop: repeated failure.",
+        default=False,
+        flags=_supervisor("--allow-repeat-failure"),
+    ),
+    Setting(
         "autonomous_limit",
         "policy",
         "security",

@@ -19,6 +19,7 @@ These stop the run before it claims its next slice. That slice is unchanged, so 
 | --- | --- | --- | --- |
 | `stop: queue already has in_progress slice <id>` | 2 | Another run is working on that slice, or an earlier run was killed before it judged the slice. | See [a slice stuck in progress](#a-slice-stuck-in-progress). |
 | `stop: repo is dirty outside the next slice scope:` and a list of paths | 2 | Uncommitted changes outside the next slice's `allowed_paths`. | Commit, stash or remove the listed paths. If the slice needs them, change its `allowed_paths` in a reviewed change. |
+| `stop: repeated failure: slice <id>'s last two attempts ...` | 2 | The slice's last two handoffs both reported `failed` with the same `validations_failed` and `files_touched`, and nothing that could change the outcome has changed since the latest attempt was claimed. No runner started. | See [a slice that fails the same way again](#a-slice-that-fails-the-same-way-again). |
 | `stop: no agent command template configured.` | 2 | No `--agent-cmd` and no `policy.agent_command_template`. | Set one. The shipped command is `automation/supervisor/run_agent.sh`. |
 | `stop: queue file not found: <path>` | 2 | The repository has no queue yet. | Follow the `hint:` line: copy `automation/examples/example-slices.json` and edit it. |
 | `stop: not a Git repository: <path>` | 2 | The supervisor runs only in a Git working tree. | Follow the `hint:` line. |
@@ -77,6 +78,29 @@ The run exits 0. The decision report's `decision` and `reason` say what happened
 | `stop_for_review` | Review the slice, as the reason says: the autonomous limit was reached, or the handoff recommended something other than the next eligible slice. Then run again. |
 
 `handoff_summary.py --handoff <file> --report <report>` prints a short summary that keeps the session's claims apart from the supervisor's evidence.
+
+## A slice that fails the same way again
+
+Before it claims a slice, `run_next.py` reads the slice's last two handoffs. `run_lanes.py` does the same for each slice it admits. When both reported `failed` with the same `validations_failed` and the same `files_touched`, and nothing has changed since the latest attempt was claimed, it stops with `stop: repeated failure`, exit 2, and starts no runner. A third run would most likely fail the same way and spend another session. The slice stays `queued`. A dry run stops the same way.
+
+Any of these counts as a change, and the slice runs:
+
+- **its contract:** any field of its queue entry apart from `status` (for example `allowed_paths`, `required_validations`, `notes` or `max_files_changed`), or the queue's `policy`, compared with the queue file in the commit the latest attempt ran against. An edit counts whether or not it is committed;
+- **a commit:** any commit since that attempt was claimed that changes a path other than the queue file and the handoff directory. That includes a supervisor-owned file, such as a `Makefile` a validation runs;
+- **an uncommitted change** to a path other than those two.
+
+The check doesn't see the agent command, the runner profile or model, the environment, files Git ignores, installed tools, or a cause that has passed, such as a network outage. When the fix is one of those, pass `--allow-repeat-failure` to run the slice anyway.
+
+Under `run_lanes`, the refusal stops admission for the rest of the run, as any refusal before a claim does. Lanes already running finish, and the run exits 2. The `boundroom.lanes.admission` metric still counts the refused slice as `admitted`, as it counts the slices of the other refusals.
+
+What the check reads, and what it can't see:
+
+- An attempt is a handoff the supervisor named when it claimed the slice, `<claim time>-<slice>.json`, in the handoff directory. An attempt that left no handoff, such as a runner that crashed or timed out, isn't counted. Only a regular file is an attempt.
+- **Forged attempts.** Nothing stops a runner, a process it left behind or a person from writing in the handoff directory, which Git often ignores. Two well-named `failed` handoffs for a slice, claimed in the past, count as its attempts and can make the supervisor refuse it. A refusal like that is never permanent: any commit outside the queue file and the handoff directory, an edit to the slice's contract, or `--allow-repeat-failure` clears it. A forged claim time later than now is ignored. A separate change, the handoff watch, is to fail a runner session that writes other handoffs.
+- A claim time later than now, or one that isn't a real time, such as month 13, is unknown, and the slice runs. The supervisor names a handoff by its clock when it claims the slice, so such a name came from somewhere else, or the clock went back.
+- Only a handoff that reported `failed` counts. A `done` handoff the supervisor rejected (a failed replay, a path outside scope or a missing proof) doesn't, because the handoff doesn't record why it was rejected. Neither does `blocked`.
+- The commit an attempt ran against is where `HEAD` was at its claim time, read from Git's reflog for `HEAD`. If the reflog doesn't reach back that far, for example in a fresh clone, the slice runs. A reflog entry is dated with the committer date, so a fix committed with `GIT_COMMITTER_DATE` set to before the claim can look like the commit the attempt ran against, and the slice is still refused. Commit it without that setting, or pass `--allow-repeat-failure`.
+- When anything can't be read, the slice runs as it would without the check. That includes a queue file outside the repository or not committed, and a Kanban board, which is never checked.
 
 ## A slice stuck in progress
 

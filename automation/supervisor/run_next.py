@@ -31,6 +31,7 @@ from automation.supervisor import (
     kanban_writer,
     local_board,
     policy,
+    repeat_failure,
     runner_profile,
     settings,
     telemetry,
@@ -55,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--single-slice",
         action="store_true",
         help="Run at most one slice. Refuses --autonomous-limit in any form, so a caller can't raise it (SPEC-002).",
+    )
+    parser.add_argument(
+        "--allow-repeat-failure",
+        action="store_true",
+        help="Run the next slice even when its last two attempts failed the same way and nothing has changed since "
+        "(stop: repeated failure).",
     )
     parser.add_argument(
         "--dry-run",
@@ -1089,6 +1096,22 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     if refusal:
         print(refusal, file=sys.stderr)
         return 2
+    # A slice whose last two attempts failed alike, with nothing changed since, would spend a runner
+    # session to fail again. The evidence is the slice's handoffs and Git; a board has no queue file in
+    # the repository to read its contract from, so it isn't checked.
+    if not (run.args.allow_repeat_failure or run.args.kanban_board):
+        refusal = repeat_failure.check(
+            repo_root=run.repo_root,
+            handoff_dir=run.handoff_dir,
+            queue_path=run.repo_root / run.args.queue,
+            slice_record=next_slice,
+            queue_policy=queue_data["policy"],
+            dirty_paths=dirty_paths_before_run,
+            now=datetime.now(timezone.utc),
+        )
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
 
     timestamp_token = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     handoff_filename = policy.make_handoff_filename(next_slice["slice_id"], timestamp_token)
