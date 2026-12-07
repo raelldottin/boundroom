@@ -65,6 +65,7 @@ nav:
   - Information Hierarchy (proposed): architecture/information-hierarchy.md
   - Batch Execution (proposed): architecture/batch-execution.md
   - Super Team (proposed): architecture/super-team.md
+  - Consumer Auto-Update (proposed): architecture/consumer-auto-update.md
   - Agentic SDLC and GitOps Standard (draft): architecture/agentic-gitops-sdlc-standard.md
   - Product Roadmap: product-roadmap.md
   - CIS and SOC 2 Control Map: compliance/controls.md
