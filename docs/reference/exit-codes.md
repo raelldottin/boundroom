@@ -266,6 +266,14 @@ Runs the pinned Swarm Wiki compiler.
 
 A person runs these before creating a release tag, and `release.yml` runs them again.
 
+### `Tools/review_evidence.py`
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | Schemas printed or supplied evidence consistent. | Verify original records and live controls independently. |
+| 1 | Evidence contradicts policy. | Resolve every reported finding. |
+| 2 | Usage, input or schema error. | Check both inputs against `--schema`. |
+
 ### `Tools/check_plugin_version.py`
 
 | Code | Meaning | What to do |
