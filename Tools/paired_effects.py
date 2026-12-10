@@ -12,7 +12,14 @@ from collections import Counter
 from pathlib import Path
 
 BLOCK = "No verified persistent continuation across the three isolated phase launches. F is delegation."
-EXCLUSIONS = {"provider_unavailable", "provider_degraded", "invalid_treatment", "timeout", "missing_artifact"}
+EXCLUSIONS = {
+    "provider_unavailable",
+    "provider_degraded",
+    "invalid_treatment",
+    "timeout",
+    "missing_artifact",
+    "weekly_quota_exhausted",
+}
 METRICS = ("resolved", "near_resolved", "pass_fraction", "branch_macro", "seconds", "sessions", "tokens", "usd")
 
 
