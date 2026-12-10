@@ -305,6 +305,14 @@ Writes the sample metrics the example dashboard is checked against (`automation/
 
 These read files and print a report. They change nothing.
 
+### `Tools/paired_effects.py`
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | The offline B minus A report was produced. | Check uncertainty and exclusions. The persistent arm remains blocked. |
+| 1 | Usage or receipt error. | Check the paired protocol and input. |
+| 2 | Missing or excluded cells block comparison. | Inspect the reported counts. |
+
 ### `Tools/lane_admission_report.py`
 
 Replays a slice queue with the lane admission rule of [SPEC-014](../architecture/supervised-lanes.md) and prints how many lanes would run at once at each ceiling from 1 to 8.
