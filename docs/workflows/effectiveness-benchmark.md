@@ -1718,8 +1718,15 @@ order in round three. Record both planned and observed order. Refuse replacement
 or outcome-dependent exclusions. A missing or invalid cell blocks the contrast.
 
 The proposal has 36 cells at 3,300 agent seconds each, up to 33 aggregate agent hours
-before build and evaluation time. Before dispatch, an operator must verify the wheel
-and image pins, matched tool permissions and environment, per-arm rendered input hashes,
-and a way to enforce approved token and spend ceilings. Record the ceilings and obtain
-approval for this cohort, order, pins and limits. Spending authorization is currently zero.
+before build and evaluation time. The owner's cutoff for #172 is the subscription
+account's remaining allowance in the current weekly quota window. The campaign may
+use only included usage. Stop when the allowance is exhausted, including mid-cell.
+Record the interrupted cell as incomplete and stop the campaign. Do not switch accounts,
+use paid overages or automatically resume after the weekly reset.
+
+Before dispatch, verify that the selected provider route uses that subscription and
+enforces its weekly cutoff. The registered workflow calls the NVIDIA API. Coverage
+by the subscription is unverified. Keep dispatch blocked until the route is verified
+and the run is approved. Verify the wheel and image pins, matched tool permissions
+and environment, and per-arm rendered input hashes as part of preflight.
 The staged persistent-session contrast requires its own matched control and registration.
