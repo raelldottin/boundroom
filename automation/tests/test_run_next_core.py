@@ -227,6 +227,24 @@ def dry_run(include_blocked: bool, profile: Optional[dict] = None, data: Optiona
     )
 
 
+def test_dry_run_flags_manual_instructions_without_dropping_requirements():
+    item = record("s1")
+    commands = ["make test", " Proof: inspect screenshot"]
+    item["required_validations"] = commands.copy()
+    report = dry_run_report(
+        item,
+        handoff_path=HANDOFF_PATH,
+        context_bundle=BUNDLE,
+        telemetry_report={},
+        profile_record=None,
+        queue_data=queue(item),
+        include_blocked=False,
+    )
+    assert report["required_validations"] == commands
+    assert report["validation_warning"]["entries"] == commands[1:]
+    assert "manual_proof" in report["validation_warning"]["reason"]
+
+
 def test_a_dry_run_reports_the_slice_its_validations_and_its_context_in_order():
     report = dry_run(include_blocked=False)
 

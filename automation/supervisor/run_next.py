@@ -591,6 +591,13 @@ def dry_run_report(
         "context_documents": [doc["path"] for doc in context_bundle["documents"]],
         "telemetry": telemetry_report,
     }
+    proofs = [item for item in slice_record["required_validations"] if runner_profile.is_proof_instruction(item)]
+    if proofs:
+        report["validation_warning"] = {
+            "entries": proofs,
+            "reason": "These remain required but grant no Bash permission. Put runnable commands in required_validations "
+            "and name the evidence in manual_proof in a reviewed queue change.",
+        }
     if profile_record:
         report["runner_profile"] = profile_record
     if include_blocked:

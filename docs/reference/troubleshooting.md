@@ -45,6 +45,28 @@ These stop the run before it claims its next slice. That slice is unchanged, so 
 
 A run that stops with exit 78 naming a `REPO_AUTOMATION_*` or `OWLORY_*` variable found one of the old names, which were removed in v0.7.0. Set the `BOUNDROOM_*` name the message gives, or unset the old one; the [upgrade guide](../workflows/upgrading.md) lists every replacement. Beside its new name, an old one only warns, because it was already ignored.
 
+## A bounded runner cannot perform a validation
+
+Run `run_next.py --dry-run` and inspect `validation_warning`. A leading `proof:` marker
+ignores case and leading whitespace. It grants no Bash permission. The original requirement
+still counts when judging the handoff. Other prose cannot reliably be distinguished from a
+command name. Review every entry before admitting the slice.
+
+For example, replace `proof: inspect the rendered screen` in a reviewed queue change.
+List the actual test command under `required_validations`, describe the inspection in the
+acceptance criteria and name the required evidence under `manual_proof`. Supply the proof
+file under the configured proof root with the slice and observed commit. Check that the
+command can run within the selected filesystem and network permissions.
+
+## Large handoff directories
+
+A directory deny would also block the current handoff. Boundroom therefore keeps an
+individual edit denial for each previous file in an owned handoff directory. This costs
+one directory walk and linear settings space. The large-history runner profile test uses
+803 previous files named `S-0000.json` through `S-0802.json`. Their 803 rules alone
+occupy 32,923 bytes as a JSON array with Python's default `json.dumps` separators, before
+settings indentation. This measures size only. Keep the denials intact when tuning a consumer.
+
 ## During a slice
 
 These happen after the slice is claimed. The supervisor marks the slice `failed`, prints a failure report, and exits as shown. To try again, fix the cause, then set the slice back to `queued` in a reviewed change to the queue.
