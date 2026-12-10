@@ -307,6 +307,11 @@ def _owned_denies(owned: list[str], handoff: Optional[str], repo_root: Optional[
     return deny
 
 
+def is_proof_instruction(command: str) -> bool:
+    """Recognize the legacy proof marker without guessing whether arbitrary text is executable."""
+    return command.lstrip().lower().startswith("proof:")
+
+
 def slice_settings(
     slice_record: Mapping[str, Any],
     policy: Mapping[str, Any],
@@ -333,7 +338,7 @@ def slice_settings(
         # The handoff is the one file every slice must write, wherever its allowed paths are. In an
         # Edit rule Claude Code reads "/path" as relative to the settings file; "//path" is absolute.
         allow.append(f"Edit(/{handoff})" if outside else f"Edit({handoff})")
-    allow += [f"Bash({command})" for command in slice_record.get("required_validations", [])]
+    allow += [f"Bash({command})" for command in slice_record.get("required_validations", []) if not is_proof_instruction(command)]
     allow += ["Bash(git status)", "Bash(git diff:*)", "Bash(git rev-list:*)", "Bash(git commit:*)", "Bash(git push)"]
     allow += [f"Bash(git add {path})" for path in allowed]
     if handoff and not outside:

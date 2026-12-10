@@ -391,6 +391,32 @@ class SliceSettingsTests(TempCase):
             written = json.loads(Path(env[rp.RUNNER_SETTINGS_ENV]).read_text(encoding="utf-8"))
         self.assertIn(f"Edit({handoff})", written["permissions"]["allow"])
 
+    def test_proof_instructions_grant_no_shell_permission(self) -> None:
+        item = dict(SLICE, required_validations=["proof: inspect", "  PROOF: *", "make proof:check"])
+        settings = rp.slice_settings(item, POLICY, choose("bounded"))
+        notes = rp.runner_notes(settings)
+        self.assertIn("Bash(make proof:check)", notes)
+        self.assertNotIn("proof: inspect", notes)
+        self.assertNotIn("PROOF: *", notes)
+
+    def test_large_history_keeps_every_previous_handoff_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "automation/handoffs"
+            directory.mkdir(parents=True)
+            paths = [f"automation/handoffs/S-{i:04}.json" for i in range(803)]
+            for path in paths:
+                (root / path).touch()
+            settings = rp.slice_settings(
+                SLICE,
+                {"supervisor_owned_paths": ["automation/handoffs/"]},
+                choose("bounded"),
+                "automation/handoffs/current.json",
+                root,
+            )
+            rules = [r for r in settings["permissions"]["deny"] if r.startswith("Edit(automation/handoffs/")]
+            self.assertEqual(rules, [f"Edit({path})" for path in paths])
+
     def test_an_owned_handoff_directory_still_lets_the_runner_write_its_handoff(self) -> None:
         # v0.5.0: the example queue owns automation/handoffs/, and deny beats allow in Claude Code,
         # so a deny for that directory blocked every bounded runner's handoff.
