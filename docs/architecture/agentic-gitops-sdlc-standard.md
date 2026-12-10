@@ -56,6 +56,8 @@ The following are **implementation gaps to verify per repository**, not unsuppor
 
 ## Rollout stages and ownership
 
+Use the [v1 consumer policy template](../workflows/consumer-policy-adoption.md) when preparing the consumer's policy PR.
+
 R0 INVENTORY: List active owned repos, real branch and CI checks, AGENTS.md present/absent, environment, release owner, existing test proof and sensitive boundaries.
 
 R1 STANDARD: Version and review this policy through Boundroom PR; do not rewrite the existing supervisor/control plane, consumers' locks or branch policies.
