@@ -56,6 +56,8 @@ The following are **implementation gaps to verify per repository**, not unsuppor
 
 ## Rollout stages and ownership
 
+Use the [v1 consumer policy template](../workflows/consumer-policy-adoption.md) when preparing the consumer's policy PR.
+
 R0 INVENTORY: List active owned repos, real branch and CI checks, AGENTS.md present/absent, environment, release owner, existing test proof and sensitive boundaries.
 
 R1 STANDARD: Version and review this policy through Boundroom PR; do not rewrite the existing supervisor/control plane, consumers' locks or branch policies.
@@ -96,3 +98,32 @@ This is a selected product/infra inventory, not an assertion that every owned Gi
 No code execution/publishing by adopting this policy alone; no auto-merge, no branch-protection bypass, no secret provisioning, no forced production deployment, no real money or brokerage orders, no automatic App Store signing, no shared hosting assumption across product organizations, and no unapproved modifications to existing owner workflows.
 
 Adoption verdict per repository: POLICY_ONLY, CI_VERIFIED, RELEASE_VERIFIED, GITOPS_RECONCILED or BLOCKED. State only the level demonstrated by first-hand evidence.
+
+## Offline review evidence v1 (proposed, issue #170)
+
+From a trusted Boundroom checkout, run `python Tools/review_evidence.py --schema` to
+print both JSON schemas. Keep the policy outside the proposed change. A repository
+owner must independently verify its numeric repository ID, default branch, human
+code owner IDs, check names and producing App IDs, and digest of reviewed workflow
+files. Record the digest method and path list with that policy. Review changes to
+the workflow and its referenced actions and scripts independently before updating
+a trusted digest. Never run the proposed workflow with privileged credentials to
+find out whether it is safe.
+
+An independent reviewer collects current GitHub rules, effective permissions,
+review and last-push events, head SHA and exactly the required check results.
+Hash the original evidence bundle and retain it with the review packet. Verify
+that the reviewer is a human code owner for every affected path. A direct push
+has no qualifying pull request. Leave unknown facts absent so validation fails.
+
+Run `python Tools/review_evidence.py trusted-policy.json review-packet.json`.
+Exit 2 means invalid input, 1 means inconsistent evidence and 0 means the supplied
+fields agree. A fabricated packet can agree internally. This tool authenticates
+no evidence, changes no branch controls and grants no merge or deployment authority.
+Recheck GitHub at the exact head before any authorized merge.
+
+For the Dripnory pilot, confirm the current repository ID after the rename, then
+collect the policy, packet, independent negative tests and simulator proof. Record
+signing separation, artifact digest, protected promotion and a fix-forward rehearsal
+for an already distributed build. Keep adoption blocked until the owner reviews
+the pilot evidence. No consumer is marked onboarded by this check.
