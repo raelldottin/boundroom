@@ -1724,9 +1724,16 @@ use only included usage. Stop when the allowance is exhausted, including mid-cel
 Record the interrupted cell as incomplete and stop the campaign. Do not switch accounts,
 use paid overages or automatically resume after the weekly reset.
 
-Before dispatch, verify that the selected provider route uses that subscription and
-enforces its weekly cutoff. The registered workflow calls the NVIDIA API. Coverage
-by the subscription is unverified. Keep dispatch blocked until the route is verified
-and the run is approved. Verify the wheel and image pins, matched tool permissions
-and environment, and per-arm rendered input hashes as part of preflight.
+The owner identified the subscription as Codex with ChatGPT sign-in. The NVIDIA route
+above cannot use this allowance. For a subscription-backed comparison, propose a
+separate registration using the official Codex CLI in non-interactive mode for both
+arms. Pin the CLI version, model and reasoning settings and retain the cohort and order.
+Keep the Codex results separate from the Hermes/NVIDIA results.
+
+Before running, verify the Codex runner's cleanroom isolation, matched tool permissions,
+rendered inputs, wheel and image pins, and that subscription exhaustion stops further
+calls even if credits or another credential are available. Keep authentication outside
+the task workspace and receipts. A local ChatGPT sign-in does not authenticate a hosted
+runner. Execution requires a reviewed adapter, an approved execution environment and
+separate approval for the registered run.
 The staged persistent-session contrast requires its own matched control and registration.
