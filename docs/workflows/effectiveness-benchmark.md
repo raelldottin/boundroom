@@ -1680,3 +1680,46 @@ at least three repeats per arm and multiple instances. Otherwise report inconclu
 Small cohorts can yield misleadingly narrow intervals. Justify cohort size independently.
 Report near-resolve, fraction passed, branch weighting disagreements, resources and
 variance alongside the primary result. Never infer a session effect from this contrast.
+
+### Proposed A/B campaign registration (2026-12-10)
+
+Registration candidate for issue #172. The question is whether the bounded package changes
+resolve rate compared with the broad objective on the six tasks below. Use the v1 paired
+analysis above. Six task clusters make this an exploratory estimate with limited precision.
+The historical October 31 workflow run 41178316984 contributed an evaluator version only.
+Its lane C observation contributes no scores to this campaign.
+
+| Component | Candidate pin |
+| --- | --- |
+| Boundroom harness, prompts and workflow source | `fa02c19f516b5c12977d3975f757ea14add96266` |
+| Hermes runner | `b6a87db515e493faba25e4a09d9e15dac6ddab37` |
+| Evaluator and catalogue | `programbench-1.2.5-py3-none-any.whl`, SHA-256 `ed7e350eb01cf8796af093154f90f0c7d5a91405591c23f9e3ec500d20ea62c5` |
+| Provider and requested model | Existing NVIDIA endpoint, `z-ai/glm-5.3-flash`. Require the served identity to match. |
+
+To reproduce the cohort, enumerate filenames matching `programbench/data/tasks/<id>/task.yaml`
+in the verified wheel. Exclude IDs starting with `testorg__`. Sort the 200 remaining IDs
+by SHA-256 of the UTF-8 string `RA-EXP-002/172/<id>` and take the first six.
+The digest in each row identifies the Docker Hub Linux amd64 manifest for that task's
+`task_cleanroom_v6` image. Verify the resolved manifest before running each cell.
+
+| Ordered instance | Linux amd64 manifest digest |
+| --- | --- |
+| `trasta298__keifu.3331426` | `sha256:7c2c61d79f8e6fd8f5224f09598cde496d6af29a838cd7f41c7cf08c315a1b76` |
+| `wgunderwood__tex-fmt.3f1aef6` | `sha256:1e837243d1798c99b878cddc9b7b9730b238f4d6b4b43715dc2f3d3fe3503261` |
+| `hooklift__gowsdl.2a06cec` | `sha256:5abc70e8062d8418ac66aaaebdc806b56d957e235a331ad61e65061e409bd567` |
+| `universal-ctags__ctags.243595e` | `sha256:a301e5f64fc31570a7c51c4fd62bd781fad3c6cdaf523b72a490ab112eadd27d` |
+| `lz4__lz4.1519f46` | `sha256:54bc94e9a3edb6ccaa690cef06e50e1852ccb028b898896e2791481454d714fb` |
+| `dalance__amber.69a0f52` | `sha256:f01ed343ab5a916bb4286375d679fe789a6e82cb234a63da933594dd456fd6f8` |
+
+Run three rounds in cohort order. For the first round, hash the UTF-8 string
+`RA-EXP-002/order/172/<id>` with SHA-256. An even final byte means A then B,
+an odd byte means B then A. Reverse each pair in round two and restore its original
+order in round three. Record both planned and observed order. Refuse replacements
+or outcome-dependent exclusions. A missing or invalid cell blocks the contrast.
+
+The proposal has 36 cells at 3,300 agent seconds each, up to 33 aggregate agent hours
+before build and evaluation time. Before dispatch, an operator must verify the wheel
+and image pins, matched tool permissions and environment, per-arm rendered input hashes,
+and a way to enforce approved token and spend ceilings. Record the ceilings and obtain
+approval for this cohort, order, pins and limits. Spending authorization is currently zero.
+The staged persistent-session contrast requires its own matched control and registration.
