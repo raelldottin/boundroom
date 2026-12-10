@@ -1631,6 +1631,21 @@ and effective time allowances. At the original 3,300-second ceiling those allowa
 600, 600 and 1,500 seconds. Both arms forfeit the unused 600. Verify actual phase settings
 against the selected revision before registration.
 
+**Runner evidence at Boundroom `06f3868077270de2d49aeb1c52fdc3faf1bd961b`.**
+`automation/benchmark/strategies.py:run_phase` launches the runner once per phase.
+`automation/supervisor/run_agent.sh` creates a fresh `HERMES_HOME` on every invocation,
+including a fresh session store. The workflow pins Hermes to
+`b6a87db515e493faba25e4a09d9e15dac6ddab37`. Its CLI supports `--resume`, but
+the current launcher does not pass a prior session ID or retain access to its store.
+A continuation test must demonstrate the same conversation across all three phases
+while a second instance cannot read it, with the same container and source-access
+restrictions as C. Keep those checks isolated from the live supervisor.
+
+The workflow at this revision installs `programbench` without a version. A workflow
+SHA alone therefore cannot identify the evaluator or instance catalogue. Record the
+resolved package version and artifact digest and verify each selected cleanroom image
+digest before admitting any pair.
+
 Before requesting a dispatch, commit a registration with exact repository, ProgramBench,
 Hermes, evaluator and image digests, model/provider, permission and environment hashes,
 per-arm prompt and context hashes, ordered cohort, count, repeats, wall/token/cost caps
