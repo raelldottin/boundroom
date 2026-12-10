@@ -58,6 +58,7 @@ These happen after the slice is claimed. The supervisor marks the slice `failed`
 | `agent_exit_nonzero`, with `Claude Code stopped with error_max_turns` | the runner's | The session reached `BOUNDROOM_CLAUDE_RUNNER_MAX_TURNS` before it finished. `slice_run.runner.turns` says how many it took. | Split the slice, or raise or unset the cap. |
 | `agent_exit_nonzero`, any other code | the runner's | The runner itself failed. | Read the runner's output above the failure report. |
 | `agent_timeout` | 124 | The agent command timed itself out. | Split the slice, or give the command more time. |
+| `runner_waited_for_quiet_machine` | 2 | With `--quiet-wait-limit`, the session only waited for the machine to quiet down (a `sleep` or load-average poll with almost no CPU) for that many seconds. The supervisor stopped it, moved any handoff it wrote aside to `<name>.stopped`, started it once more with a note not to wait, and the second session waited too. The report's `slice_run.runner.stopped_sessions` shows each stopped session. Each session had its own budget and turn caps. | Run the slice when the machine is less loaded, give its validations a lower parallelism, or split it. If the runner was polling work the supervisor can't see, such as a Docker container or a remote CI job, run the slice without the flag. Without the flag nothing is stopped early. |
 | `supervisor_error`, with a timeout | 2 | The session ran past `policy.handoff_timeout_seconds`. | Split the slice, or raise the timeout in a reviewed change. |
 | `handoff_missing` | 2 | The session ended without writing its handoff, for example because it reached its budget or turn limit. | Read the runner's output. Check that the prompt names the handoff path. |
 | `handoff_invalid` | 2 | The handoff can't be read, for example because a directory is at its path, isn't valid JSON, or doesn't match the schema. | Check it against `automation/schemas/handoff.schema.json`. Later runs skip it when they look for the previous handoff. |
@@ -81,6 +82,14 @@ The run exits 0. The decision report's `decision` and `reason` say what happened
 | `stop_for_review` | Review the slice, as the reason says: the autonomous limit was reached, or the handoff recommended something other than the next eligible slice. Then run again. |
 
 `handoff_summary.py --handoff <file> --report <report>` prints a short summary that keeps the session's claims apart from the supervisor's evidence.
+
+### With `--quiet-wait-limit`
+
+With the flag, the runner runs in a session of its own, without a controlling terminal:
+
+- **Ctrl-Z suspends only the supervisor.** The runner keeps working, unwatched and without its timeout, until you resume the supervisor with `fg`. To stop a run, press Ctrl-C: the supervisor stops the runner first, and a second Ctrl-C waits for that stop to finish rather than cutting it short.
+- **What a session leaves running after it exits** isn't reached by a later Ctrl-C or a closing terminal, as it would be without the flag.
+- **A session that works hard can look busier than it was:** a finished child's CPU may be counted twice. That can delay a stop for waiting, never cause one.
 
 ## A slice that fails the same way again
 

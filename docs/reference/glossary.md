@@ -173,6 +173,7 @@ Why a claimed slice failed under the supervisor: the failure report's reason cod
 | --- | --- | --- | --- |
 | `agent_exit_nonzero` | The agent command exited with a code other than 0 or 124. | `failed` | the agent's own |
 | `agent_timeout` | The agent command exited 124. | `failed` | 124 |
+| `runner_waited_for_quiet_machine` | With --quiet-wait-limit, the runner's session only waited for the machine to quiet down (sleeping or polling the load, with almost no CPU) for that long, was started once more, and only waited again. | `failed` | 2 |
 | `supervisor_error` | The supervisor failed while running or judging the slice: the handoff timeout passed, the command could not start, or any other error before the verdict was recorded, such as one in the validation replay, in the judgement of the handoff, or in writing the verdict to the queue or board. | `failed` | 2 |
 | `handoff_missing` | The agent exited 0 but wrote no handoff at the expected path. | `failed` | 2 |
 | `handoff_invalid` | The handoff can't be read, isn't valid JSON, or doesn't match the handoff schema. | `failed` | 2 |

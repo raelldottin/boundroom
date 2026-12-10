@@ -359,6 +359,19 @@ SETTINGS: tuple[Setting, ...] = (
         repository_rule="any",
     ),
     Setting(
+        "quiet_wait_limit",
+        "policy",
+        # A restart runs a second session unattended, with its own budget and turn caps (SPEC-008 question 3).
+        "security",
+        "Seconds a runner session may only wait for the machine to quiet down (sleeping or polling the load, with "
+        "almost no CPU) before run_next stops it and starts it once more; a second such session fails the slice "
+        "(runner_waited_for_quiet_machine). The restarted session gets its own budget cap and turn cap, and only "
+        "the timeout is shared, so a slice can spend about twice either cap. Work outside the runner's session, such "
+        "as a Docker container or a remote job polled with sleep, looks like waiting. Off unless set. run_lanes "
+        "takes the flag, as it parses run_next's, and refuses it.",
+        flags=_supervisor("--quiet-wait-limit"),
+    ),
+    Setting(
         "handoff_timeout_seconds",
         "policy",
         "advanced",

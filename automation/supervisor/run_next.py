@@ -32,6 +32,7 @@ from automation.supervisor import (
     kanban_writer,
     local_board,
     policy,
+    quiet_wait,
     repeat_failure,
     runner_profile,
     settings,
@@ -44,6 +45,8 @@ from automation.supervisor import (
 CLAIM_MARGIN_SECONDS = 30 * 60
 EX_USAGE = 64  # sysexits.h; the runner wrapper uses the same code for a bad runner value
 EX_CONFIG = 78  # sysexits.h: required telemetry that can't be enabled
+# A runner session that only waited for a quiet machine twice (--quiet-wait-limit, quiet_wait).
+WAITED_REASON = "runner_waited_for_quiet_machine"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,6 +66,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the next slice even when its last two attempts failed the same way and nothing has changed since "
         "(stop: repeated failure).",
+    )
+    parser.add_argument(
+        "--quiet-wait-limit",
+        type=float,
+        metavar="SECONDS",
+        help="Stop a runner session that has only waited for the machine to quiet down (sleeping or polling the "
+        "load, with almost no CPU) for this many seconds, and start it once more with a note not to wait; a second "
+        "such session fails the slice (runner_waited_for_quiet_machine). Off unless set. run_next only.",
     )
     parser.add_argument(
         "--dry-run",
@@ -319,6 +330,9 @@ def _run(args: argparse.Namespace, *, repo_root: Path, environ: Mapping[str, str
     if args.single_slice and args.autonomous_limit is not None:
         # argparse keeps only the last of repeated flags, so any value at all is refused, 1 included.
         print("stop: --single-slice runs one slice and refuses --autonomous-limit.", file=sys.stderr)
+        return EX_USAGE
+    if args.quiet_wait_limit is not None and not args.quiet_wait_limit > 0:
+        print("stop: --quiet-wait-limit takes a number of seconds above 0.", file=sys.stderr)
         return EX_USAGE
     handoff_dir = repo_root / args.handoff_dir
     handoff_dir.mkdir(parents=True, exist_ok=True)
@@ -1050,9 +1064,23 @@ def supervise_in_order(run: Run, workspace: Workspace) -> int:
             for line in selection.lines:
                 print(line)
             return 0
-        stop = drive(slice_steps(run, workspace, selection.slice_record, queue_data), workspace.launch)
+        launch = launcher_for(getattr(run.args, "quiet_wait_limit", None), workspace)
+        stop = drive(slice_steps(run, workspace, selection.slice_record, queue_data), launch)
         if stop is not None:
             return stop
+
+
+def launcher_for(quiet_wait_limit: Optional[float], workspace: Workspace) -> Launcher:
+    """The workspace's launcher, or with ``--quiet-wait-limit`` one that stops a runner that only waits (``quiet_wait``).
+
+    The watching launcher replaces ``launch_in_place`` only. A workspace that runs its agent its own
+    way (a subclass's ``launch``) is refused with the limit rather than quietly run another way.
+    """
+    if not quiet_wait_limit:
+        return workspace.launch
+    if workspace.launch is not launch_in_place:
+        raise ValueError(f"--quiet-wait-limit can't watch {type(workspace).__name__}'s own launcher.")
+    return quiet_wait.watching_launcher(quiet_wait_limit)
 
 
 def drive(steps: Generator[Launch, int, Result], launch: Launcher) -> Result:
@@ -1195,6 +1223,8 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
     fail_started = False
     # What the runner reported about its session, once it has run (read_runner_result).
     reported: list[RunnerResult] = []
+    # Each session --quiet-wait-limit stopped for only waiting (agent_steps' on_stopped).
+    stopped_sessions: list[dict] = []
 
     def record_failure(failure: Failure) -> int:
         """Fail the slice in the run.store, and report it. Returns the run's exit code."""
@@ -1278,6 +1308,7 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                         environ=run.environ,
                         lane=workspace.in_lane,
                         on_result=reported.append,
+                        on_stopped=stopped_sessions.append,
                         watch=run.watch,
                     )
                 except handoff_watch.HandoffDirTampered as error:
@@ -1293,13 +1324,17 @@ def slice_steps(run: Run, workspace: Workspace, next_slice: dict, queue_data: di
                         run.tracer.fail(session, session_error(exit_code))
                 if tampered is not None:
                     run.tracer.fail(session, handoff_watch.TAMPERED)
+        except quiet_wait.RunnerWaitedAgain as error:
+            # The session's outcome stays "error": telemetry's outcomes are a fixed set (telemetry_metrics).
+            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported, stopped_sessions)
+            return record_failure(fail(f"{error} It had already been started once more, so the slice fails.", WAITED_REASON))
         except Exception as error:  # pragma: no cover - last-resort queue recovery
             if isinstance(error, subprocess.TimeoutExpired):
                 session_outcome = "timeout"
-            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported)
+            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported, stopped_sessions)
             return record_failure(fail(f"Supervisor error while running slice: {error}", "supervisor_error"))
         finally:
-            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported)
+            runner_record = runner_session(session_exit, time.monotonic() - session_started, reported, stopped_sessions)
             run.tracer.metric(
                 "boundroom.agent_session.duration",
                 time.monotonic() - session_started,
@@ -1452,6 +1487,7 @@ def agent_steps(
     environ: Optional[Mapping[str, str]] = None,
     lane: bool = False,
     on_result: Optional[Callable[[RunnerResult], None]] = None,
+    on_stopped: Optional[Callable[[dict], None]] = None,
     watch: Optional[handoff_watch.HandoffWatch] = None,
 ) -> Generator[Launch, int, int]:
     """Prepare the agent command on the rendered ``prompt_text``, in ``environ`` (default ``os.environ``),
@@ -1469,6 +1505,13 @@ def agent_steps(
     what was added there that a later run would read as a handoff fails the session with
     ``handoff_watch.HandoffDirTampered`` (``watched``): raised once *on_result* has the runner's result,
     carrying its exit code, or in place of the error that ended it.
+
+    When the launcher stops a session for only waiting (``quiet_wait.RunnerWaiting``), it is started
+    once more with what is left of the timeout: its handoff, if it wrote one, is moved aside to
+    ``<name>.stopped`` so it can never be judged, ``RESTART_NOTE`` is added to the prompt, and the
+    result file is emptied. *on_stopped* gets each stopped session's record: its length, how long it
+    waited, whether it was started again, and its cost, turns and subtype when its runner wrote a
+    result before it was stopped. A second stop raises ``quiet_wait.RunnerWaitedAgain``.
     """
     timeout_seconds = queue_data["policy"]["handoff_timeout_seconds"]
     handoff = repo_relative(handoff_path, repo_root)
@@ -1553,18 +1596,72 @@ def agent_steps(
             runner_profile.require_push_guard_git(env or base)
             remotes = runner_profile.configured_remotes(repo_root, env or base)
             env = runner_profile.lane_environment(env or base, remotes)
+
+        def stopped(waiting: quiet_wait.RunnerWaiting, restarted: bool) -> None:
+            if on_stopped is None:
+                return
+            text = "" if result_path is None else result_path.read_text(encoding="utf-8", errors="replace")
+            result = read_runner_result(text) if text.strip() else None
+            on_stopped(
+                {
+                    "seconds": round(waiting.elapsed_seconds, 3),
+                    "waited_seconds": round(waiting.waited_seconds, 3),
+                    "restarted": restarted,
+                    "cost_usd": None if result is None else result.cost_usd,
+                    "turns": None if result is None else result.turns,
+                    "result_subtype": None if result is None else result.subtype,
+                }
+            )
+
+        def session(env: Optional[Mapping[str, str]]) -> Generator[Launch, int, int]:
+            """The runner's session, started once more if the launcher stopped it for only waiting (``quiet_wait``)."""
+            try:
+                return (yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds)))
+            except quiet_wait.RunnerWaiting as waiting:
+                remaining = timeout_seconds - waiting.elapsed_seconds
+                if remaining <= 0:
+                    stopped(waiting, restarted=False)
+                    raise subprocess.TimeoutExpired(formatted_command, timeout_seconds) from waiting
+                aside = set_handoff_aside(handoff_path)
+                stopped(waiting, restarted=True)
+                moved = "" if aside is None else f" Its handoff was moved aside to {aside}, unread."
+                print(f"supervisor: {waiting}{moved} Starting it once more.", file=sys.stderr)
+                with prompt_path.open("a", encoding="utf-8") as handle:
+                    handle.write(f"\n{quiet_wait.RESTART_NOTE}\n")
+                if result_path is not None:
+                    result_path.write_text("", encoding="utf-8")
+            try:
+                return (yield from watched(Launch(formatted_command, repo_root, env, remaining)))
+            except quiet_wait.RunnerWaiting as again:
+                stopped(again, restarted=False)
+                raise quiet_wait.RunnerWaitedAgain(str(again)) from again
+
         if profile is None:
-            return checked((yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds))))
+            return checked((yield from session(env)))
         # The profile builds on that environment, so its own variables win (SPEC-008).
         with runner_profile.runner_environment(
             slice_record, queue_data["policy"], profile, env or base, handoff=handoff, repo_root=repo_root, lane=lane
         ) as env:
-            return checked((yield from watched(Launch(formatted_command, repo_root, env, timeout_seconds))))
+            return checked((yield from session(env)))
     finally:
         prompt_path.unlink(missing_ok=True)
         context_path.unlink(missing_ok=True)
         if result_path is not None:
             result_path.unlink(missing_ok=True)
+
+
+def set_handoff_aside(handoff_path: Path) -> Optional[Path]:
+    """Move a stopped session's handoff to ``<name>.stopped``, where nothing reads handoffs, and return where.
+
+    A session stopped for only waiting may have written a ``done`` handoff before it stopped; the
+    restarted session must write its own. ``None`` when there was none. An error moving it fails
+    the slice, rather than leave it to be judged.
+    """
+    if not (handoff_path.exists() or handoff_path.is_symlink()):
+        return None
+    aside = handoff_path.with_name(f"{handoff_path.name}.stopped")
+    os.replace(handoff_path, aside)
+    return aside
 
 
 def repo_relative(path: Path, repo_root: Path) -> str:
@@ -1770,8 +1867,15 @@ def make_decision_report(
     )
 
 
-def runner_session(exit_code: Optional[int], seconds: float, reported: Sequence[RunnerResult]) -> dict:
-    """A runner session as ``slice_run_block`` records it, from its exit code, its length and what it reported."""
+def runner_session(
+    exit_code: Optional[int], seconds: float, reported: Sequence[RunnerResult], stopped: Sequence[dict] = ()
+) -> dict:
+    """A runner session as ``slice_run_block`` records it, from its exit code, its length and what it reported.
+
+    *stopped* are the sessions ``--quiet-wait-limit`` stopped for only waiting (``agent_steps``):
+    ``restarts`` counts those started once more. ``cost_usd``, ``turns`` and ``result_subtype`` are
+    the last session's; a stopped session's own are in its ``stopped_sessions`` entry.
+    """
     result = reported[0] if reported else None
     return {
         "exit_code": exit_code,
@@ -1779,6 +1883,8 @@ def runner_session(exit_code: Optional[int], seconds: float, reported: Sequence[
         "cost_usd": None if result is None else result.cost_usd,
         "turns": None if result is None else result.turns,
         "result_subtype": None if result is None else result.subtype,
+        "restarts": sum(1 for entry in stopped if entry["restarted"]),
+        "stopped_sessions": [dict(entry) for entry in stopped],
     }
 
 
