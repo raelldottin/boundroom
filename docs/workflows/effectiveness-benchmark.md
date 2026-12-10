@@ -1611,3 +1611,57 @@ instrumentation and at least three before believing a result.
 - **No propose-only lane.** A pure-agent lane would change execution authority and Git
   semantics, not just context treatment, so it would confound this experiment. Test it
   against whichever of A–E wins.
+
+## Paired comparison protocol (RA-EXP-002/v1, proposed)
+
+**Campaign blocked.** No cohort, pins or spend have been approved here. Keep historical
+lane reports intact. The separate offline analysis uses exactly two planned contrasts.
+
+* B minus A estimates the whole bounded prompt and context package in one session.
+* C minus persistent would estimate fresh sessions against continued history. C minus B
+  also changes the prompts, artifacts and phase timing. F and G already mean delegation.
+  Neither can serve as the persistent arm.
+
+The current strategy launches phase commands separately. It has no verified continuation
+receipt that proves one conversation survived research, planning and implementation.
+Keep this comparison blocked until a pinned runner demonstrates that property under the
+same cleanroom isolation. Replaying text fails this requirement. Require identical phase
+prompts, source access, workspace, tool permissions, typed research and plan artifacts,
+and effective time allowances. At the original 3,300-second ceiling those allowances are
+600, 600 and 1,500 seconds. Both arms forfeit the unused 600. Verify actual phase settings
+against the selected revision before registration.
+
+Before requesting a dispatch, commit a registration with exact repository, ProgramBench,
+Hermes, evaluator and image digests, model/provider, permission and environment hashes,
+per-arm prompt and context hashes, ordered cohort, count, repeats, wall/token/cost caps
+and ordering seed. Randomize the first arm per instance from the seed and alternate it
+each repeat. Record actual order, phase completion and artifact hashes. Stop on drift,
+reference-source exposure or missing isolation proof. A person must approve that exact
+campaign separately. The existing workflow alone does not enforce this design.
+
+### Offline review
+
+Run `python -m pytest automation/tests/test_paired_effects.py` for synthetic checks.
+For independently scored runs, reconcile each receipt to the registration and original
+ProgramBench output before running `python Tools/paired_effects.py reviewed.json`.
+The tool checks consistency of supplied records. Independent review must authenticate
+their digests, treatment, ordering and scores. Never include prompts, credentials or logs.
+
+The JSON input uses `version` equal to `RA-EXP-002/v1`, the registration digest
+`controls_sha256`, an array of hashed instance IDs in `instances`, integer `repeats`
+and a `cells` array. Use lowercase SHA-256 hex throughout. Each cell carries the same
+controls digest, unique `receipt_sha256`, hashed `instance`, one-based `repeat`,
+`lane` A or B and `status`. A valid cell uses `valid` and supplies integer tests
+`passed` and `total`, `seconds`, `sessions` (one), `branch_macro`, `tokens` and
+`usd`. Use null for the last three when unknown or incomparable. Preserve raw receipts.
+Classify other cells as `provider_unavailable`, `provider_degraded`, `timeout`,
+`missing_artifact` or `invalid_treatment`. Any excluded or absent cell blocks the
+contrast. Report counts and investigate before proposing another campaign.
+
+The primary outcome is resolve rate. Average repeats within each instance and weight
+instances equally. Resample paired instances 10,000 times with seed 172 for a percentile
+95% interval. Report better or worse only when the interval excludes zero and there are
+at least three repeats per arm and multiple instances. Otherwise report inconclusive.
+Small cohorts can yield misleadingly narrow intervals. Justify cohort size independently.
+Report near-resolve, fraction passed, branch weighting disagreements, resources and
+variance alongside the primary result. Never infer a session effect from this contrast.
