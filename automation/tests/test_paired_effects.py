@@ -49,7 +49,8 @@ def test_paired_instance_bootstrap_and_blocked_control():
 
 
 @pytest.mark.parametrize(
-    "reason", ["provider_unavailable", "provider_degraded", "timeout", "invalid_treatment", "missing_artifact"]
+    "reason",
+    ["provider_unavailable", "provider_degraded", "timeout", "invalid_treatment", "missing_artifact", "weekly_quota_exhausted"],
 )
 def test_never_score_incomplete_pairs(reason):
     data = study()

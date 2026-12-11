@@ -1670,7 +1670,9 @@ controls digest, unique `receipt_sha256`, hashed `instance`, one-based `repeat`,
 `passed` and `total`, `seconds`, `sessions` (one), `branch_macro`, `tokens` and
 `usd`. Use null for the last three when unknown or incomparable. Preserve raw receipts.
 Classify other cells as `provider_unavailable`, `provider_degraded`, `timeout`,
-`missing_artifact` or `invalid_treatment`. Any excluded or absent cell blocks the
+`missing_artifact` or `invalid_treatment`. Use `weekly_quota_exhausted` for a cell
+interrupted by a confirmed subscription cutoff. Leave subsequent unstarted cells absent.
+Any excluded or absent cell blocks the
 contrast. Report counts and investigate before proposing another campaign.
 
 The primary outcome is resolve rate. Average repeats within each instance and weight
