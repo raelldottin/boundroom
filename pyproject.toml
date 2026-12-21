@@ -17,7 +17,7 @@ telemetry = [
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.6",
+    "ruff==0.17.8",
     "ty==1.1.0",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
