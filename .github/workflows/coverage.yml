@@ -50,7 +50,7 @@ jobs:
       - name: Post coverage comment
         # Post even when the floor fails, so the PR shows the number that failed it.
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        uses: MishaKav/pytest-coverage-comment@4cfb48edc8f875ac019afdcfd97c48d78ad2b723 # v1.13.1
+        uses: MishaKav/pytest-coverage-comment@d53394554e0efd725797e51f94621a8fddac72ad # v1.13.2
         with:
           pytest-xml-coverage-path: coverage.xml
           junitxml-path: pytest.xml
